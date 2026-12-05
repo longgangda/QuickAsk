@@ -1,0 +1,33 @@
+# Local user configuration & secrets (NEVER commit)
+config.json
+config.json.broken
+memory.md
+history.db
+history.db-wal
+history.db-shm
+*.tmp.*
+.env
+.env.*
+
+# Development backups & scratch files
+backups/
+screenshots/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,1494 @@
+# -*- coding: utf-8 -*-
+"""
+QuickAsk 主入口：Windows 原生全局热键 + 系统托盘 + 划词/框选调度。
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+from ctypes import wintypes
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any, Dict, Optional, Tuple
+
+from PyQt5.QtCore import QAbstractNativeEventFilter, QPoint, Qt, QTimer
+from PyQt5.QtGui import QColor, QCursor, QFont, QGuiApplication, QIcon, QPainter, QPen, QPixmap
+from PyQt5.QtNetwork import QLocalServer, QLocalSocket
+from PyQt5.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
+
+BASE_DIR = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
+from platform_utils import resolve_default_config_path  # noqa: E402
+DEFAULT_CONFIG_PATH = resolve_default_config_path(BASE_DIR)
+REQUIRED_KEYS = ("hotkeys", "capture", "ui")
+SINGLE_INSTANCE_KEY = "QuickAsk_SingleInstance_v1"
+MAX_MEMORY_CHARS = 8000
+
+HOTKEY_ID_SMART = 1001
+HOTKEY_ID_REGION = 1002
+HOTKEY_ID_PROBE = 1099
+DEFAULT_HOTKEY_SMART = "Alt+Q"
+DEFAULT_HOTKEY_REGION = "Alt+Shift+Q"
+WM_HOTKEY = 0x0312
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
+MOD_NOREPEAT = 0x4000
+
+
+def save_config_atomic(config_path: Path, cfg: Dict[str, Any]) -> None:
+    """使用同目录临时文件 + fsync + os.replace 原子写入配置，防止写盘中断损坏 config.json。"""
+    target = Path(config_path).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".{target.name}.tmp.{os.getpid()}"
+    content = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+    try:
+        with tmp_path.open("w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(str(tmp_path), str(target))
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def build_default_config(lang: Optional[str] = None) -> Dict[str, Any]:
+    """生成一份干净、无私有路径与硬编码代理的通用默认配置，默认自动跟随系统语言。"""
+    from i18n import detect_system_lang
+
+    resolved_lang = lang if lang in ("zh", "en") else detect_system_lang()
+    return {
+        "default_model": "",
+        "providers": {},
+        "models": [],
+        "hotkeys": {
+            "smart_ask": DEFAULT_HOTKEY_SMART,
+            "region_capture": DEFAULT_HOTKEY_REGION,
+        },
+        "capture": {
+            "screenshot_dir": "~/Pictures/QuickAsk",
+            "clipboard_wait_ms": 130,
+            "retention_days": 7,
+        },
+        "context": {
+            "history_turns": 6,
+            "max_tokens": 0,
+            "memory_enabled": False,
+        },
+        "agent": {
+            "enabled": False,
+            "workspace_dir": "",
+        },
+        "ui": {
+            "theme": "dark",
+            "lang": resolved_lang,
+            "pinned": False,
+            "width_ratio": 0.5,
+            "height_ratio": 0.5,
+        },
+    }
+
+
+def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
+    if not config_path.exists():
+        raise FileNotFoundError(f"配置文件不存在: {config_path}")
+    with config_path.open("r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        raise ValueError("配置文件根节点必须是 JSON 对象")
+    for key in REQUIRED_KEYS:
+        if key not in cfg:
+            raise ValueError(f"配置文件缺少必需字段: {key}")
+    cfg.setdefault("hotkeys", {})
+    cfg["hotkeys"].setdefault("smart_ask", DEFAULT_HOTKEY_SMART)
+    cfg["hotkeys"].setdefault("region_capture", DEFAULT_HOTKEY_REGION)
+    cfg.setdefault("capture", {})
+    if not str(cfg["capture"].get("screenshot_dir") or "").strip():
+        cfg["capture"]["screenshot_dir"] = "~/Pictures/QuickAsk"
+    cfg["capture"].setdefault("clipboard_wait_ms", 130)
+    cfg["capture"].setdefault("retention_days", 7)
+    cfg.setdefault("context", {})
+    cfg["context"].setdefault("history_turns", 6)
+    cfg["context"].setdefault("max_tokens", 0)
+    cfg["context"].setdefault("memory_enabled", False)
+    cfg.setdefault("agent", {})
+    cfg["agent"].setdefault("enabled", False)
+    cfg["agent"].setdefault("workspace_dir", "")
+    cfg.setdefault("ui", {})
+    cfg["ui"].setdefault("theme", "dark")
+    cfg["ui"].setdefault("pinned", False)
+    cfg["ui"].setdefault("width_ratio", 0.5)
+    cfg["ui"].setdefault("height_ratio", 0.5)
+    return cfg
+
+
+def load_or_recover_config(
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    *,
+    interactive: bool = False,
+    legacy_candidates: Optional[list[Path]] = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    安全加载配置：
+    - 首次缺少 config.json 时，若提供旧版候选路径则先尝试无感迁移，否则自动生成通用默认配置，绝不闪退；
+    - JSON 语法损坏或缺必需字段时，交互模式弹窗让用户选择「备份并重置」或「退出手动修复」，
+      非交互模式自动备份为 .broken 并以默认配置降级启动。
+    返回 (cfg_or_None, startup_notice)。
+    """
+    from i18n import detect_system_lang, t
+    from platform_utils import migrate_legacy_config_if_needed
+
+    sys_lang = detect_system_lang()
+    target = Path(config_path).resolve()
+    if not target.exists():
+        if legacy_candidates:
+            migrated_from = migrate_legacy_config_if_needed(target, legacy_candidates)
+            if migrated_from is not None:
+                try:
+                    return load_config(target), t("cfg_migrated_notice", sys_lang)
+                except (json.JSONDecodeError, ValueError, OSError):
+                    pass
+        cfg = build_default_config(lang=sys_lang)
+        try:
+            save_config_atomic(target, cfg)
+            return cfg, t("cfg_created_notice", sys_lang)
+        except OSError as exc:
+            return cfg, t("cfg_readonly_notice", sys_lang, err=exc)
+
+    try:
+        return load_config(target), ""
+    except (json.JSONDecodeError, ValueError, OSError) as exc:
+        if interactive:
+            box = QMessageBox()
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle(t("cfg_broken_title", sys_lang))
+            box.setText(t("cfg_broken_text", sys_lang, path=target, err=exc))
+            btn_reset = box.addButton(t("cfg_broken_btn_reset", sys_lang), QMessageBox.AcceptRole)
+            btn_open = box.addButton(t("cfg_broken_btn_open", sys_lang), QMessageBox.ActionRole)
+            box.addButton(t("cfg_broken_btn_exit", sys_lang), QMessageBox.RejectRole)
+            box.exec_()
+            clicked = box.clickedButton()
+            if clicked is btn_open:
+                if os.name == "nt":
+                    try:
+                        os.startfile(str(target))
+                    except OSError:
+                        pass
+                return None, ""
+            if clicked is not btn_reset:
+                return None, ""
+
+        backup_path = target.with_name(f"{target.name}.broken")
+        try:
+            if backup_path.exists():
+                backup_path.unlink()
+            os.replace(str(target), str(backup_path))
+        except OSError:
+            pass
+        cfg = build_default_config(lang=sys_lang)
+        try:
+            save_config_atomic(target, cfg)
+        except OSError:
+            pass
+        return cfg, t("cfg_broken_recovered", sys_lang, backup=backup_path.name)
+
+
+def normalize_hotkey_spec(spec: str) -> str:
+    """校验并标准化热键字符串（如 'shift+alt+a' -> 'Alt+Shift+A'），要求至少包含一个修饰键与一个主键。"""
+    mods, vk = parse_hotkey(spec)
+    mod_only = mods & ~MOD_NOREPEAT
+    if mod_only == 0:
+        raise ValueError("快捷键必须包含至少一个修饰键（Ctrl / Alt / Shift / Win）")
+    parts: list[str] = []
+    if mod_only & MOD_CONTROL:
+        parts.append("Ctrl")
+    if mod_only & MOD_ALT:
+        parts.append("Alt")
+    if mod_only & MOD_SHIFT:
+        parts.append("Shift")
+    if mod_only & MOD_WIN:
+        parts.append("Win")
+    if 0x70 <= vk <= 0x7B:
+        parts.append(f"F{vk - 0x70 + 1}")
+    else:
+        parts.append(chr(vk))
+    return "+".join(parts)
+
+
+def probe_hotkey_available(
+    spec: str,
+    already_owned: Optional[set[Tuple[int, int]]] = None,
+) -> Tuple[bool, str, str]:
+    """
+    校验热键语法并做 Windows 系统级占用预检。
+    返回 (ok, normalized_spec, error_message)。
+    """
+    try:
+        normalized = normalize_hotkey_spec(spec)
+        mods, vk = parse_hotkey(normalized)
+    except ValueError as exc:
+        return False, "", str(exc)
+
+    if already_owned and (mods, vk) in already_owned:
+        return True, normalized, ""
+
+    if os.name != "nt":
+        return True, normalized, ""
+
+    user32 = ctypes.windll.user32
+    if user32.RegisterHotKey(None, HOTKEY_ID_PROBE, mods, vk):
+        user32.UnregisterHotKey(None, HOTKEY_ID_PROBE)
+        return True, normalized, ""
+    return False, normalized, f"全局快捷键 {normalized} 已被其他软件占用，请换一个组合"
+
+
+def parse_hotkey(spec: str) -> Tuple[int, int]:
+    """将 'Alt+Q'、'Alt+Shift+Q' 等热键字符串解析为 Win32 (modifiers, vk_code)。"""
+    tokens = [t.strip().upper() for t in spec.split("+") if t.strip()]
+    if not tokens:
+        raise ValueError(f"无效热键定义: {spec}")
+    mods = MOD_NOREPEAT
+    vk = 0
+    for tok in tokens:
+        if tok == "ALT":
+            mods |= MOD_ALT
+        elif tok in ("CTRL", "CONTROL"):
+            mods |= MOD_CONTROL
+        elif tok == "SHIFT":
+            mods |= MOD_SHIFT
+        elif tok in ("WIN", "META"):
+            mods |= MOD_WIN
+        elif len(tok) == 1 and ("A" <= tok <= "Z" or "0" <= tok <= "9"):
+            vk = ord(tok)
+        elif tok.startswith("F") and tok[1:].isdigit():
+            num = int(tok[1:])
+            if 1 <= num <= 12:
+                vk = 0x70 + (num - 1)
+            else:
+                raise ValueError(f"不支持的功能键: {tok}")
+        else:
+            raise ValueError(f"不支持的热键按键: {tok}")
+    if vk == 0:
+        raise ValueError(f"热键缺少主键: {spec}")
+    return mods, vk
+
+
+def build_tray_icon() -> QIcon:
+    """优先加载高定冷玻璃应用图标（assets/quickask.ico / .png），缺失时安全回退矢量自绘。"""
+    resource_root = Path(getattr(sys, "_MEIPASS", BASE_DIR))
+    for candidate in (
+        resource_root / "assets" / "quickask.ico",
+        resource_root / "assets" / "quickask.png",
+        BASE_DIR / "assets" / "quickask.ico",
+        BASE_DIR / "assets" / "quickask.png",
+    ):
+        if candidate.exists():
+            icon = QIcon(str(candidate))
+            if not icon.isNull():
+                return icon
+
+    pix = QPixmap(64, 64)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setPen(QPen(QColor("#38BDF8"), 3))
+    p.setBrush(QColor("#111726"))
+    p.drawRoundedRect(6, 6, 52, 52, 14, 14)
+
+    font = QFont("Segoe UI", 28)
+    font.setBold(True)
+    p.setFont(font)
+    p.setPen(QColor("#EDF0F7"))
+    p.drawText(pix.rect(), Qt.AlignCenter, "Q")
+    p.end()
+    return QIcon(pix)
+
+
+class Win32HotkeyFilter(QAbstractNativeEventFilter):
+    def __init__(self, on_hotkey) -> None:
+        super().__init__()
+        self._on_hotkey = on_hotkey
+
+    def nativeEventFilter(self, event_type, message):
+        if os.name == "nt" and event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == WM_HOTKEY:
+                self._on_hotkey(int(msg.wParam))
+                return True, 0
+        return False, 0
+
+
+class QuickAskApp:
+    def __init__(
+        self,
+        cfg: Dict[str, Any],
+        qt_app: QApplication,
+        config_path: Path = DEFAULT_CONFIG_PATH,
+        ipc_server: Optional[QLocalServer] = None,
+    ) -> None:
+        from agent_tools import UndoManager
+        from capture import RegionCaptureOverlay
+        from history_store import HistoryStore
+        from i18n import resolve_lang
+        from ui_popup import QuickAskPopup
+
+        self.cfg = cfg
+        self.qt_app = qt_app
+        self.config_path = Path(config_path).resolve()
+        self.history_store = HistoryStore(self.config_path.parent / "history.db")
+        self.undo_manager = UndoManager()
+        self.ipc_server = ipc_server
+        self._lang = resolve_lang(cfg)
+        self._last_source_label = "桌面"
+        self._registered_ids: list[int] = []
+        self._registered_combos: Dict[int, Tuple[int, int]] = {}
+        self._paused_hotkey_combos: Optional[Dict[int, Tuple[int, int]]] = None
+        self._hotkey_conflicts: list[str] = []
+        self._active_request_id: int = 0
+        self._worker = None
+        self._compact_session_id = ""
+        self._retiring_workers: list[Any] = []
+        self._capturing_smart: bool = False
+        self._capture_return_to_popup: bool = False
+        self._capture_append_mode: bool = False
+        self._last_tray_toggle_at: float = 0.0
+
+        raw_shot_dir = str((cfg.get("capture") or {}).get("screenshot_dir") or "~/Pictures/QuickAsk")
+        self.screenshot_dir = Path(raw_shot_dir).expanduser()
+        self.popup = QuickAskPopup(cfg, config_path=self.config_path)
+        self.overlay = RegionCaptureOverlay(self.screenshot_dir, lang=self._lang)
+
+        self.overlay.captured.connect(self._on_region_captured)
+        self.overlay.cancelled.connect(self._on_region_cancelled)
+        self.overlay.capture_warning.connect(self.popup.set_status)
+        self.popup.recapture_requested.connect(self.trigger_region_capture)
+        self.popup.send_requested.connect(self._on_send_requested)
+        self.popup.compact_requested.connect(self._on_compact_requested)
+        self.popup.stop_requested.connect(self._stop_worker)
+        self.popup.handoff_requested.connect(self._on_handoff_requested)
+        self.popup.open_config_requested.connect(self._open_config_file)
+        self.popup.open_config_dir_requested.connect(self._open_config_dir)
+        self.popup.open_memory_requested.connect(self._open_memory_file)
+        self.popup.save_settings_requested.connect(self._on_save_settings)
+        self.popup.quick_add_provider_requested.connect(self._on_quick_add_provider)
+        self.popup.apply_scanned_models_requested.connect(self._on_apply_scanned_models)
+        self.popup.remove_model_requested.connect(self._on_remove_model)
+        self.popup.default_model_changed.connect(self._on_default_model_changed)
+        self.popup.save_session_requested.connect(self._on_save_session)
+        self.popup.list_sessions_requested.connect(self._on_list_sessions)
+        self.popup.load_session_requested.connect(self._on_load_session)
+        self.popup.delete_session_requested.connect(self._on_delete_session)
+        self.popup.clear_sessions_requested.connect(self._on_clear_sessions)
+        self.popup.theme_changed.connect(self._on_theme_changed)
+        self.popup.pin_changed.connect(self._on_pin_changed)
+        self.popup.hotkey_recording_changed.connect(self._on_hotkey_recording_changed)
+        self.popup.auto_start_changed.connect(self._on_auto_start_changed)
+        self.popup.ocean_counts_changed.connect(self._on_ocean_counts_changed)
+        self.popup.agent_mode_changed.connect(self._on_agent_mode_changed)
+        self.popup.workspace_dir_changed.connect(self._on_workspace_dir_changed)
+        self.popup.tool_approval_decided.connect(self._on_tool_approval_decided)
+        self.popup.tool_undo_requested.connect(self._on_tool_undo_requested)
+        self.popup.set_hotkey_probe(self._probe_hotkey_for_ui)
+        app_icon = build_tray_icon()
+        self.qt_app.setWindowIcon(app_icon)
+        self.popup.setWindowIcon(app_icon)
+
+        self._setup_tray()
+        self._setup_hotkeys()
+        self.popup.set_hotkey_conflicts(self._hotkey_conflicts)
+        # 延迟 600ms 后台静默预热常驻 AGY 会话，免去首次提问 6~7 秒冷启动
+        QTimer.singleShot(600, self._warmup_default_session)
+        # 延迟 1.5s 静默清理过期历史截图（retention_days <= 0 则跳过）并校准过期开机自启命令
+        QTimer.singleShot(1500, self._cleanup_old_screenshots)
+        QTimer.singleShot(1800, self._sync_auto_start_registration)
+
+    def _warmup_default_session(self) -> None:
+        from providers import warmup_agy_session_async
+
+        warmup_agy_session_async(self.cfg)
+
+    def _setup_tray(self) -> None:
+        from tray_menu import FluentTrayMenu
+
+        self.tray = QSystemTrayIcon(build_tray_icon(), self.qt_app)
+        self._update_tray_tooltip()
+
+        self.tray_menu = FluentTrayMenu(
+            smart_hotkey=self.cfg["hotkeys"]["smart_ask"],
+            region_hotkey=self.cfg["hotkeys"]["region_capture"],
+            lang=self._lang,
+        )
+        self.tray_menu.open_popup_requested.connect(
+            lambda: self.popup.open_with_context(source_label="手动打开", reset_chat=False)
+        )
+        self.tray_menu.open_settings_requested.connect(
+            lambda: self.popup.open_settings(pane="general")
+        )
+        self.tray_menu.region_capture_requested.connect(self.trigger_region_capture)
+        self.tray_menu.open_screenshot_dir_requested.connect(self._open_screenshot_dir)
+        self.tray_menu.quit_requested.connect(self.quit)
+
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+    def _update_tray_tooltip(self) -> None:
+        from i18n import t
+
+        self.tray.setToolTip(
+            t(
+                "tray_tooltip",
+                self._lang,
+                smart=self.cfg["hotkeys"]["smart_ask"],
+                region=self.cfg["hotkeys"]["region_capture"],
+            )
+        )
+
+    def _setup_hotkeys(self) -> None:
+        if os.name != "nt":
+            return
+        self._hk_filter = Win32HotkeyFilter(self._handle_hotkey)
+        self.qt_app.installNativeEventFilter(self._hk_filter)
+        user32 = ctypes.windll.user32
+
+        for hk_id, key_name in (
+            (HOTKEY_ID_SMART, "smart_ask"),
+            (HOTKEY_ID_REGION, "region_capture"),
+        ):
+            spec = self.cfg["hotkeys"][key_name]
+            try:
+                mods, vk = parse_hotkey(spec)
+            except ValueError as exc:
+                self._hotkey_conflicts.append(f"{spec}（{exc}）")
+                continue
+            if user32.RegisterHotKey(None, hk_id, mods, vk):
+                self._registered_ids.append(hk_id)
+                self._registered_combos[hk_id] = (mods, vk)
+            else:
+                from i18n import t
+                self._hotkey_conflicts.append(spec)
+                self.tray.showMessage(
+                    t("tray_hk_conflict_title", self._lang),
+                    t("tray_hk_conflict_body", self._lang, spec=spec),
+                    QSystemTrayIcon.Warning,
+                    4000,
+                )
+
+    def _probe_hotkey_for_ui(self, spec: str, role: str, other_spec: str = "") -> Dict[str, Any]:
+        owned_map = self._paused_hotkey_combos if self._paused_hotkey_combos is not None else self._registered_combos
+        ok, normalized, err = probe_hotkey_available(spec, set(owned_map.values()))
+        if ok and other_spec:
+            try:
+                if normalize_hotkey_spec(other_spec) == normalized:
+                    ok = False
+                    err = "两个全局快捷键不能相同" if self._lang != "en" else "Both global hotkeys cannot be the same."
+            except ValueError:
+                pass
+        return {
+            "ok": ok,
+            "role": role,
+            "normalized": normalized or spec,
+            "error": err,
+        }
+
+    def _on_hotkey_recording_changed(self, active: bool) -> None:
+        """录制快捷键期间临时反注册当前全局热键，避免按到原快捷键误触截屏/划词；结束立刻恢复。"""
+        if os.name != "nt":
+            return
+        user32 = ctypes.windll.user32
+        if active:
+            if self._paused_hotkey_combos is not None:
+                return
+            self._paused_hotkey_combos = dict(self._registered_combos)
+            for hk_id in list(self._registered_ids):
+                user32.UnregisterHotKey(None, hk_id)
+            self._registered_ids.clear()
+            self._registered_combos.clear()
+        else:
+            if self._paused_hotkey_combos is None:
+                return
+            to_restore = dict(self._paused_hotkey_combos)
+            self._paused_hotkey_combos = None
+            for hk_id, (m, v) in to_restore.items():
+                if user32.RegisterHotKey(None, hk_id, m, v):
+                    self._registered_ids.append(hk_id)
+                    self._registered_combos[hk_id] = (m, v)
+
+    def _cleanup_old_screenshots(self) -> None:
+        from platform_utils import cleanup_old_screenshots
+
+        days = int((self.cfg.get("capture") or {}).get("retention_days", 7))
+        if days > 0:
+            cleanup_old_screenshots(self.screenshot_dir, retention_days=days)
+
+    def _handle_hotkey(self, hk_id: int) -> None:
+        if hk_id == HOTKEY_ID_SMART:
+            self.trigger_smart_ask()
+        elif hk_id == HOTKEY_ID_REGION:
+            self.trigger_region_capture()
+
+    def trigger_smart_ask(self) -> None:
+        from capture import capture_selected_text_lossless, get_foreground_window_info
+
+        # 防止快速连按 Alt+Q 重入破坏剪贴板备份
+        if self._capturing_smart or self.overlay.isVisible():
+            return
+        self._capturing_smart = True
+        try:
+            fg = get_foreground_window_info()
+            popup_visible = self.popup.isVisible()
+            popup_is_fg = bool(popup_visible and fg.hwnd and fg.hwnd == int(self.popup.winId()))
+
+            # 当 QuickAsk 置顶或正在聚焦时按 Alt+Q：不再吞掉，改为隐藏浮窗并拉起框选追图（追加到当前多图列表）
+            if popup_is_fg:
+                self._capture_return_to_popup = True
+                self._capture_append_mode = True
+                self.popup.hide()
+                self.qt_app.processEvents()
+                self.overlay.start_capture()
+                return
+
+            self._last_source_label = fg.display_label
+            anchor = QCursor.pos()
+
+            wait_ms = int(self.cfg["capture"].get("clipboard_wait_ms", 130))
+            smart_vk = self._registered_combos.get(HOTKEY_ID_SMART, (0, 0))[1]
+            selected = capture_selected_text_lossless(wait_ms=wait_ms, hotkey_vk=smart_vk)
+            if selected:
+                self.popup.open_with_context(
+                    source_label=self._last_source_label,
+                    selected_text=selected,
+                    anchor=anchor,
+                    reset_chat=not popup_visible,
+                )
+            else:
+                # 若浮窗当前正显示（例如已置顶），先临时隐去浮窗避免挡住截屏画面，截完自动追加新图
+                self._capture_return_to_popup = popup_visible
+                self._capture_append_mode = popup_visible
+                if popup_visible:
+                    self.popup.hide()
+                    self.qt_app.processEvents()
+                self.overlay.start_capture()
+        finally:
+            self._capturing_smart = False
+
+    def trigger_region_capture(self) -> None:
+        from capture import get_foreground_window_info
+
+        popup_visible = self.popup.isVisible()
+        self._capture_return_to_popup = popup_visible
+        self._capture_append_mode = popup_visible
+        if not popup_visible:
+            fg = get_foreground_window_info()
+            self._last_source_label = fg.display_label
+        else:
+            self.popup.hide()
+            self.qt_app.processEvents()
+        self.overlay.start_capture()
+
+    def _on_region_captured(self, img_path: str, anchor: QPoint) -> None:
+        append_mode = self._capture_append_mode
+        self._capture_return_to_popup = False
+        self._capture_append_mode = False
+        self.popup.open_with_context(
+            source_label=self._last_source_label,
+            image_path=img_path,
+            anchor=anchor,
+            reset_chat=not append_mode,
+            append_image=append_mode,
+        )
+
+    def _on_region_cancelled(self) -> None:
+        should_restore = self._capture_return_to_popup
+        self._capture_return_to_popup = False
+        self._capture_append_mode = False
+        if should_restore and not self.popup.isVisible():
+            self.popup.bring_to_front_native()
+
+    def _on_send_requested(self, payload: Dict[str, Any]) -> None:
+        from i18n import t
+        from providers import ModelStreamWorker, extract_context_settings, extract_payload_image_paths
+
+        self._stop_worker()
+        send_payload = dict(payload)
+        send_payload.pop("memory_text", None)
+        if not extract_context_settings(self.cfg)["history_turns"]:
+            send_payload.pop("compaction_summary", None)
+        if (self.cfg.get("context") or {}).get("memory_enabled") is True:
+            try:
+                send_payload["memory_text"] = self._read_memory()
+            except ValueError as exc:
+                self.popup.append_error(str(exc))
+                self.popup.finish_response()
+                return
+        if send_payload.get("screen_share") and not extract_payload_image_paths(send_payload):
+            live_img = self.popup.capture_screen_excluding_self(self.screenshot_dir)
+            if live_img:
+                send_payload["image_path"] = live_img
+                send_payload["image_paths"] = [live_img]
+            else:
+                self.popup.set_status(t("screen_share_failed", self._lang))
+
+        req_id = self._active_request_id
+        worker = ModelStreamWorker(
+            self.cfg,
+            send_payload,
+            request_id=req_id,
+            parent=self.qt_app,
+            undo_manager=self.undo_manager,
+        )
+        worker.step_changed.connect(self._on_worker_step)
+        worker.delta_received.connect(self._on_worker_delta)
+        worker.tool_event.connect(self._on_worker_tool_event)
+        worker.tool_approval_requested.connect(self._on_worker_tool_approval)
+        worker.error_received.connect(self._on_worker_error)
+        worker.finished_with_status.connect(self._on_worker_finished_status)
+        worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
+        self._worker = worker
+        worker.start()
+
+    def _on_compact_requested(self, payload: Dict[str, Any]) -> None:
+        from history_store import normalize_compaction
+        from providers import ConversationCompactWorker
+
+        self._stop_worker()
+        sid = str(payload.get("id") or "").strip()
+        messages = payload.get("messages")
+        if not sid or not isinstance(messages, list):
+            return
+        compact = normalize_compaction(payload.get("compaction"), len(messages))
+        covered = compact["covered"] if compact else 0
+        transcript = []
+        end = covered
+        complete_length = 0
+        for index, message in enumerate(messages[covered:], start=covered + 1):
+            if not isinstance(message, dict) or message.get("isError") or message.get("is_error"):
+                continue
+            role, text = message.get("role"), message.get("text")
+            if role not in ("user", "assistant") or not isinstance(text, str) or not text.strip():
+                continue
+            if not transcript and role != "user":
+                continue
+            transcript.append(f"{role}: {text.strip()}")
+            if role == "assistant":
+                end = index
+                complete_length = len(transcript)
+        if end == covered:
+            msg = "No new completed turns to compact." if self._lang == "en" else "没有可压缩的新完整对话。"
+            self.popup._run_js("onCompactResult", {"id": sid, "error": msg})
+            return
+
+        worker = ConversationCompactWorker(
+            self.cfg,
+            str(payload.get("model") or ""),
+            "\n\n".join(transcript[:complete_length]),
+            compact["summary"] if compact else "",
+            request_id=self._active_request_id,
+            parent=self.qt_app,
+        )
+        worker.step_changed.connect(self._on_worker_step)
+        worker.compacted.connect(
+            lambda req, summary, error: self._on_compaction_finished(req, payload, end, summary, error)
+        )
+        worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
+        self._compact_session_id = sid
+        self._worker = worker
+        worker.start()
+
+    def _on_compaction_finished(
+        self, req_id: int, payload: Dict[str, Any], covered: int, summary: str, error: str
+    ) -> None:
+        if req_id != self._active_request_id:
+            return
+        sid = self._compact_session_id
+        self._compact_session_id = ""
+        compact = {"summary": summary, "covered": covered}
+        if not error and not self._on_save_session({**payload, "compaction": compact}):
+            error = "Could not save the conversation summary." if self._lang == "en" else "保存对话摘要失败。"
+        self.popup._run_js("onCompactResult", {"id": sid, "compaction": compact, "error": error})
+
+    def _on_worker_step(self, req_id: int, step_idx: int, visible: bool) -> None:
+        if req_id == self._active_request_id:
+            self.popup.set_step(step_idx, visible)
+
+    def _on_worker_delta(self, req_id: int, delta: str) -> None:
+        if req_id == self._active_request_id:
+            self.popup.append_assistant_delta(delta)
+
+    def _on_worker_tool_event(self, req_id: int, ev: Dict[str, Any]) -> None:
+        if req_id == self._active_request_id:
+            self.popup.emit_tool_event(ev)
+
+    def _on_worker_tool_approval(self, req_id: int, req: Dict[str, Any]) -> None:
+        if req_id == self._active_request_id:
+            self.popup.emit_tool_approval(req)
+
+    def _on_agent_mode_changed(self, enabled: bool) -> None:
+        self.cfg.setdefault("agent", {})["enabled"] = bool(enabled)
+        try:
+            save_config_atomic(self.config_path, self.cfg)
+        except OSError:
+            pass
+
+    def _on_workspace_dir_changed(self, path_str: str) -> None:
+        self.cfg.setdefault("agent", {})["workspace_dir"] = str(path_str or "").strip()
+        try:
+            save_config_atomic(self.config_path, self.cfg)
+        except OSError:
+            pass
+
+    def _on_tool_approval_decided(self, call_id: str, approved: bool) -> None:
+        worker = getattr(self, "_worker", None)
+        if worker is not None and hasattr(worker, "resolve_tool_approval"):
+            worker.resolve_tool_approval(call_id, approved)
+
+    def _on_tool_undo_requested(self, call_id: str) -> None:
+        res = self.undo_manager.undo(call_id, lang=self._lang)
+        self.popup.emit_tool_undo_result(res)
+
+    def _on_worker_error(self, req_id: int, error_text: str) -> None:
+        if req_id == self._active_request_id:
+            self.popup.append_error(error_text)
+
+    def _on_worker_finished_status(self, req_id: int, status_text: str) -> None:
+        if req_id == self._active_request_id:
+            self.popup.finish_response(status_text)
+
+    def _cleanup_worker(self, worker: Any) -> None:
+        if self._worker is worker:
+            self._worker = None
+        if worker in self._retiring_workers:
+            self._retiring_workers.remove(worker)
+        worker.deleteLater()
+
+    def _stop_worker(self, wait_ms: int = 0) -> None:
+        # 每次取消立即递增 request_id，确保任何延迟到达的旧线程信号被丢弃，彻底消除串台
+        self._active_request_id += 1
+        self._compact_session_id = ""
+        worker = getattr(self, "_worker", None)
+        self._worker = None
+        if worker is not None:
+            try:
+                worker.cancel()
+            except Exception:
+                pass
+            if worker.isRunning():
+                if worker not in self._retiring_workers:
+                    self._retiring_workers.append(worker)
+                if wait_ms > 0:
+                    worker.wait(wait_ms)
+
+    def _on_theme_changed(self, theme: str) -> None:
+        mode = "light" if theme == "light" else "dark"
+        self.cfg.setdefault("ui", {})["theme"] = mode
+        try:
+            save_config_atomic(self.config_path, self.cfg)
+        except OSError as exc:
+            lang = self.cfg.get("ui", {}).get("lang", "zh")
+            msg = f"Failed to save theme: {exc}" if lang == "en" else f"保存主题失败：{exc}"
+            self.popup.set_status(msg)
+
+    def _on_pin_changed(self, pinned: bool) -> None:
+        self.cfg.setdefault("ui", {})["pinned"] = bool(pinned)
+        try:
+            save_config_atomic(self.config_path, self.cfg)
+        except OSError:
+            pass
+
+    def _on_ocean_counts_changed(self, shark_count: int, fish_count: int) -> None:
+        ui_block = self.cfg.setdefault("ui", {})
+        ui_block["shark_count"] = max(0, min(5, int(shark_count)))
+        ui_block["fish_count"] = max(0, min(80, int(fish_count)))
+        try:
+            save_config_atomic(self.config_path, self.cfg)
+        except OSError:
+            pass
+
+    def _rebind_hotkeys(self, new_smart: str, new_region: str) -> Tuple[bool, str, str]:
+        """实时重新注册全局热键；若任一注册失败，自动回滚恢复旧热键，免重启热生效。"""
+        if os.name != "nt":
+            return True, "", ""
+
+        new_s_combo = parse_hotkey(new_smart)
+        new_r_combo = parse_hotkey(new_region)
+        old_combos = dict(self._registered_combos)
+        if (
+            old_combos.get(HOTKEY_ID_SMART) == new_s_combo
+            and old_combos.get(HOTKEY_ID_REGION) == new_r_combo
+            and HOTKEY_ID_SMART in self._registered_ids
+            and HOTKEY_ID_REGION in self._registered_ids
+        ):
+            return True, "", ""
+
+        user32 = ctypes.windll.user32
+        for hk_id in list(self._registered_ids):
+            user32.UnregisterHotKey(None, hk_id)
+        self._registered_ids.clear()
+        self._registered_combos.clear()
+
+        def _restore_old() -> None:
+            for hk_id in list(self._registered_ids):
+                user32.UnregisterHotKey(None, hk_id)
+            self._registered_ids.clear()
+            self._registered_combos.clear()
+            for hk_id, (m, v) in old_combos.items():
+                if user32.RegisterHotKey(None, hk_id, m, v):
+                    self._registered_ids.append(hk_id)
+                    self._registered_combos[hk_id] = (m, v)
+
+        if not user32.RegisterHotKey(None, HOTKEY_ID_SMART, new_s_combo[0], new_s_combo[1]):
+            _restore_old()
+            return False, "hotkey_smart", f"全局快捷键 {new_smart} 已被其他软件占用，请换一个组合"
+        self._registered_ids.append(HOTKEY_ID_SMART)
+        self._registered_combos[HOTKEY_ID_SMART] = new_s_combo
+
+        if not user32.RegisterHotKey(None, HOTKEY_ID_REGION, new_r_combo[0], new_r_combo[1]):
+            _restore_old()
+            return False, "hotkey_region", f"全局快捷键 {new_region} 已被其他软件占用，请换一个组合"
+        self._registered_ids.append(HOTKEY_ID_REGION)
+        self._registered_combos[HOTKEY_ID_REGION] = new_r_combo
+
+        self._hotkey_conflicts.clear()
+        self.popup.set_hotkey_conflicts([])
+        return True, "", ""
+
+    def _on_handoff_requested(self, payload: Dict[str, Any]) -> None:
+        from providers import launch_handoff
+
+        # 把当前对话或草稿自动复制到剪贴板，切到对应主 App 后直接 Ctrl+V 继续（过滤错误卡片）
+        msgs = payload.get("messages") or []
+        draft = (payload.get("draft") or "").strip()
+        lines = [
+            f"{m.get('role', 'user')}: {m.get('text', '')}"
+            for m in msgs
+            if m.get("text") and not m.get("isError") and not m.get("is_error")
+        ]
+        summary = payload.get("compaction_summary")
+        if isinstance(summary, str) and summary.strip():
+            label = "Conversation summary" if self._lang == "en" else "对话摘要"
+            lines.insert(0, f"{label}\n{summary.strip()}")
+        if draft:
+            lines.append(draft)
+        if lines:
+            self.qt_app.clipboard().setText("\n\n".join(lines))
+        tip = launch_handoff(self.cfg, payload)
+        self.popup.set_status(tip)
+
+    def _open_config_file(self) -> None:
+        from platform_utils import open_text_file
+
+        try:
+            open_text_file(self.config_path)
+        except OSError as exc:
+            self.popup.set_status(str(exc))
+
+    def _open_config_dir(self) -> None:
+        from platform_utils import open_path_in_shell
+
+        try:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            open_path_in_shell(self.config_path.parent)
+        except OSError as exc:
+            self.popup.set_status(str(exc))
+
+    def _read_memory(self) -> str:
+        path = self.config_path.parent / "memory.md"
+        try:
+            with path.open("r", encoding="utf-8-sig") as file:
+                text = file.read(MAX_MEMORY_CHARS + 1)
+        except FileNotFoundError:
+            return ""
+        except (OSError, UnicodeError) as exc:
+            label = "Could not read memory.md" if self._lang == "en" else "无法读取 memory.md"
+            raise ValueError(f"{label}\n{exc}") from exc
+        if len(text) > MAX_MEMORY_CHARS:
+            message = (
+                f"Shorten memory.md to {MAX_MEMORY_CHARS} characters before sending."
+                if self._lang == "en" else f"请将 memory.md 缩短至 {MAX_MEMORY_CHARS} 字符以内后再发送。"
+            )
+            raise ValueError(message)
+        return text.strip()
+
+    def _open_memory_file(self) -> None:
+        from platform_utils import open_text_file
+
+        path = self.config_path.parent / "memory.md"
+        try:
+            try:
+                with path.open("x", encoding="utf-8"):
+                    pass
+            except FileExistsError:
+                pass
+            open_text_file(path)
+        except OSError as exc:
+            label = "Could not open memory.md" if self._lang == "en" else "无法打开 memory.md"
+            self.popup.set_status(f"{label}\n{exc}")
+
+    def _on_default_model_changed(self, model_id: str) -> None:
+        """主界面下拉菜单切换模型时即时持久化到 config.json，防止重启回退。"""
+        from providers import set_default_model_in_config
+
+        candidate = json.loads(json.dumps(self.cfg))
+        ok, _label = set_default_model_in_config(candidate, model_id)
+        if not ok:
+            return
+        try:
+            save_config_atomic(self.config_path, candidate)
+        except OSError:
+            return
+        self.cfg.clear()
+        self.cfg.update(candidate)
+
+    def _sync_auto_start_registration(self) -> None:
+        from platform_utils import sync_auto_start_command_if_enabled
+
+        try:
+            sync_auto_start_command_if_enabled(BASE_DIR, config_path=self.config_path)
+        except Exception:
+            pass
+
+    def _on_save_session(self, payload: Dict[str, Any]) -> bool:
+        sid = str(payload.get("id") or "").strip()
+        msgs = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+        if not sid or not msgs:
+            return False
+        return self.history_store.upsert_session(
+            sid,
+            msgs,
+            model=str(payload.get("model") or ""),
+            source=str(payload.get("source") or ""),
+            title=str(payload.get("title") or ""),
+            compaction=payload.get("compaction"),
+        )
+
+    def _on_list_sessions(self, query: str) -> None:
+        items = self.history_store.list_sessions(query=query, limit=80)
+        self.popup._run_js("onHistoryList", {"query": query, "items": items})
+
+    def _on_load_session(self, session_id: str) -> None:
+        sess = self.history_store.get_session(session_id)
+        if sess is not None:
+            self.popup._run_js("onHistoryLoaded", sess)
+
+    def _on_delete_session(self, session_id: str) -> None:
+        ok = self.history_store.delete_session(session_id)
+        if ok and session_id == self._compact_session_id:
+            self._stop_worker()
+        self.popup._run_js("onHistoryDeleted", {"ok": ok, "id": session_id})
+
+    def _on_clear_sessions(self) -> None:
+        if self._compact_session_id:
+            self._stop_worker()
+        removed = self.history_store.clear_all()
+        self.popup._run_js("onHistoryCleared", {"ok": True, "count": removed})
+
+    def _on_save_settings(self, data: Dict[str, Any]) -> None:
+        from providers import (
+            ensure_scanned_model_config,
+            extract_appearance_settings,
+            extract_context_settings,
+            resolve_available_models,
+        )
+
+        # 保存前确保先恢复处于暂停态的录制热键
+        if self._paused_hotkey_combos is not None:
+            self._on_hotkey_recording_changed(False)
+
+        # 1. 热键合法性与系统占用预检（冲突时阻止保存，返回明确错误给前端）
+        cur_smart = self.cfg["hotkeys"].get("smart_ask", DEFAULT_HOTKEY_SMART)
+        cur_region = self.cfg["hotkeys"].get("region_capture", DEFAULT_HOTKEY_REGION)
+        new_smart = str(data.get("hotkey_smart") or cur_smart).strip()
+        new_region = str(data.get("hotkey_region") or cur_region).strip()
+
+        owned = set(self._registered_combos.values())
+        ok_s, norm_s, err_s = probe_hotkey_available(new_smart, owned)
+        if not ok_s:
+            self.popup._run_js("onSettingsSaveError", {"field": "hotkey_smart", "message": err_s})
+            return
+        ok_r, norm_r, err_r = probe_hotkey_available(new_region, owned)
+        if not ok_r:
+            self.popup._run_js("onSettingsSaveError", {"field": "hotkey_region", "message": err_r})
+            return
+        if norm_s == norm_r:
+            self.popup._run_js("onSettingsSaveError", {
+                "field": "hotkey_region",
+                "message": "智能划词快捷键与截图快捷键不能相同",
+            })
+            return
+
+        # 2. 在深拷贝副本上构建新配置并原子落盘，失败时不污染内存状态
+        candidate_cfg = json.loads(json.dumps(self.cfg))
+        if "system_prompt" in data:
+            candidate_cfg["system_prompt"] = str(data["system_prompt"] or "").strip()
+        if "proxy_label" in data:
+            candidate_cfg["proxy_label"] = str(data["proxy_label"] or "").strip()
+        if "lang" in data and data["lang"] in ("zh", "en"):
+            candidate_cfg.setdefault("ui", {})["lang"] = data["lang"]
+        if "theme" in data and data["theme"] in ("dark", "light"):
+            candidate_cfg.setdefault("ui", {})["theme"] = data["theme"]
+
+        ui_block = candidate_cfg.setdefault("ui", {})
+        for app_key in ("opacity", "font_size", "accent_color", "text_contrast", "ocean_bg", "density", "shark_count", "fish_count", "greetings"):
+            if app_key in data:
+                ui_block[app_key] = data[app_key]
+        normalized_app = extract_appearance_settings(candidate_cfg)
+        ui_block.update(normalized_app)
+        if "screenshot_dir" in data and str(data["screenshot_dir"]).strip():
+            candidate_cfg.setdefault("capture", {})["screenshot_dir"] = str(data["screenshot_dir"]).strip()
+        if "retention_days" in data:
+            try:
+                candidate_cfg.setdefault("capture", {})["retention_days"] = max(0, min(365, int(data["retention_days"])))
+            except (TypeError, ValueError):
+                pass
+
+        ctx_block = candidate_cfg.setdefault("context", {})
+        if isinstance(data.get("memory_enabled"), bool):
+            ctx_block["memory_enabled"] = data["memory_enabled"]
+        if "history_turns" in data:
+            try:
+                ctx_block["history_turns"] = max(0, min(30, int(data["history_turns"])))
+            except (TypeError, ValueError):
+                pass
+        if "max_tokens" in data:
+            try:
+                ctx_block["max_tokens"] = max(0, min(128000, int(data["max_tokens"])))
+            except (TypeError, ValueError):
+                pass
+
+        candidate_cfg.setdefault("hotkeys", {})["smart_ask"] = norm_s
+        candidate_cfg["hotkeys"]["region_capture"] = norm_r
+
+        # 同步持久化选中的模型（支持免 Key 本地扫描模型自动接入）
+        sel_model = str(data.get("selected_model") or "").strip()
+        if sel_model:
+            ensure_scanned_model_config(
+                candidate_cfg,
+                sel_model,
+                label=str(data.get("selected_model_label") or ""),
+                source_type=str(data.get("selected_model_source") or ""),
+            )
+
+        # 3. 实时重绑全局热键（免重启生效；失败自动回滚旧热键）
+        ok_rebind, err_field, err_msg = self._rebind_hotkeys(norm_s, norm_r)
+        if not ok_rebind:
+            self.popup._run_js("onSettingsSaveError", {"field": err_field, "message": err_msg})
+            return
+
+        # 4. 原子写入磁盘（失败时回滚热键并返回可读错误，避免保存按钮卡死）
+        try:
+            save_config_atomic(self.config_path, candidate_cfg)
+        except OSError as exc:
+            self._rebind_hotkeys(cur_smart, cur_region)
+            lang = candidate_cfg.get("ui", {}).get("lang", "zh")
+            msg = (
+                f"Failed to write config.json: {exc}"
+                if lang == "en"
+                else f"写入配置文件失败（请检查目录权限）：{exc}"
+            )
+            self.popup._run_js("onSettingsSaveError", {"field": "", "message": msg})
+            return
+
+        # 5. 原地提交内存配置，保持 self.cfg / self.popup.cfg 引用一致
+        from i18n import resolve_lang, t
+
+        self.cfg.clear()
+        self.cfg.update(candidate_cfg)
+        self._lang = resolve_lang(self.cfg)
+        self.screenshot_dir = Path(self.cfg["capture"]["screenshot_dir"]).expanduser()
+        self.overlay.screenshot_dir = self.screenshot_dir
+        self.overlay.set_language(self._lang)
+
+        if hasattr(self, "tray_menu"):
+            self.tray_menu.update_hotkeys(norm_s, norm_r)
+            self.tray_menu.set_language(self._lang)
+        if hasattr(self, "tray"):
+            self._update_tray_tooltip()
+
+        ctx_vals = extract_context_settings(self.cfg)
+        app_vals = extract_appearance_settings(self.cfg)
+        models = resolve_available_models(self.cfg)
+        default_model = (
+            self.cfg.get("default_model")
+            or (self.cfg.get("agy") or {}).get("default_model")
+            or (models[0]["id"] if models else "")
+        )
+        want_restart = bool(data.get("restart", False))
+
+        self.popup._run_js("onSettingsSaved", {
+            "system_prompt": self.cfg.get("system_prompt", ""),
+            "screenshot_dir": self.cfg.get("capture", {}).get("screenshot_dir", ""),
+            "retention_days": int((self.cfg.get("capture") or {}).get("retention_days", 7)),
+            "lang": self._lang,
+            "theme": self.cfg["ui"].get("theme", "dark"),
+            "history_turns": ctx_vals["history_turns"],
+            "memory_enabled": (self.cfg.get("context") or {}).get("memory_enabled") is True,
+            "max_tokens": ctx_vals["max_tokens"],
+            "opacity": app_vals["opacity"],
+            "font_size": app_vals["font_size"],
+            "accent_color": app_vals["accent_color"],
+            "text_contrast": app_vals["text_contrast"],
+            "ocean_bg": app_vals["ocean_bg"],
+            "density": app_vals["density"],
+            "shark_count": app_vals["shark_count"],
+            "fish_count": app_vals["fish_count"],
+            "greetings": app_vals["greetings"],
+            "hotkey_smart": norm_s,
+            "hotkey_region": norm_r,
+            "models": models,
+            "default_model": default_model,
+            "restarting": want_restart,
+        })
+        self.popup.check_network_async(show_toast=False)
+
+        if want_restart:
+            QTimer.singleShot(320, self.restart_app)
+        else:
+            self.popup.set_status(t("settings_saved", self._lang))
+
+    def _on_quick_add_provider(self, data: Dict[str, Any]) -> None:
+        """图形化快速添加模型通道：原子保存并立即刷新前端可用模型列表。"""
+        from i18n import t
+        from providers import quick_add_provider_config, resolve_available_models
+
+        candidate = json.loads(json.dumps(self.cfg))
+        ok, msg_or_label, _entry = quick_add_provider_config(candidate, data)
+        if not ok:
+            self.popup._run_js("onQuickAddProviderResult", {"ok": False, "error": msg_or_label})
+            return
+
+        try:
+            save_config_atomic(self.config_path, candidate)
+        except OSError as exc:
+            self.popup._run_js("onQuickAddProviderResult", {"ok": False, "error": str(exc)})
+            return
+
+        self.cfg.clear()
+        self.cfg.update(candidate)
+        models = resolve_available_models(self.cfg)
+        default_model = self.cfg.get("default_model") or (models[0]["id"] if models else "")
+        self.popup._run_js("onQuickAddProviderResult", {
+            "ok": True,
+            "models": models,
+            "default_model": default_model,
+            "message": t("provider_added", self._lang, label=msg_or_label),
+        })
+
+    def _on_apply_scanned_models(self, data: Dict[str, Any]) -> None:
+        """一键适配扫描到的模型（支持全部一键导入或单击即用），原子保存并立即同步前端。"""
+        from i18n import t
+        from providers import auto_adapt_scanned_models, resolve_available_models
+
+        items = data.get("models") if isinstance(data.get("models"), list) else []
+        switch_to_id = str(data.get("switch_to_id") or "").strip()
+        mode = str(data.get("mode") or ("single" if switch_to_id else "all"))
+
+        candidate = json.loads(json.dumps(self.cfg))
+        added_count, active_default, added_labels = auto_adapt_scanned_models(
+            candidate,
+            items,
+            switch_to_id=switch_to_id,
+        )
+
+        # 若既无新增也无切换变化，直接提示已就绪
+        if added_count == 0 and active_default == str(self.cfg.get("default_model") or "").strip():
+            self.popup._run_js("onScannedModelsApplied", {
+                "ok": True,
+                "added_count": 0,
+                "models": resolve_available_models(self.cfg),
+                "default_model": active_default,
+                "message": t("models_adapt_none", self._lang),
+            })
+            return
+
+        try:
+            save_config_atomic(self.config_path, candidate)
+        except OSError as exc:
+            self.popup._run_js("onScannedModelsApplied", {"ok": False, "error": str(exc)})
+            return
+
+        self.cfg.clear()
+        self.cfg.update(candidate)
+        models = resolve_available_models(self.cfg)
+        active_label = next((m["label"] for m in models if m["id"] == active_default), active_default)
+        if added_count > 0:
+            if mode == "single" or (added_count == 1 and switch_to_id):
+                msg = t("models_adapted_single", self._lang, label=added_labels[0] if added_labels else active_label)
+            else:
+                msg = t("models_adapted_batch", self._lang, count=added_count)
+        else:
+            msg = t("models_switched", self._lang, label=active_label)
+
+        self.popup._run_js("onScannedModelsApplied", {
+            "ok": True,
+            "added_count": added_count,
+            "models": models,
+            "default_model": active_default,
+            "message": msg,
+        })
+
+    def _on_remove_model(self, model_id: str) -> None:
+        """从配置中移除不再使用的已配置模型，原子保存并立即刷新模型列表。"""
+        from i18n import t
+        from providers import remove_configured_model
+
+        candidate = json.loads(json.dumps(self.cfg))
+        found, removed_label, remaining, new_default = remove_configured_model(candidate, model_id)
+        if not found:
+            self.popup._run_js("onModelRemoved", {
+                "ok": False,
+                "error": t("model_remove_not_found", self._lang),
+            })
+            return
+
+        try:
+            save_config_atomic(self.config_path, candidate)
+        except OSError as exc:
+            self.popup._run_js("onModelRemoved", {"ok": False, "error": str(exc)})
+            return
+
+        self.cfg.clear()
+        self.cfg.update(candidate)
+        self.popup._run_js("onModelRemoved", {
+            "ok": True,
+            "removed_id": model_id,
+            "models": remaining,
+            "default_model": new_default,
+            "message": t("model_removed", self._lang, label=removed_label),
+        })
+
+    def _on_auto_start_changed(self, enabled: bool) -> None:
+        from i18n import t
+        from platform_utils import get_app_launch_command, is_auto_start_enabled, set_auto_start_enabled
+
+        cmd = get_app_launch_command(BASE_DIR, config_path=self.config_path) if enabled else ""
+        ok, err = set_auto_start_enabled(bool(enabled), command=cmd)
+        actual = is_auto_start_enabled() if ok else not bool(enabled)
+        msg = (
+            t("autostart_on" if actual else "autostart_off", self._lang)
+            if ok
+            else t("autostart_failed", self._lang, err=err)
+        )
+        self.popup._run_js("onAutoStartUpdated", {
+            "ok": ok,
+            "enabled": actual,
+            "message": msg,
+        })
+
+    def _release_system_resources(self) -> None:
+        self._stop_worker(wait_ms=800)
+        try:
+            from providers import shutdown_agy_session
+
+            shutdown_agy_session()
+        except Exception:
+            pass
+        for w in list(self._retiring_workers):
+            try:
+                w.cancel()
+                if w.isRunning():
+                    w.wait(400)
+            except Exception:
+                pass
+        if os.name == "nt":
+            user32 = ctypes.windll.user32
+            for hk_id in list(self._registered_ids):
+                user32.UnregisterHotKey(None, hk_id)
+            self._registered_ids.clear()
+            self._registered_combos.clear()
+        if self.ipc_server is not None:
+            try:
+                self.ipc_server.close()
+            except Exception:
+                pass
+            QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
+            self.ipc_server = None
+        if hasattr(self, "tray_menu"):
+            self.tray_menu.hide()
+        self.tray.hide()
+
+    def build_restart_command(self) -> list[str]:
+        """构建安全重启命令行：兼容 PyInstaller 打包后的 .exe 与源码脚本入口。"""
+        if getattr(sys, "frozen", False):
+            return [sys.executable, "--config", str(self.config_path), "--demo"]
+        entry_script = Path(sys.argv[0]).resolve()
+        if not entry_script.exists():
+            entry_script = BASE_DIR / "app.py"
+        return [sys.executable, str(entry_script), "--config", str(self.config_path), "--demo"]
+
+    def restart_app(self) -> None:
+        """先释放全局热键与单实例锁，再拉起独立新进程并退出当前实例。"""
+        import subprocess
+
+        cmd = self.build_restart_command()
+        self.popup.hide_popup()
+        self._release_system_resources()
+
+        flags = 0
+        if os.name == "nt":
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        subprocess.Popen(cmd, cwd=str(BASE_DIR), creationflags=flags)
+        self.qt_app.quit()
+
+    def _on_tray_activated(self, reason) -> None:
+        import time
+
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            now = time.monotonic()
+            # 240ms 防抖：兼容手快双击触发，同时避免连续两次切换把刚弹出的窗口又藏掉
+            if now - self._last_tray_toggle_at < 0.24:
+                return
+            self._last_tray_toggle_at = now
+            if hasattr(self, "tray_menu") and self.tray_menu.isVisible():
+                self.tray_menu.hide()
+            if self.popup.is_truly_foreground():
+                self.popup.hide_popup()
+            elif self.popup.isVisible():
+                self.popup.bring_to_front_native()
+            else:
+                self.popup.open_with_context(
+                    source_label="托盘呼出",
+                    reset_chat=False,
+                    center_screen=True,
+                )
+        elif reason == QSystemTrayIcon.Context:
+            if hasattr(self, "tray_menu"):
+                self.tray_menu.popup_at(QCursor.pos())
+
+    def _open_screenshot_dir(self) -> None:
+        from i18n import t
+        from platform_utils import open_path_in_shell
+
+        try:
+            self.screenshot_dir.mkdir(parents=True, exist_ok=True)
+            open_path_in_shell(self.screenshot_dir)
+        except OSError as exc:
+            self.popup.set_status(t("open_dir_failed", self._lang, err=exc))
+
+    def quit(self) -> None:
+        self._release_system_resources()
+        self.qt_app.quit()
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="QuickAsk — Minimalist desktop AI floating assistant")
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="配置文件路径")
+    parser.add_argument("--demo", action="store_true", help="启动后立即弹出浮窗（默认双击也立即弹出）")
+    parser.add_argument("--silent", action="store_true", help="静默启动至系统托盘（用于开机自动启动）")
+    args = parser.parse_args(argv)
+
+    from capture import enable_per_monitor_dpi_awareness
+
+    enable_per_monitor_dpi_awareness()
+    if hasattr(QGuiApplication, "setHighDpiScaleFactorRoundingPolicy"):
+        QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
+    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+
+    qt_app = QApplication(sys.argv)
+    qt_app.setQuitOnLastWindowClosed(False)
+
+    cfg_path = Path(args.config).resolve()
+    is_default_cfg = os.path.normcase(str(cfg_path)) == os.path.normcase(str(DEFAULT_CONFIG_PATH.resolve()))
+    legacy_candidates = [BASE_DIR / "config.json"] if is_default_cfg else None
+    cfg, startup_notice = load_or_recover_config(
+        cfg_path,
+        interactive=True,
+        legacy_candidates=legacy_candidates,
+    )
+    if cfg is None:
+        return 1
+
+    # 单实例互斥：若已有 QuickAsk 在运行，发送唤醒指令及目标配置路径并退出，避免重复建托盘图标
+    probe = QLocalSocket()
+    probe.connectToServer(SINGLE_INSTANCE_KEY)
+    if probe.waitForConnected(220):
+        ipc_msg = json.dumps({"action": "SHOW", "config_path": str(cfg_path)}, ensure_ascii=False).encode("utf-8")
+        probe.write(ipc_msg)
+        probe.flush()
+        probe.waitForBytesWritten(220)
+        probe.disconnectFromServer()
+        return 0
+
+    QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
+    ipc_server = QLocalServer(qt_app)
+    ipc_server.listen(SINGLE_INSTANCE_KEY)
+
+    controller = QuickAskApp(cfg, qt_app, config_path=cfg_path, ipc_server=ipc_server)
+
+    def _on_ipc_connection() -> None:
+        from i18n import t
+
+        conn = ipc_server.nextPendingConnection()
+        incoming_cfg = ""
+        if conn is not None:
+            if conn.bytesAvailable() == 0:
+                conn.waitForReadyRead(120)
+            raw_bytes = bytes(conn.readAll())
+            conn.disconnectFromServer()
+            try:
+                parsed = json.loads(raw_bytes.decode("utf-8", errors="ignore"))
+                if isinstance(parsed, dict):
+                    incoming_cfg = str(parsed.get("config_path") or "").strip()
+            except Exception:
+                pass
+        controller.popup.open_with_context(source_label="桌面", reset_chat=False)
+        if incoming_cfg:
+            try:
+                inc_norm = os.path.normcase(str(Path(incoming_cfg).resolve()))
+                cur_norm = os.path.normcase(str(controller.config_path.resolve()))
+                if inc_norm != cur_norm:
+                    msg = t("ipc_config_mismatch", controller._lang, current=str(controller.config_path))
+                    QTimer.singleShot(260, lambda m=msg: controller.popup.set_status(m))
+            except OSError:
+                pass
+
+    ipc_server.newConnection.connect(_on_ipc_connection)
+    if startup_notice:
+        QTimer.singleShot(450, lambda: controller.popup.set_status(startup_notice))
+    if args.silent and not args.demo:
+        from i18n import t
+
+        controller.tray.showMessage(
+            t("tray_ready_title", controller._lang),
+            t(
+                "tray_ready_body",
+                controller._lang,
+                smart=cfg["hotkeys"]["smart_ask"],
+                region=cfg["hotkeys"]["region_capture"],
+            ),
+            QSystemTrayIcon.Information,
+            2800,
+        )
+    else:
+        # 用户手动双击图标启动时直接弹出浮窗，避免误以为“双击没反应”
+        QTimer.singleShot(
+            180,
+            lambda: controller.popup.open_with_context(
+                source_label="桌面",
+                selected_text="",
+                reset_chat=True,
+            ),
+        )
+
+    return qt_app.exec_()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

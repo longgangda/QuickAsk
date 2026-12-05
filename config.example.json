@@ -1,0 +1,80 @@
+{
+  "default_model": "gpt-4o-mini",
+  "providers": {
+    "openai": {
+      "type": "openai_compat",
+      "label": "OpenAI",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "env:OPENAI_API_KEY",
+      "timeout_sec": 60,
+      "handoff": {
+        "label": "ChatGPT",
+        "url": "https://chatgpt.com"
+      }
+    },
+    "gemini": {
+      "type": "gemini",
+      "label": "Gemini",
+      "api_key": "env:GEMINI_API_KEY",
+      "timeout_sec": 60,
+      "handoff": {
+        "label": "Gemini",
+        "url": "https://gemini.google.com"
+      }
+    },
+    "deepseek": {
+      "type": "openai_compat",
+      "label": "DeepSeek",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "env:DEEPSEEK_API_KEY",
+      "timeout_sec": 60,
+      "handoff": {
+        "label": "DeepSeek",
+        "url": "https://chat.deepseek.com"
+      }
+    },
+    "openrouter": {
+      "type": "openai_compat",
+      "label": "OpenRouter",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key": "env:OPENROUTER_API_KEY",
+      "timeout_sec": 60,
+      "handoff": {
+        "label": "OpenRouter",
+        "url": "https://openrouter.ai"
+      }
+    },
+    "ollama": {
+      "type": "openai_compat",
+      "label": "Ollama",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "api_key": "",
+      "timeout_sec": 90
+    }
+  },
+  "models": [
+    { "id": "gpt-4o-mini", "label": "GPT-4o mini", "short": "4m", "provider": "openai" },
+    { "id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash Lite", "short": "Gm", "provider": "gemini" },
+    { "id": "deepseek-chat", "label": "DeepSeek Chat", "short": "Ds", "provider": "deepseek" },
+    { "id": "qwen2.5:7b", "label": "Qwen 2.5 Local", "short": "Qw", "provider": "ollama" }
+  ],
+  "hotkeys": {
+    "smart_ask": "Alt+Q",
+    "region_capture": "Alt+Shift+Q"
+  },
+  "capture": {
+    "screenshot_dir": "~/Pictures/QuickAsk",
+    "clipboard_wait_ms": 130
+  },
+  "context": {
+    "history_turns": 6,
+    "max_tokens": 0,
+    "memory_enabled": false
+  },
+  "ui": {
+    "theme": "dark",
+    "pinned": false,
+    "width_ratio": 0.5,
+    "height_ratio": 0.5
+  }
+}

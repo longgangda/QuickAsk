@@ -1,0 +1,151 @@
+# -*- coding: utf-8 -*-
+"""QuickAsk 轻量级后端国际化（i18n）模块：支持系统 Locale 自动识别与中英双语即时切换。"""
+
+from __future__ import annotations
+
+import ctypes
+import locale
+import os
+from typing import Any, Dict
+
+SUPPORTED_LANGS = ("zh", "en")
+
+_STRINGS: Dict[str, Dict[str, str]] = {
+    "zh": {
+        "tray_settings": "设置",
+        "tray_open_popup": "打开悬浮提问窗",
+        "tray_region_capture": "框选截屏",
+        "tray_open_dir": "打开截图目录",
+        "tray_quit": "退出 QuickAsk",
+        "tray_tooltip": "QuickAsk\n{smart} 智能划词/框选\n{region} 强制框选截屏",
+        "tray_ready_title": "QuickAsk 已就绪",
+        "tray_ready_body": "按 {smart} 智能划词/框选，按 {region} 强制框选截屏。",
+        "tray_hk_conflict_title": "QuickAsk 热键冲突",
+        "tray_hk_conflict_body": "全局热键 {spec} 已被其他软件占用，请在设置中修改。",
+        "source_desktop": "桌面",
+        "source_manual": "手动打开",
+        "source_tray": "托盘呼出",
+        "capture_hint": "按住左键拖拽框选要提问的界面区域  |  右键或 Esc 取消",
+        "capture_fallback_warn": "截图目录不可写，已自动暂存至系统临时目录，建议在设置中更换目录。",
+        "capture_fail_warn": "截图保存失败：目标目录与系统临时目录均不可写，请检查磁盘空间与权限。",
+        "pick_dir_title": "选择截图保存目录",
+        "pick_files_title": "选择要附加的本地文件",
+        "pick_files_filter": "支持的文件 (*.txt *.md *.py *.js *.ts *.tsx *.jsx *.json *.yaml *.yml *.toml *.ini *.csv *.log *.html *.css *.sql *.xml *.sh *.ps1 *.c *.cpp *.h *.java *.go *.rs *.png *.jpg *.jpeg *.webp);;所有文件 (*.*)",
+        "cfg_created_notice": "首次启动已自动创建默认配置文件，可在设置中扫描或配置模型。",
+        "cfg_migrated_notice": "已将旧版配置自动迁移至统一配置目录，原有模型与 API Key 已保留。",
+        "cfg_readonly_notice": "配置目录不可写（{err}），已以临时默认配置运行。",
+        "ipc_config_mismatch": "QuickAsk 已在后台运行（使用配置：{current}），如需切换配置请先从托盘退出。",
+        "keyring_missing_warn": "部分通道密钥保存在系统钥匙串中，但当前环境未安装 keyring 组件（{providers}），请重新填入 API Key。",
+        "cfg_broken_title": "QuickAsk 配置加载异常",
+        "cfg_broken_text": "读取配置文件失败：\n{path}\n\n错误详情：{err}",
+        "cfg_broken_btn_reset": "备份并重置为默认配置",
+        "cfg_broken_btn_open": "打开文件手动修复并退出",
+        "cfg_broken_btn_exit": "退出",
+        "cfg_broken_recovered": "原配置文件已损坏并备份为 {backup}，已使用默认配置启动。",
+        "hk_same_error": "智能划词快捷键与截图快捷键不能相同",
+        "hk_occupied_error": "全局快捷键 {spec} 已被其他软件占用，请换一个组合",
+        "settings_saved": "设置已保存并生效",
+        "open_dir_failed": "无法打开截图目录：{err}",
+        "provider_added": "已添加并切换到 {label}",
+        "models_adapted_batch": "已一键适配 {count} 个模型并立即生效",
+        "models_adapted_single": "已一键适配并切换到 {label}",
+        "models_switched": "已切换当前模型为 {label}",
+        "models_adapt_none": "所有可直连模型均已适配就绪",
+        "autostart_on": "已开启开机自动启动",
+        "autostart_off": "已关闭开机自动启动",
+        "autostart_failed": "设置开机自启失败：{err}",
+        "model_removed": "已移除模型 {label}",
+        "model_remove_not_found": "未找到要移除的模型配置",
+        "screen_share_captured": "已捕获当前屏幕画面",
+        "screen_share_failed": "共享屏幕抓屏失败，已按纯文本提问",
+    },
+    "en": {
+        "tray_settings": "Settings",
+        "tray_open_popup": "Open QuickAsk",
+        "tray_region_capture": "Region Screenshot",
+        "tray_open_dir": "Open Screenshots",
+        "tray_quit": "Quit QuickAsk",
+        "tray_tooltip": "QuickAsk\n{smart} Smart Ask / Capture\n{region} Region Screenshot",
+        "tray_ready_title": "QuickAsk is ready",
+        "tray_ready_body": "Press {smart} for Smart Ask, or {region} for Region Screenshot.",
+        "tray_hk_conflict_title": "QuickAsk Hotkey Conflict",
+        "tray_hk_conflict_body": "Global hotkey {spec} is already in use. Change it in Settings.",
+        "source_desktop": "Desktop",
+        "source_manual": "Manual",
+        "source_tray": "Tray",
+        "capture_hint": "Drag to select a screen region  |  Right-click or Esc to cancel",
+        "capture_fallback_warn": "Screenshot folder is not writable. Saved to temp directory instead; update folder in Settings.",
+        "capture_fail_warn": "Failed to save screenshot: both target and temp directories are unwritable.",
+        "pick_dir_title": "Select Screenshot Directory",
+        "pick_files_title": "Attach Local Files",
+        "pick_files_filter": "Supported Files (*.txt *.md *.py *.js *.ts *.tsx *.jsx *.json *.yaml *.yml *.toml *.ini *.csv *.log *.html *.css *.sql *.xml *.sh *.ps1 *.c *.cpp *.h *.java *.go *.rs *.png *.jpg *.jpeg *.webp);;All Files (*.*)",
+        "cfg_created_notice": "Default config created. Open Settings -> Models to add an API key or scan local models.",
+        "cfg_migrated_notice": "Migrated existing configuration to the standard user folder. All models and API keys were preserved.",
+        "cfg_readonly_notice": "Config folder is read-only ({err}). Running with temporary defaults.",
+        "ipc_config_mismatch": "QuickAsk is already running with config: {current}. Quit from tray first to switch configs.",
+        "keyring_missing_warn": "Some providers use keyring secrets ({providers}) but keyring is unavailable here. Re-enter API keys in Settings.",
+        "cfg_broken_title": "QuickAsk Config Error",
+        "cfg_broken_text": "Failed to load configuration file:\n{path}\n\nDetails: {err}",
+        "cfg_broken_btn_reset": "Backup & Reset to Defaults",
+        "cfg_broken_btn_open": "Open File & Exit",
+        "cfg_broken_btn_exit": "Exit",
+        "cfg_broken_recovered": "Corrupted config was backed up to {backup}; started with defaults.",
+        "hk_same_error": "Smart Ask and Region Screenshot hotkeys cannot be the same.",
+        "hk_occupied_error": "Global hotkey {spec} is already occupied by another app.",
+        "settings_saved": "Settings saved",
+        "open_dir_failed": "Failed to open screenshots folder: {err}",
+        "provider_added": "Added and switched to {label}",
+        "models_adapted_batch": "Auto-adapted {count} model(s) and ready to use",
+        "models_adapted_single": "Auto-adapted and switched to {label}",
+        "models_switched": "Switched active model to {label}",
+        "models_adapt_none": "All auto-connectable models are already ready",
+        "autostart_on": "Launch at startup enabled",
+        "autostart_off": "Launch at startup disabled",
+        "autostart_failed": "Failed to update startup setting: {err}",
+        "model_removed": "Removed model {label}",
+        "model_remove_not_found": "Model not found in config",
+        "screen_share_captured": "Captured live screen frame",
+        "screen_share_failed": "Live screen capture failed; sending text only",
+    },
+}
+
+
+def detect_system_lang() -> str:
+    """根据操作系统界面语言自动决定默认语言：中文系返回 'zh'，其余全球地区返回 'en'。"""
+    if os.name == "nt":
+        try:
+            lcid = int(ctypes.windll.kernel32.GetUserDefaultUILanguage())
+            primary_lang_id = lcid & 0x03FF
+            # 0x04 = LANG_CHINESE
+            return "zh" if primary_lang_id == 0x04 else "en"
+        except Exception:
+            pass
+    try:
+        loc = (locale.getlocale()[0] or os.environ.get("LANG") or "").lower()
+        if loc.startswith("zh") or "chinese" in loc:
+            return "zh"
+    except Exception:
+        pass
+    return "en"
+
+
+def resolve_lang(cfg: Dict[str, Any] | None = None) -> str:
+    """读取配置语言；未显式配置时自动跟随系统语言。"""
+    if isinstance(cfg, dict):
+        ui = cfg.get("ui")
+        if isinstance(ui, dict):
+            raw = str(ui.get("lang") or "").strip().lower()
+            if raw in SUPPORTED_LANGS:
+                return raw
+    return detect_system_lang()
+
+
+def t(key: str, lang: str = "zh", **kwargs: Any) -> str:
+    code = "en" if lang == "en" else "zh"
+    template = _STRINGS.get(code, _STRINGS["en"]).get(key) or _STRINGS["en"].get(key, key)
+    if kwargs:
+        try:
+            return template.format(**kwargs)
+        except Exception:
+            return template
+    return template

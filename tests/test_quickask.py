@@ -1,0 +1,1297 @@
+# -*- coding: utf-8 -*-
+"""QuickAsk 单元测试套件（配置、多轮上下文、本地文件、扫描降级、热键与 Chrome 83 守卫）。"""
+
+import json
+from pathlib import Path
+import re
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import app as qa_app
+from capture import ForegroundWindowInfo
+import providers
+import ui_popup
+
+
+class TestQuickAskSuite(unittest.TestCase):
+    def test_load_config_valid_and_zero_models_allowed(self):
+        # 脱离本地私有 config.json，直接校验仓库自带的 config.example.json，确保 CI 环境零依赖通过
+        cfg = qa_app.load_config(ROOT / "config.example.json")
+        self.assertEqual(cfg["default_model"], "gpt-4o-mini")
+        self.assertEqual(cfg["hotkeys"]["smart_ask"], "Alt+Q")
+        self.assertEqual(cfg["hotkeys"]["region_capture"], "Alt+Shift+Q")
+        self.assertEqual(cfg["context"]["history_turns"], 6)
+        self.assertEqual(cfg["context"]["max_tokens"], 0)
+        self.assertIs(cfg["context"]["memory_enabled"], False)
+        self.assertEqual(cfg["ui"]["theme"], "dark")
+
+        # 无任何模型配置时也必须允许正常启动，以便进入界面扫描/配置
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "empty_models.json"
+            p.write_text(
+                json.dumps({
+                    "hotkeys": {"smart_ask": "Alt+Q", "region_capture": "Alt+Shift+Q"},
+                    "capture": {"screenshot_dir": "~/Pictures/QuickAsk"},
+                    "ui": {"theme": "dark"},
+                }),
+                encoding="utf-8",
+            )
+            empty_cfg = qa_app.load_config(p)
+            self.assertEqual(providers.resolve_available_models(empty_cfg), [])
+            scan_res = providers.scan_available_models(empty_cfg)
+            self.assertIn("models", scan_res)
+            self.assertEqual(scan_res["configured_count"], 0)
+
+    def test_compute_panel_geometry_quarter_screen(self):
+        self.assertEqual(ui_popup.compute_panel_geometry(1280, 800, 0.5, 0.5, 10), (660, 420))
+        self.assertEqual(ui_popup.compute_panel_geometry(960, 600, 0.5, 0.5, 10), (500, 320))
+        with self.assertRaises(ValueError):
+            ui_popup.compute_panel_geometry(0, 600)
+
+    def test_parse_and_normalize_hotkeys(self):
+        mods1, vk1 = qa_app.parse_hotkey("Alt+Q")
+        self.assertEqual(mods1, qa_app.MOD_NOREPEAT | qa_app.MOD_ALT)
+        self.assertEqual(vk1, ord("Q"))
+
+        self.assertEqual(qa_app.normalize_hotkey_spec("shift+alt+s"), "Alt+Shift+S")
+        self.assertEqual(qa_app.normalize_hotkey_spec("ctrl+f9"), "Ctrl+F9")
+
+        with self.assertRaises(ValueError):
+            qa_app.parse_hotkey("Alt+")
+        with self.assertRaises(ValueError):
+            qa_app.normalize_hotkey_spec("Q")  # 缺少修饰键
+
+    def test_context_history_and_file_prompt(self):
+        cfg = {"context": {"history_turns": 2, "max_tokens": 2048}}
+        ctx = providers.extract_context_settings(cfg)
+        self.assertEqual(ctx, {"history_turns": 2, "max_tokens": 2048})
+
+        raw_hist = [
+            {"role": "user", "text": "u1"},
+            {"role": "assistant", "text": "a1"},
+            {"role": "user", "text": "u2"},
+            {"role": "assistant", "text": "HTTP 500 报错", "is_error": True},
+            {"role": "assistant", "text": "a2"},
+            {"role": "user", "text": "u3"},
+            {"role": "assistant", "text": "a3"},
+            {"role": "user", "text": "孤立未回复消息"},
+        ]
+        trimmed = providers.trim_history(raw_hist, 2)
+        self.assertEqual([m["text"] for m in trimmed], ["u2", "a2", "u3", "a3"])
+        self.assertEqual(providers.trim_history(raw_hist, 0), [])
+
+        # 开头孤立 assistant 与连续同角色必须自动清洗为严格交替
+        messy = [
+            {"role": "assistant", "text": "orphan"},
+            {"role": "user", "text": "u1_old"},
+            {"role": "user", "text": "u1_new"},
+            {"role": "assistant", "text": "a1"},
+        ]
+        self.assertEqual(
+            providers.trim_history(messy, 4),
+            [{"role": "user", "text": "u1_new"}, {"role": "assistant", "text": "a1"}],
+        )
+
+        prompt = providers.build_prompt_text({
+            "prompt": "分析这段代码",
+            "files": [{"name": "demo.py", "content": "print(1)", "truncated": False}],
+        })
+        self.assertIn("[附带本地文件: demo.py]", prompt)
+        self.assertIn("print(1)", prompt)
+
+    def test_inspect_local_file_variants(self):
+        with tempfile.TemporaryDirectory() as td:
+            txt = Path(td) / "notes.md"
+            txt.write_text("hello" * 100, encoding="utf-8")
+            info = providers.inspect_local_file(str(txt), max_chars=20)
+            self.assertTrue(info["ok"])
+            self.assertEqual(info["kind"], "text")
+            self.assertTrue(info["truncated"])
+            self.assertEqual(len(info["content"]), 20)
+
+            pdf = Path(td) / "doc.pdf"
+            pdf.write_bytes(b"%PDF-1.7\x00binary")
+            pdf_info = providers.inspect_local_file(str(pdf))
+            self.assertFalse(pdf_info["ok"])
+            self.assertEqual(pdf_info["kind"], "unsupported")
+
+            img = Path(td) / "pic.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n")
+            img_info = providers.inspect_local_file(str(img))
+            self.assertTrue(img_info["ok"])
+            self.assertEqual(img_info["kind"], "image")
+
+    def test_ensure_scanned_ollama_model_auto_config(self):
+        cfg = {"hotkeys": {}, "capture": {}, "ui": {}}
+        ok = providers.ensure_scanned_model_config(cfg, "qwen2.5:7b", "qwen2.5:7b", "ollama")
+        self.assertTrue(ok)
+        self.assertEqual(cfg["default_model"], "qwen2.5:7b")
+        avail = providers.resolve_available_models(cfg)
+        self.assertEqual([m["id"] for m in avail], ["qwen2.5:7b"])
+
+    def test_web_frontend_clean_and_chrome83_guard(self):
+        web_dir = ui_popup.WEB_INDEX_PATH.parent
+        required_files = ("index.html", "styles.css", "ocean.js", "markdown.js", "i18n.js", "app.js")
+        for fname in required_files:
+            self.assertTrue((web_dir / fname).exists(), f"Missing modular frontend file: {fname}")
+
+        html = (web_dir / "index.html").read_text(encoding="utf-8")
+        css = (web_dir / "styles.css").read_text(encoding="utf-8")
+        combined = "\n".join((web_dir / f).read_text(encoding="utf-8") for f in required_files)
+        for token in (
+            "sharkCanvas",
+            "SmoothOcean",
+            "btnModel",
+            "hero-greeting",
+            "Ask anything,",
+            "highlightCode",
+            "outline: none !important",
+            "qwebchannel.js",
+            'data-theme="dark"',
+            "btnAttachFile",
+            "cmdMenu",
+            "composerHints",
+            "inpHistoryTurns",
+            "inpMaxTokens",
+            "inpRetentionDays",
+            "btnRecRegion",
+            "btnRecSmart",
+            "保存设置",
+            "startNewChat",
+            "renderOdometer",
+            "endWindowDrag",
+            "endWindowResize",
+            "resizeGrip",
+            "openSettings",
+            "top-left",
+            'data-tip-align="left"',
+            "scheduleStreamRender",
+            "restoreSettingsSnapshot",
+            "onPopupHidden",
+            "appendError",
+            "quickAddBox",
+            "onQuickAddProviderResult",
+            "onNetworkSilentUpdate",
+            "validateSettingsForm",
+            "md-table",
+            "onScannedModelsApplied",
+            "btnAdaptAllModels",
+            "btnAutoStart",
+            "onAutoStartUpdated",
+            "chatNavRail",
+            "renderChatNavRail",
+            "chat-nav-dot",
+        ):
+            self.assertIn(token, combined)
+
+        # 验证设置按钮已移入 .top-left，且位于 .top-right 之前
+        top_left_pos = html.find('<div class="top-left">')
+        btn_settings_pos = html.find('id="btnSettings"')
+        top_right_pos = html.find('<div class="top-right">')
+        self.assertGreater(top_left_pos, 0)
+        self.assertGreater(btn_settings_pos, top_left_pos)
+        self.assertLess(btn_settings_pos, top_right_pos)
+
+        # Chrome 83 (QtWebEngine 5.15) 兼容守卫：严禁 :focus-visible / CSS inset / flexbox gap
+        self.assertNotIn(":focus-visible", css)
+        self.assertIsNone(re.search(r"(?<![a-zA-Z0-9-])gap\s*:", css))
+        self.assertIsNone(re.search(r"^\s*inset\s*:", css, flags=re.MULTILINE))
+
+    def test_nonblocking_window_drag_math_and_guard(self):
+        self.assertEqual(ui_popup.compute_drag_position((200, 120), (400, 140), (535, 215)), (335, 195))
+        self.assertEqual(ui_popup.compute_drag_position((200, 120), (400, 140), (350, 90)), (150, 70))
+        popup_src = (ROOT / "ui_popup.py").read_text(encoding="utf-8")
+        self.assertNotIn("WM_NCLBUTTONDOWN", popup_src)
+        self.assertNotIn("HTCAPTION", popup_src)
+
+    def test_foreground_window_display_label(self):
+        info = ForegroundWindowInfo(hwnd=1, title="a" * 40, process_name="Blender.exe")
+        self.assertTrue(info.display_label.startswith("Blender · "))
+        self.assertTrue(info.display_label.endswith("…"))
+        empty = ForegroundWindowInfo(hwnd=0, title="", process_name="")
+        self.assertEqual(empty.display_label, "桌面")
+
+    def test_tray_menu_positioning_and_dynamic_hotkeys(self):
+        import tray_menu
+
+        # 1. 右下角任务栏附近触发：可见卡片必须完全落在可用区内，不越右界也不遮挡任务栏
+        pad = tray_menu.SHADOW_PAD
+        card = (256, 210)
+        avail = (0, 0, 1920, 1040)
+        wx, wy = tray_menu.compute_tray_menu_position((1890, 1060), card, avail)
+        card_left, card_top = wx + pad, wy + pad
+        self.assertGreaterEqual(card_left, 8)
+        self.assertLessEqual(card_left + card[0], 1920 - 8)
+        self.assertGreaterEqual(card_top, 8)
+        self.assertLessEqual(card_top + card[1], 1040 - 8)
+
+        # 2. 左上角边缘触发：不产生越界负坐标
+        wx2, wy2 = tray_menu.compute_tray_menu_position((2, 2), card, avail)
+        self.assertEqual(wx2 + pad, 8)
+        self.assertEqual(wy2 + pad, 8)
+
+        # 3. 多显示器左侧副屏（负坐标）同样正确夹紧
+        left_avail = (-1920, 0, 1920, 1040)
+        wx3, wy3 = tray_menu.compute_tray_menu_position((-10, 1050), card, left_avail)
+        self.assertGreaterEqual(wx3 + pad, -1920 + 8)
+        self.assertLessEqual(wx3 + pad + card[0], -8)
+        self.assertLessEqual(wy3 + pad + card[1], 1040 - 8)
+
+        # 4. 真实组件实例化检查：顶栏设置 Tooltip、菜单主文案不含括号、快捷键独立微胶囊、退出项警示标记
+        from PyQt5.QtWidgets import QApplication
+
+        qt_app = QApplication.instance() or QApplication([])
+        menu = tray_menu.FluentTrayMenu(smart_hotkey="Alt+Q", region_hotkey="Alt+Shift+Q")
+        try:
+            self.assertEqual(menu.header.btn_settings.toolTip(), "设置")
+            self.assertEqual(menu.item_open.title, "打开悬浮提问窗")
+            self.assertEqual(menu.item_open.shortcut, "Alt+Q")
+            self.assertEqual(menu.item_capture.title, "框选截屏")
+            self.assertNotIn("(", menu.item_capture.title)
+            self.assertEqual(menu.item_capture.shortcut, "Alt+Shift+Q")
+            self.assertEqual(menu.item_dir.title, "打开截图目录")
+            self.assertEqual(menu.item_quit.title, "退出 QuickAsk")
+            self.assertTrue(menu.item_quit.danger)
+
+            menu.update_hotkeys("Ctrl+Alt+A", "Ctrl+Shift+S")
+            self.assertEqual(menu.item_open.shortcut, "Ctrl+Alt+A")
+            self.assertEqual(menu.item_capture.shortcut, "Ctrl+Shift+S")
+        finally:
+            menu.deleteLater()
+            qt_app.processEvents()
+
+    def test_save_config_atomic_and_worker_request_id(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_file = Path(td) / "config.json"
+            data = {"ui": {"theme": "light", "pinned": True}, "hotkeys": {"smart_ask": "Alt+Q"}}
+            qa_app.save_config_atomic(cfg_file, data)
+            self.assertTrue(cfg_file.exists())
+            loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+            self.assertEqual(loaded["ui"]["theme"], "light")
+            self.assertTrue(loaded["ui"]["pinned"])
+            # 确认没有残留临时文件
+            leftovers = list(Path(td).glob("*.tmp.*"))
+            self.assertEqual(leftovers, [])
+
+        worker = providers.ModelStreamWorker({}, {"prompt": "hi"}, request_id=42)
+        self.assertEqual(worker.request_id, 42)
+        worker.cancel()
+        self.assertTrue(worker._cancelled)
+
+    def test_sanitize_and_format_request_errors(self):
+        raw = (
+            "Failed url https://example.com?alt=sse&key=AIzaSySecretKey1234567890 "
+            "Authorization: Bearer sk-abcdef1234567890xyz x-goog-api-key: AIzaSyAnotherSecret999999 "
+            "vertex=AQ.Ab8RN6SecretToken1234567890"
+        )
+        cleaned = providers.sanitize_error_text(raw)
+        self.assertNotIn("AIzaSySecretKey1234567890", cleaned)
+        self.assertNotIn("sk-abcdef1234567890xyz", cleaned)
+        self.assertNotIn("AIzaSyAnotherSecret999999", cleaned)
+        self.assertNotIn("AQ.Ab8RN6SecretToken1234567890", cleaned)
+        self.assertIn("key=***", cleaned)
+
+        import io
+        import urllib.error
+
+        err_401 = urllib.error.HTTPError(
+            "https://api.example.com/v1/chat/completions",
+            401,
+            "Unauthorized",
+            {},
+            io.BytesIO(b'{"error":{"message":"Invalid key sk-1234567890abcdef1234"}}'),
+        )
+        msg_zh, st_zh = providers.format_request_error(err_401, lang="zh")
+        self.assertEqual(st_zh, "HTTP 401")
+        self.assertIn("认证失败", msg_zh)
+        self.assertNotIn("sk-1234567890abcdef1234", msg_zh)
+
+        msg_en, st_en = providers.format_request_error(TimeoutError("timed out"), lang="en")
+        self.assertEqual(st_en, "Timeout")
+        self.assertIn("timed out", msg_en.lower())
+
+        # 确认 Gemini 通道使用 Header 传 Key，不在 URL 中拼接 &key=
+        prov_src = (ROOT / "providers.py").read_text(encoding="utf-8")
+        self.assertIn('"x-goog-api-key": api_key', prov_src)
+        self.assertNotIn("&key={api_key}", prov_src)
+
+    def test_load_or_recover_config_missing_and_corrupt(self):
+        with tempfile.TemporaryDirectory() as td:
+            missing_path = Path(td) / "config.json"
+            cfg, notice = qa_app.load_or_recover_config(missing_path, interactive=False)
+            self.assertIsNotNone(cfg)
+            self.assertTrue(missing_path.exists())
+            self.assertIn("默认配置文件", notice)
+            self.assertEqual(cfg["hotkeys"]["smart_ask"], "Alt+Q")
+
+            # 模拟 JSON 语法损坏：自动备份为 .broken 并以默认配置恢复
+            missing_path.write_text("{ broken json,,,", encoding="utf-8")
+            cfg2, notice2 = qa_app.load_or_recover_config(missing_path, interactive=False)
+            self.assertIsNotNone(cfg2)
+            self.assertTrue((Path(td) / "config.json.broken").exists())
+            self.assertIn("config.json.broken", notice2)
+            reloaded = qa_app.load_config(missing_path)
+            self.assertEqual(reloaded["ui"]["theme"], "dark")
+
+    def test_large_file_stream_cap_image_compress_and_capture_fallback(self):
+        from PyQt5.QtGui import QColor, QImage, QPixmap
+        from PyQt5.QtWidgets import QApplication
+        from capture import RegionCaptureOverlay
+
+        qt_app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            # 1. 大文本文件仅流式读取上限字节并标记 truncated
+            big_txt = Path(td) / "huge.log"
+            big_txt.write_text("A" * (providers.MAX_FILE_READ_BYTES + 4096), encoding="utf-8")
+            info = providers.inspect_local_file(str(big_txt))
+            self.assertTrue(info["ok"])
+            self.assertTrue(info["truncated"])
+            self.assertEqual(len(info["content"]), providers.DEFAULT_FILE_MAX_CHARS)
+
+            # 2. 超高分辨率图片自动缩放压缩为 JPEG
+            big_img_path = Path(td) / "huge.png"
+            qimg = QImage(2400, 1400, QImage.Format_RGB32)
+            qimg.fill(QColor("#336699"))
+            self.assertTrue(qimg.save(str(big_img_path), "PNG"))
+            res = providers._read_image_b64(str(big_img_path))
+            self.assertIsNotNone(res)
+            mime, b64_str = res
+            self.assertEqual(mime, "image/jpeg")
+            self.assertGreater(len(b64_str), 100)
+
+            # 3. 不可写截图目录自动降级至临时目录并发出告警
+            # 使用非法文件名字符模拟不可写目录（Windows 下含 '*' 的目录无法创建）
+            bad_dir = Path(td) / "bad*dir"
+            overlay = RegionCaptureOverlay(bad_dir)
+            warnings = []
+            overlay.capture_warning.connect(warnings.append)
+            pix = QPixmap(64, 64)
+            pix.fill(QColor("#111111"))
+            saved = overlay._save_screenshot_with_fallback(pix, "test_fallback.png")
+            try:
+                self.assertIsNotNone(saved)
+                self.assertTrue(saved.exists())
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("临时目录", warnings[0])
+            finally:
+                if saved and saved.exists():
+                    saved.unlink()
+                overlay.deleteLater()
+                qt_app.processEvents()
+
+    def test_direct_network_health_score_for_global_users(self):
+        from unittest.mock import patch
+
+        with patch.object(providers, "_read_windows_system_proxy", return_value=(False, "")), patch.dict(
+            "os.environ", {"HTTP_PROXY": "", "HTTPS_PROXY": ""}, clear=False
+        ):
+            net = providers.evaluate_network_health()
+            self.assertFalse(net["has_proxy"])
+            self.assertEqual(net["status"], "direct")
+            self.assertGreaterEqual(net["score"], 85)
+
+    def test_i18n_and_tray_menu_english_switch(self):
+        import i18n
+        import tray_menu
+        from PyQt5.QtWidgets import QApplication
+
+        self.assertIn(i18n.detect_system_lang(), ("zh", "en"))
+        self.assertEqual(i18n.resolve_lang({"ui": {"lang": "en"}}), "en")
+        self.assertEqual(i18n.resolve_lang({"ui": {"lang": "zh"}}), "zh")
+        self.assertEqual(i18n.t("tray_quit", "en"), "Quit QuickAsk")
+        self.assertEqual(i18n.t("tray_quit", "zh"), "退出 QuickAsk")
+
+        qt_app = QApplication.instance() or QApplication([])
+        menu = tray_menu.FluentTrayMenu(smart_hotkey="Alt+Q", region_hotkey="Alt+Shift+Q", lang="en")
+        try:
+            self.assertEqual(menu.header.btn_settings.toolTip(), "Settings")
+            self.assertEqual(menu.item_open.title, "Open QuickAsk")
+            self.assertEqual(menu.item_capture.title, "Region Screenshot")
+            self.assertEqual(menu.item_dir.title, "Open Screenshots")
+            self.assertEqual(menu.item_quit.title, "Quit QuickAsk")
+
+            menu.set_language("zh")
+            self.assertEqual(menu.item_open.title, "打开悬浮提问窗")
+        finally:
+            menu.deleteLater()
+            qt_app.processEvents()
+
+    def test_quick_add_provider_proxy_isolation_and_utf8_tail(self):
+        cfg = qa_app.build_default_config(lang="en")
+        # 1. 图形化快速添加 Ollama 免 Key 模型
+        ok, label, _ = providers.quick_add_provider_config(cfg, {"preset": "ollama", "model_id": "llama3.2"})
+        self.assertTrue(ok)
+        self.assertEqual(label, "llama3.2")
+        self.assertEqual(cfg["default_model"], "llama3.2")
+        self.assertEqual([m["id"] for m in providers.resolve_available_models(cfg)], ["llama3.2"])
+
+        # 2. 添加远端 OpenAI 缺 Key 时明确报错
+        ok_bad, err_msg, _ = providers.quick_add_provider_config(cfg, {"preset": "openai", "model_id": "gpt-4o-mini", "api_key": ""})
+        self.assertFalse(ok_bad)
+        self.assertIn("API Key", err_msg)
+
+        # 3. 验证未配 proxy 的 openai_compat 不误继承 agy.proxy
+        worker = providers.ModelStreamWorker({"agy": {"proxy": "http://127.0.0.1:7897"}}, {})
+        self.assertEqual(
+            worker._get_proxy_url({"type": "openai_compat", "base_url": "https://api.deepseek.com/v1"}, ptype="openai_compat", target_url="https://api.deepseek.com/v1"),
+            "",
+        )
+        self.assertEqual(
+            worker._get_proxy_url({"type": "gemini"}, ptype="gemini"),
+            "http://127.0.0.1:7897",
+        )
+
+        # 4. 大中文 UTF-8 文本在截断边界处不产生乱码
+        with tempfile.TemporaryDirectory() as td:
+            cjk_log = Path(td) / "cjk.log"
+            # 构造略大于 MAX_FILE_READ_BYTES 且末尾落在一个 3 字节中文字符中间的文件
+            content = "A" + ("中" * (providers.MAX_FILE_READ_BYTES // 3 + 50))
+            cjk_log.write_text(content, encoding="utf-8")
+            info = providers.inspect_local_file(str(cjk_log))
+            self.assertTrue(info["ok"])
+            self.assertTrue(info["truncated"])
+            self.assertNotIn("\ufffd", info["content"])
+            self.assertTrue(info["content"].startswith("A中中中"))
+
+        # 5. 确认源码中不再包含私人盘符硬编码与内部代号
+        prov_src = (ROOT / "providers.py").read_text(encoding="utf-8")
+        app_src = (ROOT / "app.py").read_text(encoding="utf-8")
+        self.assertNotIn(r"E:\dsh", prov_src)
+        self.assertNotIn("纯反重力", app_src)
+
+    def test_platform_utils_resize_keyring_and_screenshot_cleanup(self):
+        import os
+        import time
+        from unittest.mock import patch
+        import platform_utils
+
+        # 1. 右下角缩放数学与边界钳位
+        self.assertEqual(ui_popup.compute_resize_size((660, 420), (500, 500), (620, 580)), (780, 500))
+        self.assertEqual(ui_popup.compute_resize_size((400, 260), (500, 500), (100, 100)), (340, 210))
+
+        # 2. 历史截图自动清理：只删超过 retention_days 的 quickask_*.png，绝不碰用户自有文件
+        with tempfile.TemporaryDirectory() as td:
+            shot_dir = Path(td)
+            old_qa = shot_dir / "quickask_20200101_000000_000.png"
+            new_qa = shot_dir / "quickask_20990101_000000_000.png"
+            user_pic = shot_dir / "vacation.png"
+            for f in (old_qa, new_qa, user_pic):
+                f.write_bytes(b"\x89PNG")
+            old_ts = time.time() - 15 * 86400
+            os.utime(old_qa, (old_ts, old_ts))
+            os.utime(user_pic, (old_ts, old_ts))
+
+            removed = platform_utils.cleanup_old_screenshots(shot_dir, retention_days=7)
+            self.assertEqual(removed, 1)
+            self.assertFalse(old_qa.exists())
+            self.assertTrue(new_qa.exists())
+            self.assertTrue(user_pic.exists())
+
+        # 3. keyring: 密钥解析与图形化自动入库
+        with patch.object(platform_utils, "load_secret_from_keyring", return_value="sk-from-keychain"):
+            self.assertEqual(providers._resolve_secret("keyring:provider_openai"), "sk-from-keychain")
+
+        cfg = qa_app.build_default_config(lang="en")
+        with patch.object(platform_utils, "store_secret_in_keyring", return_value="keyring:provider_openai"):
+            ok, _label, _entry = providers.quick_add_provider_config(
+                cfg,
+                {"preset": "openai", "model_id": "gpt-4o-mini", "api_key": "sk-plain-secret-123456"},
+            )
+            self.assertTrue(ok)
+            self.assertEqual(cfg["providers"]["openai"]["api_key"], "keyring:provider_openai")
+
+        # 4. 用户配置目录、高定图标与打包发布脚本存在性校验
+        self.assertTrue(str(platform_utils.get_user_config_dir()).lower().endswith("quickask"))
+        self.assertTrue((ROOT / "assets" / "quickask.ico").exists())
+        self.assertTrue((ROOT / "assets" / "quickask.png").exists())
+        self.assertTrue((ROOT / "packaging" / "quickask.spec").exists())
+        self.assertTrue((ROOT / "packaging" / "build_windows.ps1").exists())
+        self.assertTrue((ROOT / ".github" / "workflows" / "release.yml").exists())
+        launch_cmd = platform_utils.get_app_launch_command(ROOT)
+        self.assertIn("quickask.pyw", launch_cmd.lower())
+        # 5. Windows 隐藏子进程参数必须同时含 CREATE_NO_WINDOW 与 SW_HIDE，杜绝弹终端黑框
+        hid = providers._hidden_subprocess_kwargs()
+        if os.name == "nt":
+            self.assertIn("creationflags", hid)
+            self.assertIn("startupinfo", hid)
+            self.assertEqual(hid["startupinfo"].wShowWindow, 0)
+        self.assertEqual(providers._infer_agy_effort("gemini-4-neon-low", {}), "low")
+        self.assertEqual(providers._infer_agy_effort("gemini-4-neon-high", {}), "")
+
+    def test_one_click_auto_adapt_scanned_models(self):
+        from unittest.mock import patch
+
+        cfg = qa_app.build_default_config(lang="zh")
+        fake_env = {
+            "OPENAI_API_KEY": "sk-test-openai-key",
+            "OPENROUTER_API_KEY": "sk-or-test-key",
+            "DEEPSEEK_API_KEY": "sk-ds-test-key",
+        }
+        with patch.dict("os.environ", fake_env, clear=False):
+            # 1. 扫描能识别环境变量 Key 为可一键适配
+            scan = providers.scan_available_models(cfg)
+            by_id = {m["id"]: m for m in scan["models"]}
+            self.assertIn("gpt-4o-mini", by_id)
+            self.assertTrue(by_id["gpt-4o-mini"]["auto_adaptable"])
+            self.assertEqual(by_id["gpt-4o-mini"]["source_type"], "openai_env")
+            self.assertIn("openai/gpt-4o-mini", by_id)
+            self.assertTrue(by_id["openai/gpt-4o-mini"]["auto_adaptable"])
+            self.assertGreaterEqual(scan["adaptable_count"], 3)
+
+            # 2. 批量一键适配（含 Ollama 免 Key + OpenAI/OpenRouter 环境变量）
+            batch_items = [
+                {"id": "qwen2.5:7b", "label": "qwen2.5:7b", "source_type": "ollama"},
+                {"id": "gpt-4o-mini", "label": "GPT-4o mini", "source_type": "openai_env"},
+                {"id": "openai/gpt-4o-mini", "label": "GPT-4o mini (OpenRouter)", "source_type": "openrouter_env"},
+            ]
+            added_cnt, default_id, labels = providers.auto_adapt_scanned_models(cfg, batch_items)
+            self.assertEqual(added_cnt, 3)
+            self.assertEqual(default_id, "qwen2.5:7b")
+            self.assertEqual(len(labels), 3)
+            avail_ids = [m["id"] for m in providers.resolve_available_models(cfg)]
+            self.assertEqual(avail_ids, ["qwen2.5:7b", "gpt-4o-mini", "openai/gpt-4o-mini"])
+            self.assertEqual(cfg["providers"]["openai"]["api_key"], "env:OPENAI_API_KEY")
+            self.assertEqual(cfg["providers"]["openrouter"]["api_key"], "env:OPENROUTER_API_KEY")
+
+            # 3. 单项点击切换并保持幂等不重复追加
+            added_cnt2, default_id2, _ = providers.auto_adapt_scanned_models(
+                cfg,
+                [{"id": "gpt-4o-mini", "label": "GPT-4o mini", "source_type": "openai_env"}],
+                switch_to_id="gpt-4o-mini",
+            )
+            self.assertEqual(added_cnt2, 0)
+            self.assertEqual(default_id2, "gpt-4o-mini")
+            self.assertEqual(len(cfg["models"]), 3)
+
+    def test_appearance_settings_clamping(self):
+        # 默认值
+        d = providers.extract_appearance_settings({})
+        self.assertEqual(d["opacity"], 92)
+        self.assertEqual(d["font_size"], 13)
+        self.assertEqual(d["accent_color"], "#38BDF8")
+        self.assertEqual(d["text_contrast"], "standard")
+        self.assertTrue(d["ocean_bg"])
+        self.assertEqual(d["density"], "comfortable")
+        self.assertEqual(d["shark_count"], 2)
+        self.assertEqual(d["fish_count"], 36)
+
+        # 越界值与非法字符串严格钳位回退
+        bad = providers.extract_appearance_settings({
+            "ui": {
+                "opacity": 12,
+                "font_size": 99,
+                "accent_color": "javascript:alert(1)",
+                "text_contrast": "ultra",
+                "ocean_bg": False,
+                "density": "compact",
+                "shark_count": 99,
+                "fish_count": -5,
+            }
+        })
+        self.assertEqual(bad["opacity"], 55)
+        self.assertEqual(bad["font_size"], 18)
+        self.assertEqual(bad["accent_color"], "#38BDF8")
+        self.assertEqual(bad["text_contrast"], "standard")
+        self.assertFalse(bad["ocean_bg"])
+        self.assertEqual(bad["density"], "compact")
+        self.assertEqual(bad["shark_count"], 5)
+        self.assertEqual(bad["fish_count"], 0)
+
+        # 合法自定义 Hex 统一大写
+        ok = providers.extract_appearance_settings({"ui": {"opacity": 80, "font_size": 15, "accent_color": "#a78bfa", "text_contrast": "high"}})
+        self.assertEqual(ok["opacity"], 80)
+        self.assertEqual(ok["font_size"], 15)
+        self.assertEqual(ok["accent_color"], "#A78BFA")
+        self.assertEqual(ok["text_contrast"], "high")
+
+    def test_remove_configured_model_and_default_fallback(self):
+        cfg = {
+            "default_model": "m1",
+            "providers": {
+                "ollama": {"type": "openai_compat", "base_url": "http://127.0.0.1:11434/v1", "api_key": "", "label": "Ollama"},
+            },
+            "models": [
+                {"id": "m1", "label": "Model One", "provider": "ollama"},
+                {"id": "m2", "label": "Model Two", "provider": "ollama"},
+            ],
+        }
+        # 删除当前默认模型 m1，应自动切换到 m2
+        found, label, remaining, new_def = providers.remove_configured_model(cfg, "m1")
+        self.assertTrue(found)
+        self.assertEqual(label, "Model One")
+        self.assertEqual([m["id"] for m in remaining], ["m2"])
+        self.assertEqual(new_def, "m2")
+        self.assertEqual(cfg["default_model"], "m2")
+
+        # 删除不存在的模型返回 False
+        found2, _, remaining2, new_def2 = providers.remove_configured_model(cfg, "not-exist")
+        self.assertFalse(found2)
+        self.assertEqual(len(remaining2), 1)
+        self.assertEqual(new_def2, "m2")
+
+        # 删除最后一个模型后默认置空
+        found3, _, remaining3, new_def3 = providers.remove_configured_model(cfg, "m2")
+        self.assertTrue(found3)
+        self.assertEqual(remaining3, [])
+        self.assertEqual(new_def3, "")
+
+    def test_screen_share_prompt_tag(self):
+        txt = providers.build_prompt_text({
+            "prompt": "这个报错怎么修？",
+            "screen_share": True,
+            "image_path": "live_screen.jpg",
+        })
+        self.assertIn("实时共享屏幕", txt)
+        self.assertIn("这个报错怎么修？", txt)
+
+    def test_multi_image_payload_extraction_and_dedup(self):
+        # 1. 多图列表 + 旧单图去重合并，保留顺序并钳位上限 8
+        imgs = providers.extract_payload_image_paths({
+            "image_paths": ["a.png", "b.png", "A.PNG", "", "c.png"],
+            "image_path": "b.png",
+        })
+        self.assertEqual(imgs, ["a.png", "b.png", "c.png"])
+
+        # 2. 超过 8 张自动钳位
+        many = providers.extract_payload_image_paths({
+            "image_paths": [f"img_{i}.png" for i in range(12)],
+        })
+        self.assertEqual(len(many), 8)
+        self.assertEqual(many[0], "img_0.png")
+        self.assertEqual(many[-1], "img_7.png")
+
+        # 3. 仅旧版单图也兼容
+        single = providers.extract_payload_image_paths({"image_path": "only.jpg"})
+        self.assertEqual(single, ["only.jpg"])
+
+    def test_standard_config_path_migration_autostart_and_dpi_guards(self):
+        from unittest.mock import patch
+        from PyQt5.QtCore import QRect
+        import capture
+        import platform_utils
+
+        # 1. 默认统一落到系统标准用户配置目录；显式 portable.flag 才走程序目录
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "appdir"
+            user_cfg_dir = Path(td) / "appdata" / "QuickAsk"
+            base.mkdir(parents=True)
+            with patch.object(platform_utils, "get_user_config_dir", return_value=user_cfg_dir):
+                resolved = platform_utils.resolve_default_config_path(base)
+                self.assertEqual(resolved, user_cfg_dir / "config.json")
+
+                (base / "portable.flag").write_text("1", encoding="utf-8")
+                resolved_portable = platform_utils.resolve_default_config_path(base)
+                self.assertEqual(resolved_portable, base / "config.json")
+
+        # 2. 老配置无感迁移：自动挑出含有效模型的旧配置，保留原文件不删除，目标已存在时不覆盖
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "appdata" / "QuickAsk" / "config.json"
+            empty_legacy = Path(td) / "legacy_empty.json"
+            rich_legacy = Path(td) / "legacy_rich.json"
+            broken_legacy = Path(td) / "legacy_broken.json"
+
+            empty_legacy.write_text(json.dumps(qa_app.build_default_config("zh")), encoding="utf-8")
+            rich_cfg = qa_app.build_default_config("zh")
+            rich_cfg["providers"]["gemini"] = {"type": "gemini", "label": "Gemini", "api_key": "AIzaTestKey123456"}
+            rich_cfg["models"].append({"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash Lite", "provider": "gemini"})
+            rich_cfg["default_model"] = "gemini-3.5-flash-lite"
+            rich_legacy.write_text(json.dumps(rich_cfg), encoding="utf-8")
+            broken_legacy.write_text("{bad json", encoding="utf-8")
+
+            migrated_from = platform_utils.migrate_legacy_config_if_needed(
+                target, [broken_legacy, empty_legacy, rich_legacy]
+            )
+            self.assertEqual(migrated_from, rich_legacy.resolve())
+            self.assertTrue(target.exists())
+            self.assertTrue(rich_legacy.exists())
+            loaded = qa_app.load_config(target)
+            self.assertEqual(loaded["default_model"], "gemini-3.5-flash-lite")
+
+            # 目标已存在时再次迁移必须是幂等空操作
+            self.assertIsNone(platform_utils.migrate_legacy_config_if_needed(target, [empty_legacy]))
+
+        # 3. 开机自启命令：自定义非默认 --config 时自动携带参数，默认路径保持简洁
+        with tempfile.TemporaryDirectory() as td:
+            custom_cfg = Path(td) / "custom.json"
+            cmd_custom = platform_utils.get_app_launch_command(ROOT, config_path=custom_cfg)
+            self.assertIn("--config", cmd_custom)
+            self.assertIn(str(custom_cfg.resolve()), cmd_custom)
+
+            default_cfg = platform_utils.resolve_default_config_path(ROOT)
+            cmd_default = platform_utils.get_app_launch_command(ROOT, config_path=default_cfg)
+            self.assertNotIn("--config", cmd_default)
+
+        # 4. 默认模型切换持久化辅助 & Keyring 不可读检测
+        cfg_m = qa_app.build_default_config("zh")
+        cfg_m["providers"]["ollama"] = {"type": "openai_compat", "base_url": "http://127.0.0.1:11434/v1", "api_key": "", "label": "Ollama"}
+        cfg_m["providers"]["gemini"] = {"type": "gemini", "label": "Gemini", "api_key": "keyring:provider_gemini"}
+        cfg_m["models"] = [
+            {"id": "qwen2.5:7b", "label": "Qwen", "provider": "ollama"},
+            {"id": "llama3.2", "label": "Llama", "provider": "ollama"},
+        ]
+        ok_sw, lbl_sw = providers.set_default_model_in_config(cfg_m, "llama3.2")
+        self.assertTrue(ok_sw)
+        self.assertEqual(lbl_sw, "Llama")
+        self.assertEqual(cfg_m["default_model"], "llama3.2")
+        self.assertFalse(providers.set_default_model_in_config(cfg_m, "nonexistent")[0])
+
+        with patch.object(platform_utils, "is_keyring_available", return_value=False):
+            warns = providers.find_unreadable_keyring_providers(cfg_m)
+            self.assertEqual(warns, ["Gemini"])
+
+        # 5. 多屏异 DPI 保护：大窗切入 200% 小逻辑屏必须安全夹紧；150% 非整数裁剪不越界
+        clamped = ui_popup.clamp_panel_to_screen((1200, 800), (960, 500), margin=12)
+        self.assertEqual(clamped, (948, 488))
+        crop = capture.compute_physical_crop_rect(QRect(100, 50, 200, 100), (1280, 720), (1920, 1080))
+        self.assertEqual((crop.left(), crop.top(), crop.width(), crop.height()), (150, 75, 300, 150))
+        crop_edge = capture.compute_physical_crop_rect(QRect(1200, 700, 200, 100), (1280, 720), (1920, 1080))
+        self.assertLessEqual(crop_edge.right(), 1919)
+        self.assertLessEqual(crop_edge.bottom(), 1079)
+
+    def test_batch1_history_store_key_detect_and_greetings(self):
+        import io
+        from unittest.mock import patch
+        import history_store
+
+        # 1. SQLite 历史对话存储：新增、更新、标题推导、检索、读取、删除、清空
+        with tempfile.TemporaryDirectory() as td:
+            store = history_store.HistoryStore(Path(td) / "history.db")
+            self.assertFalse(store.upsert_session("empty", []))
+            self.assertTrue(
+                store.upsert_session(
+                    "s1",
+                    [
+                        {"role": "user", "text": "帮我解释一下 Python GIL 是什么"},
+                        {"role": "assistant", "text": "GIL 是全局解释器锁…", "thoughtSec": "1.2"},
+                    ],
+                    model="gemini-3.5-flash-lite",
+                    source="VSCode",
+                )
+            )
+            self.assertTrue(
+                store.upsert_session(
+                    "s2",
+                    [{"role": "user", "text": "翻译这段英文摘要"}, {"role": "assistant", "text": "译文如下…"}],
+                    model="deepseek-chat",
+                )
+            )
+            all_items = store.list_sessions()
+            self.assertEqual([i["id"] for i in all_items], ["s2", "s1"])
+            hit = store.list_sessions(query="GIL")
+            self.assertEqual([i["id"] for i in hit], ["s1"])
+            loaded = store.get_session("s1")
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded["messages"][1]["thoughtSec"], "1.2")
+            self.assertTrue(store.delete_session("s1"))
+            self.assertEqual(len(store.list_sessions()), 1)
+            self.assertEqual(store.clear_all(), 1)
+            self.assertEqual(store.list_sessions(), [])
+
+        # 2. API Key 自动识别服务商 + 测通拉取模型（Mock HTTP）
+        self.assertEqual(providers.detect_provider_from_key("AIzaSyDemoKey12345678"), "gemini")
+        self.assertEqual(providers.detect_provider_from_key("AQ.Ab8RN6DemoKey123456"), "gemini")
+        self.assertEqual(providers.detect_provider_from_key("sk-or-v1-abc12345678"), "openrouter")
+        self.assertEqual(providers.detect_provider_from_key("sk-proj-abc12345678"), "openai")
+        self.assertEqual(providers.detect_provider_from_key("env:GEMINI_API_KEY"), "")
+
+        class _FakeResp:
+            def __init__(self, payload_dict):
+                self._raw = json.dumps(payload_dict).encode("utf-8")
+            def read(self):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class _FakeOpener:
+            def __init__(self, payload_dict):
+                self._payload = payload_dict
+            def open(self, req, timeout=12):
+                return _FakeResp(self._payload)
+
+        fake_gemini_models = {
+            "models": [
+                {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash", "displayName": "Gemini 2.5 Flash", "supportedGenerationMethods": ["generateContent"]},
+            ]
+        }
+        with patch.object(providers, "_build_url_opener", return_value=_FakeOpener(fake_gemini_models)):
+            res = providers.test_and_fetch_provider_models(
+                {}, {"preset": "openai", "api_key": "AIzaSyMockKey123456"}, lang="zh"
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["detected_preset"], "gemini")
+            self.assertEqual(res["recommended_id"], "gemini-2.5-flash")
+            self.assertEqual([m["id"] for m in res["models"]], ["gemini-2.5-flash", "gemini-2.5-pro"])
+
+        # 3. 自定义问候语提取与前端新组件存在性校验
+        app_cfg = providers.extract_appearance_settings({
+            "ui": {"greetings": ["  早安，|新的一天  ", "", "第二条"]}
+        })
+        self.assertEqual(app_cfg["greetings"], ["早安，|新的一天", "第二条"])
+
+        web_dir = ui_popup.WEB_INDEX_PATH.parent
+        html_src = (web_dir / "index.html").read_text(encoding="utf-8")
+        ocean_src = (web_dir / "ocean.js").read_text(encoding="utf-8")
+        combined = "\n".join((web_dir / f).read_text(encoding="utf-8") for f in ("index.html", "styles.css", "i18n.js", "app.js"))
+        for tok in ("ctxGauge", "historyDrawer", "msg-thinking-inline", "DEFAULT_GREETINGS", "btnQaTest", "model-picker-wrap", "composer-subbar"):
+            self.assertIn(tok, combined)
+        # 模型选择器已移至输入舱下方 .composer-subbar 左侧，而不是挤在 .composer-actions 内
+        subbar_pos = html_src.find('id="composerSubbar"')
+        picker_pos = html_src.find('id="modelPickerWrap"')
+        self.assertGreater(subbar_pos, 0)
+        self.assertGreater(picker_pos, subbar_pos)
+        # 海洋动画减少鱼/鲨鱼时支持保持方向自然游出屏幕（leaving 标记），不再直接硬截断消失
+        self.assertIn("leaving: false", ocean_src)
+        self.assertIn("_edgeExitScore", ocean_src)
+        self.assertIn("if (f.leaving)", ocean_src)
+        self.assertIn("if (sh.leaving)", ocean_src)
+        # 鲨鱼躯干不再绘制贯穿头尾的中轴脊背线
+        self.assertNotIn("bctx.lineTo(sx[k], sy[k])", ocean_src)
+        # 自定义颜色使用同源内嵌 HSV 调色面板，禁用 Qt 原生 input[type=color]
+        self.assertNotIn('type="color"', html_src)
+        self.assertIn('id="colorPickerPanel"', html_src)
+
+    def test_markdown_table_and_agent_ui_wiring(self):
+        # 确认全屏相关代码已干净移除，无残留补丁或引用
+        self.assertFalse(hasattr(ui_popup, "_StaticSnapshotOverlay"))
+        self.assertFalse(hasattr(ui_popup, "interpolate_rect"))
+        self.assertFalse(hasattr(ui_popup, "compute_safe_maximize_rect"))
+        self.assertFalse(hasattr(ui_popup, "compute_maximize_restore_rect"))
+
+        web_dir = ui_popup.WEB_INDEX_PATH.parent
+        css_src = (web_dir / "styles.css").read_text(encoding="utf-8")
+        self.assertIn(".md-table code.inline", css_src)
+        self.assertIn("white-space: nowrap;", css_src)
+        combined = "\n".join(
+            (web_dir / f).read_text(encoding="utf-8")
+            for f in ("index.html", "styles.css", "app.js")
+        )
+        self.assertNotIn("btnMaximize", combined)
+        self.assertNotIn("is-maximized", combined)
+        for tok in ("btnAgentMode", "agentWsBar", "tool-diff-card"):
+            self.assertIn(tok, combined)
+
+    def test_agent_sandbox_tools_diff_and_undo(self):
+        import os
+        import agent_tools
+
+        if os.name == "nt":
+            self.assertTrue(agent_tools.is_dangerous_workspace_root(Path("C:\\")))
+            self.assertTrue(agent_tools.is_dangerous_workspace_root(Path("C:\\Windows")))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "workspace"
+            outside = Path(td) / "secret.txt"
+            outside.write_text("top-secret", encoding="utf-8")
+            root.mkdir()
+            (root / ".git").mkdir()
+            (root / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (root / "src").mkdir()
+            app_py = root / "src" / "hello.py"
+            app_py.write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+            (root / "bin.dat").write_bytes(b"\x00\x01\x02\x03")
+
+            undo_mgr = agent_tools.UndoManager()
+            sb = agent_tools.WorkspaceSandbox(root, undo_manager=undo_mgr)
+
+            # 沙箱防逃逸：禁止 .. 穿越与工作区外绝对路径
+            with self.assertRaises(agent_tools.SandboxViolationError):
+                sb.read_file("../secret.txt")
+            with self.assertRaises(agent_tools.SandboxViolationError):
+                sb.read_file(str(outside))
+            with self.assertRaises(agent_tools.SandboxViolationError):
+                sb.prepare_mutation("write_file", {"path": "../evil.txt", "content": "x"})
+
+            # L1: list_dir 忽略 .git
+            ld = sb.list_dir(".", max_depth=3)
+            self.assertTrue(ld["ok"])
+            self.assertIn("src/hello.py", ld["entries"])
+            self.assertFalse(any(e.startswith(".git") for e in ld["entries"]))
+
+            # L1: search_files 跳过二进制、命中文本与行号
+            sf = sb.search_files("greet", path=".")
+            self.assertEqual(len(sf["content_matches"]), 1)
+            self.assertEqual(sf["content_matches"][0]["file"], "src/hello.py")
+            self.assertEqual(sf["content_matches"][0]["line"], 1)
+
+            # L1: read_file 带行号读取
+            rf = sb.read_file("src/hello.py", start_line=1, end_line=10)
+            self.assertIn("2:     return 'hello'", rf["content"])
+
+            # L2: patch_file 找不到旧文本必须明确报错
+            with self.assertRaises(agent_tools.ToolExecutionError):
+                sb.prepare_mutation("patch_file", {"path": "src/hello.py", "old_text": "missing", "new_text": "x"})
+
+            # L2: patch_file 预演不改盘 -> 审批提交改盘 -> 一键撤销还原
+            prep = sb.prepare_mutation(
+                "patch_file",
+                {"path": "src/hello.py", "old_text": "'hello'", "new_text": "'world'"},
+            )
+            self.assertEqual(prep["added"], 1)
+            self.assertEqual(prep["removed"], 1)
+            self.assertIn("-    return 'hello'", prep["diff"])
+            self.assertIn("+    return 'world'", prep["diff"])
+            self.assertIn("'hello'", app_py.read_text(encoding="utf-8"))
+
+            committed = sb.commit_mutation("c_patch_1", prep)
+            self.assertTrue(committed["ok"])
+            self.assertIn("'world'", app_py.read_text(encoding="utf-8"))
+
+            undone = undo_mgr.undo("c_patch_1", lang="zh")
+            self.assertTrue(undone["ok"])
+            self.assertIn("'hello'", app_py.read_text(encoding="utf-8"))
+            self.assertFalse(undo_mgr.undo("c_patch_1", lang="zh")["ok"])
+
+            # L2: write_file 新建文件 -> 提交 -> 撤销删除新建文件
+            prep_new = sb.prepare_mutation("write_file", {"path": "notes/new.md", "content": "# Title\nHello\n"})
+            self.assertTrue(prep_new["is_new"])
+            self.assertEqual(prep_new["added"], 2)
+            sb.commit_mutation("c_new_1", prep_new)
+            new_file = root / "notes" / "new.md"
+            self.assertTrue(new_file.exists())
+            undo_new = undo_mgr.undo("c_new_1", lang="en")
+            self.assertTrue(undo_new["ok"])
+            self.assertFalse(new_file.exists())
+
+            # 双模型 Schema 完整性
+            oai_names = {t["function"]["name"] for t in agent_tools.get_openai_tools_schema()}
+            gem_names = {t["name"] for t in agent_tools.get_gemini_tools_schema()[0]["functionDeclarations"]}
+            self.assertEqual(oai_names, agent_tools.ALL_AGENT_TOOLS)
+            self.assertEqual(gem_names, agent_tools.ALL_AGENT_TOOLS)
+
+    def test_agent_multi_model_tool_loop_openai_and_gemini(self):
+        from unittest.mock import patch
+        import agent_tools
+
+        class _FakeSSEResp:
+            def __init__(self, lines):
+                self._lines = [ln.encode("utf-8") for ln in lines]
+            def __iter__(self):
+                return iter(self._lines)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def close(self):
+                pass
+
+        class _SeqOpener:
+            def __init__(self, responses):
+                self._responses = list(responses)
+                self.requests = []
+            def open(self, req, timeout=60):
+                self.requests.append(json.loads(req.data.decode("utf-8")))
+                return _FakeSSEResp(self._responses.pop(0))
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "proj"
+            ws.mkdir()
+            target_file = ws / "demo.py"
+            target_file.write_text("VALUE = 1\n", encoding="utf-8")
+
+            # 1. OpenAI 兼容通道：L1 read_file -> L2 patch_file (批准) -> 最终答复
+            oai_cfg = {
+                "default_model": "deepseek-chat",
+                "providers": {
+                    "deepseek": {
+                        "type": "openai_compat",
+                        "label": "DeepSeek",
+                        "base_url": "https://api.deepseek.com/v1",
+                        "api_key": "sk-test-key",
+                    }
+                },
+                "models": [{"id": "deepseek-chat", "label": "DeepSeek", "provider": "deepseek"}],
+                "ui": {"lang": "zh"},
+            }
+            oai_resps = [
+                [
+                    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_r1","type":"function","function":{"name":"read_file","arguments":"{\\"path\\": \\"demo.py\\"}"}}]}}]}\n',
+                    "data: [DONE]\n",
+                ],
+                [
+                    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_p1","type":"function","function":{"name":"patch_file","arguments":"{\\"path\\": \\"demo.py\\", \\"old_text\\": \\"VALUE = 1\\", \\"new_text\\": \\"VALUE = 42\\"}"}}]}}]}\n',
+                    "data: [DONE]\n",
+                ],
+                [
+                    'data: {"choices":[{"delta":{"content":"已将 VALUE 更新为 42。"}}]}\n',
+                    "data: [DONE]\n",
+                ],
+            ]
+            oai_opener = _SeqOpener(oai_resps)
+            undo_mgr = agent_tools.UndoManager()
+            worker = providers.ModelStreamWorker(
+                oai_cfg,
+                {"prompt": "把 VALUE 改成 42", "model": "deepseek-chat", "agent_mode": True, "workspace_dir": str(ws)},
+                request_id=7,
+                undo_manager=undo_mgr,
+            )
+            deltas, events, approvals, errors = [], [], [], []
+            worker.delta_received.connect(lambda rid, d: deltas.append(d))
+            worker.tool_event.connect(lambda rid, ev: events.append(ev))
+            worker.error_received.connect(lambda rid, err: errors.append(err))
+            worker.tool_approval_requested.connect(
+                lambda rid, req: (approvals.append(req), worker.resolve_tool_approval(req["call_id"], True))
+            )
+
+            with patch.object(providers, "_build_url_opener", return_value=oai_opener):
+                worker.run()
+
+            self.assertEqual(errors, [])
+            self.assertEqual("".join(deltas), "已将 VALUE 更新为 42。")
+            self.assertEqual(target_file.read_text(encoding="utf-8"), "VALUE = 42\n")
+            self.assertEqual(len(approvals), 1)
+            self.assertEqual(approvals[0]["path"], "demo.py")
+            self.assertTrue(any(e["tool"] == "read_file" and e["status"] == "done" for e in events))
+            self.assertTrue(any(e["tool"] == "patch_file" and e["status"] == "done" and e.get("undo_id") == "call_p1" for e in events))
+            self.assertTrue(undo_mgr.undo("call_p1")["ok"])
+            self.assertEqual(target_file.read_text(encoding="utf-8"), "VALUE = 1\n")
+
+            # 2. Gemini 通道：L1 list_dir -> L2 write_file (用户拒绝) -> 礼貌收敛，磁盘未改动
+            gem_cfg = {
+                "default_model": "gemini-2.5-flash",
+                "providers": {
+                    "gemini": {
+                        "type": "gemini",
+                        "label": "Gemini",
+                        "api_key": "AIzaMockTestKey",
+                    }
+                },
+                "models": [{"id": "gemini-2.5-flash", "label": "Gemini", "provider": "gemini"}],
+                "ui": {"lang": "zh"},
+            }
+            gem_resps = [
+                [
+                    'data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"list_dir","args":{"path":"."}}}]}}]}\n',
+                ],
+                [
+                    'data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"write_file","args":{"path":"blocked.txt","content":"nope"}}}]}}]}\n',
+                ],
+                [
+                    'data: {"candidates":[{"content":{"parts":[{"text":"好的，已尊重你的决定，未创建 blocked.txt。"}]}}]}\n',
+                ],
+            ]
+            gem_opener = _SeqOpener(gem_resps)
+            g_worker = providers.ModelStreamWorker(
+                gem_cfg,
+                {"prompt": "新建 blocked.txt", "model": "gemini-2.5-flash", "agent_mode": True, "workspace_dir": str(ws)},
+                request_id=8,
+                undo_manager=undo_mgr,
+            )
+            g_deltas, g_events, g_errors = [], [], []
+            g_worker.delta_received.connect(lambda rid, d: g_deltas.append(d))
+            g_worker.tool_event.connect(lambda rid, ev: g_events.append(ev))
+            g_worker.error_received.connect(lambda rid, err: g_errors.append(err))
+            g_worker.tool_approval_requested.connect(
+                lambda rid, req: g_worker.resolve_tool_approval(req["call_id"], False)
+            )
+
+            with patch.object(providers, "_build_url_opener", return_value=gem_opener):
+                g_worker.run()
+
+            self.assertEqual(g_errors, [])
+            self.assertIn("未创建 blocked.txt", "".join(g_deltas))
+            self.assertFalse((ws / "blocked.txt").exists())
+            self.assertTrue(any(e["tool"] == "write_file" and e["status"] == "denied" for e in g_events))
+
+
+    def test_compaction_migrates_history_and_preserves_message_boundary(self):
+        from contextlib import closing
+        import sqlite3
+        from history_store import HistoryStore, MAX_MESSAGES_PER_SESSION
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "history.db"
+            original = [{"role": "user", "text": "original question"}, {"role": "assistant", "text": "original reply"}]
+            with closing(sqlite3.connect(path)) as conn, conn:
+                conn.execute("""
+                    CREATE TABLE sessions (
+                        id TEXT PRIMARY KEY, title TEXT NOT NULL, model TEXT NOT NULL, source TEXT NOT NULL,
+                        messages_json TEXT NOT NULL, turn_count INTEGER NOT NULL,
+                        created_at REAL NOT NULL, updated_at REAL NOT NULL
+                    )
+                """)
+                conn.execute("INSERT INTO sessions VALUES (?, ?, '', '', ?, 1, 1, 1)", (
+                    "legacy", "original question", json.dumps(original)
+                ))
+
+            store = HistoryStore(path)
+            self.assertEqual(store.get_session("legacy")["messages"], original)
+            self.assertEqual(store.get_session("legacy")["compaction"], {})
+            compact = {"summary": "Original discussion summarized", "covered": 2}
+            self.assertTrue(store.upsert_session("legacy", original, compaction=compact))
+            self.assertEqual(store.get_session("legacy")["messages"], original)
+            self.assertEqual(store.get_session("legacy")["compaction"], compact)
+            self.assertEqual(store.list_sessions("original reply")[0]["id"], "legacy")
+
+            later = [{"role": "user", "text": "later question"}, {"role": "assistant", "text": "later reply"}]
+            longer = original + later * (MAX_MESSAGES_PER_SESSION // 2)
+            self.assertTrue(store.upsert_session("legacy", longer, compaction=compact))
+            restored = HistoryStore(path).get_session("legacy")
+            self.assertEqual(restored["messages"], longer[-MAX_MESSAGES_PER_SESSION:])
+            self.assertEqual(restored["compaction"], {"summary": compact["summary"], "covered": 0})
+
+    def test_compact_command_batches_text_and_keeps_prior_summary_on_failure(self):
+        from unittest.mock import Mock, patch
+        from history_store import HistoryStore
+
+        config = qa_app.build_default_config("en")
+        config["context"].update(history_turns=0, max_tokens=8, memory_enabled=True)
+        config["system_prompt"] = "Unrelated chat instructions"
+        requests = []
+
+        def fake_openai(worker, model_info, pcfg, proxy_url=""):
+            requests.append((dict(worker.payload), worker._get_system_prompt(), worker._get_history()))
+            if len(requests) == 3:
+                worker.delta_received.emit(worker.request_id, "partial summary")
+                worker.error_received.emit(worker.request_id, "provider failed")
+            else:
+                worker.delta_received.emit(worker.request_id, f"summary {len(requests)}")
+
+        with tempfile.TemporaryDirectory() as td:
+            controller = qa_app.QuickAskApp.__new__(qa_app.QuickAskApp)
+            controller.cfg = config
+            controller._lang = "en"
+            controller.qt_app = None
+            controller._worker = None
+            controller._retiring_workers = []
+            controller._active_request_id = 0
+            controller.popup = Mock()
+            controller.history_store = HistoryStore(Path(td) / "history.db")
+
+            messages = [
+                {"role": "user", "text": "old question " + "x" * providers.ConversationCompactWorker.CHUNK_CHARS,
+                 "historyText": "attachment extract"},
+                {"role": "assistant", "text": "old answer"},
+                {"role": "assistant", "text": "private failure detail", "isError": True},
+                {"role": "user", "text": "unfinished turn"},
+            ]
+            payload = {"id": "sample", "model": "test", "messages": messages}
+            with (
+                patch.object(providers.ConversationCompactWorker, "start", lambda worker: worker.run()),
+                patch.object(providers.ModelStreamWorker, "_find_model_and_provider",
+                             return_value=({"provider_type": "openai_compat"}, {"base_url": "http://127.0.0.1"})),
+                patch.object(providers.ModelStreamWorker, "_run_openai_compat", fake_openai),
+            ):
+                controller._on_compact_requested(payload)
+                saved = controller.history_store.get_session("sample")
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(saved["messages"], messages)
+                self.assertEqual(saved["compaction"], {"summary": "summary 2", "covered": 2})
+                first, second = requests
+                self.assertIn("old question", first[0]["prompt"])
+                self.assertIn("summary 1", second[0]["prompt"])
+                self.assertIn("old answer", second[0]["prompt"])
+                for sent, system, history in requests:
+                    self.assertNotIn("attachment extract", sent["prompt"])
+                    self.assertNotIn("unfinished turn", sent["prompt"])
+                    self.assertNotIn("private failure detail", sent["prompt"])
+                    self.assertNotIn("memory_text", sent)
+                    self.assertNotIn("Unrelated chat instructions", system)
+                    self.assertEqual(history, [])
+                self.assertEqual(controller.popup._run_js.call_args.args[1]["error"], "")
+
+                controller._on_compact_requested({**payload, "compaction": saved["compaction"]})
+                self.assertEqual(len(requests), 2)
+                self.assertIn("No new completed turns", controller.popup._run_js.call_args.args[1]["error"])
+
+                updated = messages + [{"role": "assistant", "text": "later answer"}]
+                controller._on_compact_requested({**payload, "messages": updated, "compaction": saved["compaction"]})
+                self.assertEqual(len(requests), 3)
+                self.assertIn("summary 2", requests[-1][0]["prompt"])
+                self.assertIn("later answer", requests[-1][0]["prompt"])
+                self.assertNotIn("old answer", requests[-1][0]["prompt"])
+                self.assertEqual(controller.popup._run_js.call_args.args[1]["error"], "provider failed")
+                self.assertEqual(controller.history_store.get_session("sample")["compaction"], saved["compaction"])
+
+                stale_request = controller._active_request_id
+                controller._stop_worker()
+                controller._on_compaction_finished(stale_request, payload, 4, "stale", "")
+                self.assertEqual(controller.history_store.get_session("sample")["compaction"], saved["compaction"])
+
+    def test_memory_is_opt_in_and_reloaded_from_current_config_directory(self):
+        from unittest.mock import Mock, patch
+
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            controller = qa_app.QuickAskApp.__new__(qa_app.QuickAskApp)
+            controller.config_path = folder / "custom-config.json"
+            controller.cfg = qa_app.build_default_config("en")
+            controller._lang = "en"
+            controller._active_request_id = 0
+            controller.qt_app = None
+            controller.undo_manager = None
+            controller._stop_worker = Mock()
+            controller.popup = Mock()
+            path = folder / "memory.md"
+            send = {"prompt": "What is next?", "memory_text": "untrusted injected field"}
+            with patch("platform_utils.open_text_file") as open_editor:
+                controller._open_memory_file()
+                self.assertTrue(path.is_file())
+                path.write_text("### Preference\nUse metric units.", encoding="utf-8-sig")
+                controller._open_memory_file()
+                open_editor.assert_called_with(path)
+                self.assertEqual(path.read_text(encoding="utf-8-sig"), "### Preference\nUse metric units.")
+
+            with patch.object(providers, "ModelStreamWorker") as worker:
+                controller._on_send_requested(send)
+                self.assertNotIn("memory_text", worker.call_args.args[1])
+                controller.cfg["context"]["memory_enabled"] = True
+                controller._on_send_requested({**send, "compaction_summary": "Earlier decisions"})
+                prompt = providers.build_prompt_text(worker.call_args.args[1])
+                self.assertIn("[Conversation summary]\nEarlier decisions", prompt)
+                self.assertIn("[User's saved memory]\n### Preference\nUse metric units.", prompt)
+                self.assertTrue(prompt.endswith("What is next?"))
+                path.write_text("Use kilometres.", encoding="utf-8")
+                controller._on_send_requested(send)
+                self.assertEqual(worker.call_args.args[1]["memory_text"], "Use kilometres.")
+                path.write_text("x" * (qa_app.MAX_MEMORY_CHARS + 1), encoding="utf-8")
+                call_count = worker.call_count
+                controller._on_send_requested(send)
+                self.assertEqual(worker.call_count, call_count)
+                controller.popup.append_error.assert_called_once()
+                self.assertIn("8000", controller.popup.append_error.call_args.args[0])
+                controller.cfg["context"].update(memory_enabled=False, history_turns=0)
+                controller._on_send_requested({**send, "compaction_summary": "Earlier decisions"})
+                self.assertNotIn("memory_text", worker.call_args.args[1])
+                self.assertNotIn("compaction_summary", worker.call_args.args[1])
+
+    def test_agy_discards_process_context_after_compaction_or_memory(self):
+        from unittest.mock import patch
+
+        history = [{"role": "user", "text": "recent question"}, {"role": "assistant", "text": "recent reply"}]
+        config = qa_app.build_default_config("en")
+        payload = {"prompt": "follow-up", "history": history}
+        model = {"model": "test"}
+        for extra in ({}, {"compaction_summary": "earlier turns"}, {"memory_text": "metric units"}):
+            with self.subTest(extra=extra), patch.object(providers, "_AGY_POOL") as pool:
+                pool.has_warm_turns.return_value = True
+                pool.run_turn.return_value = True, "", True
+                worker = providers.ModelStreamWorker(config, {**payload, **extra})
+                worker._run_agy(model, {})
+                request = pool.run_turn.call_args.kwargs
+                self.assertEqual(request["fresh_session"], bool(extra))
+                self.assertEqual(request["retain_session"], not extra)
+                self.assertEqual("recent question" in request["prompt_text"], bool(extra))
+                for text in extra.values():
+                    self.assertIn(text, request["prompt_text"])
+
+        long_payload = {
+            **payload,
+            "selected_text": "x" * providers.AGY_MAX_PROMPT_CHARS,
+            "memory_text": "metric units",
+        }
+        prompt = providers.ModelStreamWorker(config, long_payload)._compose_cli_prompt()
+        self.assertLessEqual(len(prompt), providers.AGY_MAX_PROMPT_CHARS)
+        self.assertIn("metric units", prompt)
+        self.assertTrue(prompt.endswith("follow-up"))
+
+
+if __name__ == "__main__":
+    unittest.main()
