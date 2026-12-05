@@ -93,6 +93,7 @@ def build_default_config(lang: Optional[str] = None) -> Dict[str, Any]:
         "agent": {
             "enabled": False,
             "workspace_dir": "",
+            "recent_workspaces": [],
         },
         "ui": {
             "theme": "dark",
@@ -129,6 +130,7 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
     cfg.setdefault("agent", {})
     cfg["agent"].setdefault("enabled", False)
     cfg["agent"].setdefault("workspace_dir", "")
+    cfg["agent"].setdefault("recent_workspaces", [])
     cfg.setdefault("ui", {})
     cfg["ui"].setdefault("theme", "dark")
     cfg["ui"].setdefault("pinned", False)
@@ -626,6 +628,7 @@ class QuickAskApp:
         self._stop_worker()
         send_payload = dict(payload)
         send_payload.pop("memory_text", None)
+        send_payload["workspace_dir"] = str((self.cfg.get("agent") or {}).get("workspace_dir") or "")
         if not extract_context_settings(self.cfg)["history_turns"]:
             send_payload.pop("compaction_summary", None)
         if (self.cfg.get("context") or {}).get("memory_enabled") is True:
@@ -745,19 +748,51 @@ class QuickAskApp:
             pass
 
     def _on_workspace_dir_changed(self, path_str: str) -> None:
-        self.cfg.setdefault("agent", {})["workspace_dir"] = str(path_str or "").strip()
+        from agent_tools import SandboxViolationError, recent_workspace_dirs, resolve_workspace_root
+        from i18n import t
+
+        if any(
+            worker is not None and worker.isRunning() and worker.payload.get("agent_mode")
+            for worker in (self._worker, *self._retiring_workers)
+        ):
+            self.popup.set_status(t("workspace_switch_busy", self._lang))
+            return
+
         try:
-            save_config_atomic(self.config_path, self.cfg)
-        except OSError:
-            pass
+            workspace_dir = str(resolve_workspace_root(path_str))
+        except SandboxViolationError:
+            self.popup.set_status(t("workspace_root_blocked", self._lang))
+            return
+        except (OSError, ValueError, RuntimeError):
+            self.popup.set_status(t("workspace_unavailable", self._lang, path=path_str))
+            return
+
+        agent_cfg = self.cfg.get("agent") or {}
+        candidate = {
+            **agent_cfg,
+            "workspace_dir": workspace_dir,
+            "recent_workspaces": recent_workspace_dirs(agent_cfg, selected=workspace_dir),
+        }
+        try:
+            save_config_atomic(self.config_path, {**self.cfg, "agent": candidate})
+        except OSError as exc:
+            self.popup.set_status(t("workspace_save_failed", self._lang, err=exc))
+            return
+        self.cfg["agent"] = candidate
+        self.popup._run_js("onWorkspaceDirChanged", workspace_dir)
 
     def _on_tool_approval_decided(self, call_id: str, approved: bool) -> None:
-        worker = getattr(self, "_worker", None)
-        if worker is not None and hasattr(worker, "resolve_tool_approval"):
+        from i18n import t
+
+        worker = self._worker
+        if worker is not None and worker.isRunning() and call_id.startswith(f"{self._active_request_id}:"):
             worker.resolve_tool_approval(call_id, approved)
+        else:
+            self.popup.set_status(t("workspace_approval_expired", self._lang))
 
     def _on_tool_undo_requested(self, call_id: str) -> None:
-        res = self.undo_manager.undo(call_id, lang=self._lang)
+        workspace = str((self.cfg.get("agent") or {}).get("workspace_dir") or "")
+        res = self.undo_manager.undo(call_id, lang=self._lang, workspace_dir=workspace)
         self.popup.emit_tool_undo_result(res)
 
     def _on_worker_error(self, req_id: int, error_text: str) -> None:

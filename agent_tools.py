@@ -44,6 +44,7 @@ MAX_DIFF_LINES = 160
 L1_TOOLS = frozenset({"list_dir", "search_files", "read_file"})
 L2_TOOLS = frozenset({"write_file", "patch_file"})
 ALL_AGENT_TOOLS = L1_TOOLS | L2_TOOLS
+MAX_RECENT_WORKSPACES = 5
 
 
 class SandboxViolationError(PermissionError):
@@ -80,6 +81,44 @@ def is_dangerous_workspace_root(path: Path) -> bool:
             if norm == b or norm.startswith(b + "/"):
                 return True
     return False
+
+
+def resolve_workspace_root(root_dir: str | Path) -> Path:
+    if isinstance(root_dir, str) and not root_dir.strip():
+        raise ToolExecutionError("未选择工作区目录")
+    raw = Path(root_dir).expanduser()
+    if not raw.is_dir():
+        raise ToolExecutionError(f"工作区目录不存在: {raw}")
+    resolved = raw.resolve()
+    if is_dangerous_workspace_root(resolved):
+        raise SandboxViolationError(f"为确保系统安全，不允许将系统核心目录或磁盘根目录设为工作区: {resolved}")
+    return resolved
+
+
+def recent_workspace_dirs(agent_cfg: Dict[str, Any], *, selected: str = "") -> List[str]:
+    """按最近使用顺序返回目录，兼容只有当前工作区的旧配置。"""
+    entries = [selected, agent_cfg.get("workspace_dir")]
+    stored = agent_cfg.get("recent_workspaces")
+    if isinstance(stored, list):
+        entries.extend(stored)
+
+    paths: List[str] = []
+    seen = set()
+    for entry in entries:
+        if not isinstance(entry, str):
+            continue
+        entry = entry.strip()
+        if not entry or "\x00" in entry:
+            continue
+        path = os.path.abspath(os.path.expanduser(entry))
+        key = os.path.normcase(path)
+        if key in seen:
+            continue
+        paths.append(path)
+        seen.add(key)
+        if len(paths) == MAX_RECENT_WORKSPACES:
+            break
+    return paths
 
 
 def _looks_binary(sample: bytes) -> bool:
@@ -151,6 +190,7 @@ class UndoManager:
         call_id: str,
         *,
         abs_path: Path,
+        workspace_root: Path,
         rel_path: str,
         existed: bool,
         prev_bytes: Optional[bytes],
@@ -158,6 +198,7 @@ class UndoManager:
         with self._lock:
             self._entries[call_id] = {
                 "abs_path": Path(abs_path),
+                "workspace_root": workspace_root,
                 "rel_path": rel_path,
                 "existed": bool(existed),
                 "prev_bytes": prev_bytes,
@@ -170,7 +211,9 @@ class UndoManager:
                 old_id = self._order.pop(0)
                 self._entries.pop(old_id, None)
 
-    def undo(self, call_id: str, lang: str = "zh") -> Dict[str, Any]:
+    def undo(
+        self, call_id: str, lang: str = "zh", *, workspace_dir: Optional[str] = None
+    ) -> Dict[str, Any]:
         en = lang == "en"
         with self._lock:
             item = self._entries.get(call_id)
@@ -180,6 +223,20 @@ class UndoManager:
                     "call_id": call_id,
                     "error": "Undo record not found or expired." if en else "未找到对应的撤销快照或已过期。",
                 }
+            if workspace_dir is not None:
+                try:
+                    active_root = resolve_workspace_root(workspace_dir)
+                except (OSError, ValueError, RuntimeError):
+                    active_root = None
+                if active_root != item["workspace_root"]:
+                    return {
+                        "ok": False,
+                        "call_id": call_id,
+                        "error": (
+                            "Switch back to the workspace where the change was made before undoing it."
+                            if en else "请切回执行该修改的工作区后再撤销。"
+                        ),
+                    }
             if item.get("undone"):
                 return {
                     "ok": False,
@@ -189,13 +246,19 @@ class UndoManager:
             target: Path = item["abs_path"]
             rel_path: str = item["rel_path"]
             try:
+                if target.resolve() != target:
+                    return {
+                        "ok": False,
+                        "call_id": call_id,
+                        "error": "The file path has changed." if en else "文件路径已变化，无法撤销。",
+                    }
                 if item["existed"]:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(item["prev_bytes"] or b"")
                 else:
                     if target.exists() and target.is_file():
                         target.unlink()
-            except OSError as exc:
+            except (OSError, RuntimeError, ValueError) as exc:
                 return {
                     "ok": False,
                     "call_id": call_id,
@@ -218,13 +281,7 @@ class WorkspaceSandbox:
     """授权工作区文件沙箱：所有读写操作严格限制在 root 目录内部。"""
 
     def __init__(self, root_dir: str | Path, undo_manager: Optional[UndoManager] = None) -> None:
-        raw = Path(root_dir).expanduser()
-        if not raw.exists() or not raw.is_dir():
-            raise ToolExecutionError(f"工作区目录不存在: {raw}")
-        resolved = raw.resolve()
-        if is_dangerous_workspace_root(resolved):
-            raise SandboxViolationError(f"为确保系统安全，不允许将系统核心目录或磁盘根目录设为工作区: {resolved}")
-        self.root: Path = resolved
+        self.root = resolve_workspace_root(root_dir)
         self.undo_manager = undo_manager or UndoManager()
 
     def _is_within_root(self, candidate: Path) -> bool:
@@ -531,6 +588,7 @@ class WorkspaceSandbox:
         self.undo_manager.record(
             call_id,
             abs_path=target,
+            workspace_root=self.root,
             rel_path=rel,
             existed=existed,
             prev_bytes=prev_bytes,

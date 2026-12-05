@@ -1465,7 +1465,6 @@
         web_search: !!state.webSearch,
         screen_share: !!state.screenShare,
         agent_mode: !!state.agentMode,
-        workspace_dir: state.workspaceDir || '',
       }));
     }
   }
@@ -1956,10 +1955,13 @@
       elAgentWsBar.classList.toggle('visible', !!state.agentMode);
       elAgentWsBar.classList.toggle('needs-dir', !!state.agentMode && !state.workspaceDir);
     }
+    const workspacePopupRole = state.workspaceDir ? 'menu' : 'dialog';
     if (elBtnPickWorkspace) {
       elBtnPickWorkspace.dataset.tip = en ? 'Change authorized workspace folder' : '切换授权工作区目录';
+      elBtnPickWorkspace.setAttribute('aria-haspopup', workspacePopupRole);
     }
     if (elBtnChangeWorkspace) {
+      elBtnChangeWorkspace.setAttribute('aria-haspopup', workspacePopupRole);
       elBtnChangeWorkspace.textContent = state.workspaceDir
         ? (en ? 'Change' : '切换')
         : (en ? 'Select' : '选择');
@@ -1998,16 +2000,13 @@
         : (state.lang === 'en' ? 'Back to Chat Mode' : '已切回普通问答模式'));
     });
   }
-  if (elBtnPickWorkspace) {
-    elBtnPickWorkspace.addEventListener('click', () => {
-      if (bridge && bridge.pickWorkspaceDir) bridge.pickWorkspaceDir();
-    });
+  function openWorkspaceMenu(event) {
+    if (!bridge || !bridge.showWorkspaceMenu) return;
+    const anchor = event.currentTarget.getBoundingClientRect();
+    bridge.showWorkspaceMenu(Math.round(anchor.left), Math.round(anchor.bottom) + 4);
   }
-  if (elBtnChangeWorkspace) {
-    elBtnChangeWorkspace.addEventListener('click', () => {
-      if (bridge && bridge.pickWorkspaceDir) bridge.pickWorkspaceDir();
-    });
-  }
+  if (elBtnPickWorkspace) elBtnPickWorkspace.addEventListener('click', openWorkspaceMenu);
+  if (elBtnChangeWorkspace) elBtnChangeWorkspace.addEventListener('click', openWorkspaceMenu);
   if (elBtnAgentOff) {
     elBtnAgentOff.addEventListener('click', () => {
       setAgentMode(false, true, false);

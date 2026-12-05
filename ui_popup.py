@@ -146,12 +146,7 @@ class _QuickAskWebView(QWebEngineView):
         super().__init__(popup)
         self._popup = popup
 
-    def contextMenuEvent(self, event) -> None:
-        from i18n import resolve_lang
-
-        lang = resolve_lang(self._popup.cfg)
-        en = lang == "en"
-        page = self.page()
+    def create_popup_menu(self) -> QMenu:
         menu = QMenu(self)
         is_light = (self._popup.cfg.get("ui") or {}).get("theme") == "light"
         if is_light:
@@ -171,6 +166,14 @@ class _QuickAskWebView(QWebEngineView):
                 "QMenu::item:disabled { color:rgba(255,255,255,0.32); }"
             )
 
+        return menu
+
+    def contextMenuEvent(self, event) -> None:
+        from i18n import resolve_lang
+
+        en = resolve_lang(self._popup.cfg) == "en"
+        page = self.page()
+        menu = self.create_popup_menu()
         actions_spec = (
             (QWebEnginePage.Cut, "Cut" if en else "剪切"),
             (QWebEnginePage.Copy, "Copy" if en else "复制"),
@@ -526,30 +529,21 @@ class _PopupBridge(QObject):
     def setAgentMode(self, enabled: bool) -> None:
         self._popup.agent_mode_changed.emit(bool(enabled))
 
+    @pyqtSlot(int, int)
+    def showWorkspaceMenu(self, x: int, y: int) -> None:
+        self._popup.show_workspace_menu(QPoint(x, y))
+
     @pyqtSlot()
     def pickWorkspaceDir(self) -> None:
         from PyQt5.QtWidgets import QFileDialog
-        from agent_tools import is_dangerous_workspace_root
-        from i18n import resolve_lang
+        from i18n import resolve_lang, t
 
         lang = resolve_lang(self._popup.cfg)
-        en = lang == "en"
         cur_raw = str((self._popup.cfg.get("agent") or {}).get("workspace_dir") or "").strip()
         cur = str(Path(cur_raw).expanduser()) if cur_raw else str(Path.home())
-        title = "Select Agent Workspace Folder" if en else "选择 Agent 授权工作区目录"
-        chosen = QFileDialog.getExistingDirectory(self._popup, title, cur)
-        if not chosen:
-            return
-        if is_dangerous_workspace_root(Path(chosen)):
-            msg = (
-                "System or drive root cannot be used as an Agent workspace. Please pick a project folder."
-                if en else
-                "出于安全考虑，不能将磁盘根目录或系统目录设为工作区，请选择具体项目文件夹。"
-            )
-            self._popup.set_status(msg)
-            return
-        self._popup.workspace_dir_changed.emit(chosen)
-        self._popup._run_js("onWorkspaceDirChanged", chosen)
+        chosen = QFileDialog.getExistingDirectory(self._popup, t("workspace_pick_title", lang), cur)
+        if chosen:
+            self._popup.workspace_dir_changed.emit(chosen)
 
     @pyqtSlot(str, bool)
     def approveToolCall(self, call_id: str, approved: bool) -> None:
@@ -992,6 +986,34 @@ class QuickAskPopup(QWidget):
             lambda: evaluate_network_health(proxy_url, proxy_label),
             lambda res: res and self._run_js(fn_name, res),
         )
+
+    def show_workspace_menu(self, anchor: QPoint) -> None:
+        from agent_tools import recent_workspace_dirs
+        from i18n import resolve_lang, t
+
+        agent_cfg = self.cfg.get("agent") or {}
+        paths = recent_workspace_dirs(agent_cfg)
+        if not paths:
+            self._bridge.pickWorkspaceDir()
+            return
+
+        lang = resolve_lang(self.cfg)
+        current = recent_workspace_dirs({"workspace_dir": agent_cfg.get("workspace_dir")})
+        menu = self.web.create_popup_menu()
+        menu.setToolTipsVisible(True)
+        menu.addSection(t("workspace_recent", lang))
+        for path in paths:
+            label = menu.fontMetrics().elidedText(path, Qt.ElideMiddle, 440)
+            action = menu.addAction(label.replace("&", "&&"))
+            action.setToolTip(path)
+            action.setCheckable(True)
+            action.setChecked(path in current)
+            action.setEnabled(path not in current)
+            action.triggered.connect(lambda _checked=False, folder=path: self.workspace_dir_changed.emit(folder))
+        menu.addSeparator()
+        menu.addAction(t("workspace_browse", lang), self._bridge.pickWorkspaceDir)
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(self.web.mapToGlobal(anchor))
 
     def _on_web_ready(self) -> None:
         from i18n import resolve_lang

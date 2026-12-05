@@ -91,6 +91,10 @@ For instant, typewriter-fast replies (typically **0.2–0.9s** to first token), 
 - Enter `/compact` after a completed turn to summarize the conversation with the selected model. The chat keeps its original messages. Follow-up prompts use the summary with newer turns, and **Continue in Main App** copies the same compressed context and any draft.
 - In **Settings → General**, use **Edit memory.md** to open the memory file beside `config.json`. To include its contents in future prompts across chats, enable **Send Saved Memory with Prompts** and save settings. The switch starts off. Save the file as UTF-8 and keep it within 8,000 characters.
 
+## Agent workspaces
+
+In Agent mode, select **Change** to reopen one of the five most recently authorized folders or choose another folder. Finish or stop the active Agent request before switching. To undo an earlier file edit, switch back to the workspace where it was made.
+
 ## Default Shortcuts
 
 | Shortcut | Action |

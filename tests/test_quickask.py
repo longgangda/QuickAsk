@@ -1049,8 +1049,9 @@ class TestQuickAskSuite(unittest.TestCase):
             self.assertEqual(len(approvals), 1)
             self.assertEqual(approvals[0]["path"], "demo.py")
             self.assertTrue(any(e["tool"] == "read_file" and e["status"] == "done" for e in events))
-            self.assertTrue(any(e["tool"] == "patch_file" and e["status"] == "done" and e.get("undo_id") == "call_p1" for e in events))
-            self.assertTrue(undo_mgr.undo("call_p1")["ok"])
+            applied = next(e for e in events if e["tool"] == "patch_file" and e["status"] == "done")
+            self.assertEqual(applied["undo_id"], approvals[0]["call_id"])
+            self.assertTrue(undo_mgr.undo(applied["undo_id"])["ok"])
             self.assertEqual(target_file.read_text(encoding="utf-8"), "VALUE = 1\n")
 
             # 2. Gemini 通道：L1 list_dir -> L2 write_file (用户拒绝) -> 礼貌收敛，磁盘未改动
@@ -1291,6 +1292,153 @@ class TestQuickAskSuite(unittest.TestCase):
         self.assertLessEqual(len(prompt), providers.AGY_MAX_PROMPT_CHARS)
         self.assertIn("metric units", prompt)
         self.assertTrue(prompt.endswith("follow-up"))
+
+
+    def test_recent_workspaces_keep_legacy_selection_and_persist_latest_five(self):
+        from unittest.mock import Mock, patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            folders = [root / f"project-{index}" for index in range(7)]
+            for folder in folders:
+                folder.mkdir()
+
+            controller = qa_app.QuickAskApp.__new__(qa_app.QuickAskApp)
+            controller._lang = "en"
+            controller.config_path = root / "config.json"
+            controller.popup = Mock()
+            controller._worker = None
+            controller._retiring_workers = []
+            config = qa_app.build_default_config("en")
+            config["agent"] = {"enabled": True, "workspace_dir": str(folders[0])}
+            qa_app.save_config_atomic(controller.config_path, config)
+            controller.cfg = qa_app.load_config(controller.config_path)
+
+            controller._on_workspace_dir_changed(str(folders[1]))
+            self.assertEqual(controller.cfg["agent"]["recent_workspaces"], [str(folders[1]), str(folders[0])])
+            for folder in folders[2:]:
+                controller._on_workspace_dir_changed(str(folder))
+            saved = qa_app.load_config(controller.config_path)
+            self.assertTrue(saved["agent"]["enabled"])
+            self.assertEqual(saved["agent"]["workspace_dir"], str(folders[-1]))
+            self.assertEqual(saved["agent"]["recent_workspaces"], [str(p) for p in reversed(folders[2:])])
+            controller.popup._run_js.assert_called_with("onWorkspaceDirChanged", str(folders[-1]))
+
+            controller._on_workspace_dir_changed(str(folders[3]) + "/.")
+            order = [folders[3], folders[6], folders[5], folders[4], folders[2]]
+            self.assertEqual(controller.cfg["agent"]["recent_workspaces"], [str(p) for p in order])
+
+            controller.popup._run_js.reset_mock()
+            controller._on_workspace_dir_changed(str(root / "missing"))
+            self.assertIn("unavailable", controller.popup.set_status.call_args.args[0])
+            controller._on_workspace_dir_changed(root.anchor)
+            self.assertIn("blocked", controller.popup.set_status.call_args.args[0])
+            with patch.object(qa_app, "save_config_atomic", side_effect=OSError("read-only")):
+                controller._on_workspace_dir_changed(str(folders[0]))
+            self.assertIn("read-only", controller.popup.set_status.call_args.args[0])
+            controller.popup._run_js.assert_not_called()
+            self.assertEqual(controller.cfg["agent"]["workspace_dir"], str(folders[3]))
+            self.assertEqual(qa_app.load_config(controller.config_path)["agent"], controller.cfg["agent"])
+
+    def test_workspace_switch_waits_for_agent_and_sends_only_authorized_path(self):
+        from unittest.mock import Mock, patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            first, second = root / "first", root / "second"
+            first.mkdir()
+            second.mkdir()
+            controller = qa_app.QuickAskApp.__new__(qa_app.QuickAskApp)
+            controller._lang = "en"
+            controller._active_request_id = 4
+            controller._retiring_workers = []
+            controller.popup = Mock()
+            controller.qt_app = None
+            controller.undo_manager = None
+            controller.config_path = root / "config.json"
+            controller.cfg = qa_app.build_default_config("en")
+            controller.cfg["agent"]["workspace_dir"] = str(first)
+            running = Mock(payload={"agent_mode": True})
+            running.isRunning.return_value = True
+            controller._worker = running
+
+            controller._on_workspace_dir_changed(str(second))
+            self.assertEqual(controller.cfg["agent"]["workspace_dir"], str(first))
+            self.assertIn("Finish or stop", controller.popup.set_status.call_args.args[0])
+            controller._on_tool_approval_decided("3:repeat", True)
+            running.resolve_tool_approval.assert_not_called()
+            controller._on_tool_approval_decided("4:repeat", False)
+            running.resolve_tool_approval.assert_called_once_with("4:repeat", False)
+
+            controller._worker = None
+            controller._retiring_workers.append(running)
+            controller._on_workspace_dir_changed(str(second))
+            self.assertEqual(controller.cfg["agent"]["workspace_dir"], str(first))
+            running.isRunning.return_value = False
+            controller._on_workspace_dir_changed(str(second))
+            self.assertEqual(controller.cfg["agent"]["workspace_dir"], str(second))
+
+            with patch.object(providers, "ModelStreamWorker") as model_worker:
+                controller._on_send_requested({
+                    "prompt": "Inspect this project", "agent_mode": True, "workspace_dir": str(first)
+                })
+                self.assertEqual(model_worker.call_args.args[1]["workspace_dir"], str(second))
+
+    def test_workspace_undo_is_scoped_even_with_reused_provider_call_ids(self):
+        import agent_tools
+        from unittest.mock import Mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            first, second = root / "first", root / "second"
+            first.mkdir()
+            second.mkdir()
+            changes = agent_tools.UndoManager()
+            approvals = []
+            existed_before_approval = []
+            ids = []
+
+            for number, folder in enumerate((first, second), start=1):
+                sandbox = agent_tools.WorkspaceSandbox(folder, undo_manager=changes)
+                with self.assertRaises(agent_tools.SandboxViolationError):
+                    sandbox.resolve_path("../" + (second if folder == first else first).name)
+                cfg = qa_app.build_default_config("en")
+                worker = providers.ModelStreamWorker(cfg, {}, request_id=number)
+                def approve(_request_id, req, pending=worker, pending_folder=folder):
+                    approvals.append(req)
+                    existed_before_approval.append((pending_folder / "notes.txt").exists())
+                    pending.resolve_tool_approval(req["call_id"], True)
+
+                worker.tool_approval_requested.connect(approve)
+                result = worker._dispatch_agent_tool(
+                    sandbox, "same-provider-id", "write_file", {"path": "notes.txt", "content": folder.name}
+                )
+                self.assertTrue(result["ok"])
+                self.assertIn("+", approvals[-1]["diff"])
+                ids.append(result["undo_id"])
+
+            self.assertEqual(existed_before_approval, [False, False])
+            self.assertNotEqual(*ids)
+            controller = qa_app.QuickAskApp.__new__(qa_app.QuickAskApp)
+            controller._lang = "en"
+            controller.cfg = qa_app.build_default_config("en")
+            controller.popup = Mock()
+            controller.undo_manager = changes
+            controller.cfg["agent"]["workspace_dir"] = str(second)
+            controller._on_tool_undo_requested(ids[0])
+            result = controller.popup.emit_tool_undo_result.call_args.args[0]
+            self.assertFalse(result["ok"])
+            self.assertIn("Switch back", result["error"])
+            self.assertEqual((first / "notes.txt").read_text(encoding="utf-8"), "first")
+            self.assertEqual((second / "notes.txt").read_text(encoding="utf-8"), "second")
+
+            controller._on_tool_undo_requested(ids[1])
+            self.assertTrue(controller.popup.emit_tool_undo_result.call_args.args[0]["ok"])
+            self.assertFalse((second / "notes.txt").exists())
+            controller.cfg["agent"]["workspace_dir"] = str(first)
+            controller._on_tool_undo_requested(ids[0])
+            self.assertTrue(controller.popup.emit_tool_undo_result.call_args.args[0]["ok"])
+            self.assertFalse((first / "notes.txt").exists())
 
 
 if __name__ == "__main__":

@@ -166,14 +166,14 @@
 
       <!-- Agent 模式授权工作区微胶囊（仅开启 Agent 模式时显现） -->
       <div class="agent-ws-bar" id="agentWsBar" aria-live="polite">
-        <button class="agent-ws-main" id="btnPickWorkspace" type="button" data-tip="切换授权工作区目录" data-tip-align="left">
+        <button class="agent-ws-main" id="btnPickWorkspace" type="button" aria-haspopup="dialog" data-tip="切换授权工作区目录" data-tip-align="left">
           <svg class="agent-ws-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
           </svg>
           <span class="agent-ws-label" id="agentWsLabel">选择授权工作区目录…</span>
           <span class="agent-ws-path" id="agentWsPath"></span>
         </button>
-        <button class="agent-ws-change" id="btnChangeWorkspace" type="button">切换</button>
+        <button class="agent-ws-change" id="btnChangeWorkspace" type="button" aria-haspopup="dialog">切换</button>
         <button class="agent-ws-off" id="btnAgentOff" type="button" aria-label="退出 Agent 模式">
           <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
             <path d="M6 6l12 12M18 6L6 18"/>

@@ -1834,11 +1834,8 @@ class ModelStreamWorker(QThread):
             return
         self.step_changed.emit(self.request_id, 1, True)
         is_agent_mode = bool(self.payload.get("agent_mode"))
-        workspace_dir = str(
-            self.payload.get("workspace_dir")
-            or (self.cfg.get("agent") or {}).get("workspace_dir")
-            or ""
-        ).strip()
+        configured_workspace = (self.cfg.get("agent") or {}).get("workspace_dir")
+        workspace_dir = str(self.payload.get("workspace_dir", configured_workspace) or "").strip()
         try:
             if is_agent_mode:
                 if not workspace_dir:
@@ -2325,6 +2322,8 @@ class ModelStreamWorker(QThread):
         import time
         from agent_tools import L1_TOOLS, L2_TOOLS, SandboxViolationError, ToolExecutionError
 
+        # 供应商的调用 ID 可跨请求重复。前端审批与撤销使用本地请求作用域。
+        call_id = f"{self.request_id}:{call_id}"
         lang = self._get_lang()
         en = lang == "en"
         t0 = time.perf_counter()
