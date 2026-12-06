@@ -278,7 +278,12 @@ class ImagePreviewDialog(QDialog):
         ):
             self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         self.setWindowTitle(Path(image_path).name)
-        self.setStyleSheet("background:#09090B; color:#F4F4F6;")
+        parent_cfg = getattr(parent, "cfg", None) if parent is not None else None
+        is_light = isinstance(parent_cfg, dict) and (parent_cfg.get("ui") or {}).get("theme") == "light"
+        if is_light:
+            self.setStyleSheet("background:#F8FAFC; color:#14171F;")
+        else:
+            self.setStyleSheet("background:#09090B; color:#F4F4F6;")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 14, 14, 14)
         lbl = QLabel()

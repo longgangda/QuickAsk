@@ -299,14 +299,23 @@ class InstantHoverTip(QWidget):
         p.setRenderHint(QPainter.Antialiasing, True)
         body = QRectF(2.0, 2.0, self.width() - 4.0, self.height() - 4.0)
 
-        bg = QColor(20, 24, 33, 242) if self._is_light else QColor(18, 21, 28, 246)
-        bd = QColor(255, 255, 255, 36) if self._is_light else QColor(255, 255, 255, 34)
-        fg = QColor("#F8FAFC")
-        key_bg = QColor(255, 255, 255, 26) if self._is_light else QColor(255, 255, 255, 22)
-        key_fg = QColor("#CBD5E1") if self._is_light else QColor("#94A3B8")
+        if self._is_light:
+            bg = QColor(253, 254, 255, 246)
+            bd = QColor(15, 23, 42, 28)
+            fg = QColor("#1E293B")
+            key_bg = QColor(15, 23, 42, 14)
+            key_fg = QColor("#475569")
+            shadow_col = QColor(15, 23, 42, 24)
+        else:
+            bg = QColor(18, 21, 28, 246)
+            bd = QColor(255, 255, 255, 34)
+            fg = QColor("#F8FAFC")
+            key_bg = QColor(255, 255, 255, 22)
+            key_fg = QColor("#94A3B8")
+            shadow_col = QColor(0, 0, 0, 56)
 
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(0, 0, 0, 56))
+        p.setBrush(shadow_col)
         p.drawRoundedRect(body.adjusted(0.0, 1.0, 0.0, 1.5), 7.5, 7.5)
 
         p.setBrush(bg)
@@ -1568,39 +1577,71 @@ class PinnedImageWindow(QWidget):
             capsule, btns = self._overlay_capsule_and_buttons()
             if not capsule.isNull():
                 drawn_capsule = capsule
-                painter.setPen(QPen(QColor(255, 255, 255, 32), 0.9))
-                painter.setBrush(QColor(18, 20, 26, 228))
+                if self._is_light:
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QColor(15, 23, 42, 24))
+                    painter.drawRoundedRect(capsule.adjusted(0.0, 1.0, 0.0, 1.8), 7.5, 7.5)
+                    painter.setPen(QPen(QColor(15, 23, 42, 34), 0.9))
+                    painter.setBrush(QColor(253, 254, 255, 242))
+                else:
+                    painter.setPen(QPen(QColor(255, 255, 255, 32), 0.9))
+                    painter.setBrush(QColor(18, 20, 26, 228))
                 painter.drawRoundedRect(capsule, 7.0, 7.0)
 
                 for kind, rect in btns:
                     active = kind == self._hover_btn
                     painter.setPen(Qt.NoPen)
                     if kind == "ask":
-                        bg = QColor("#FFFFFF") if active else QColor("#F1F5F9")
-                        fg = QColor("#0F1117")
+                        if self._is_light:
+                            bg = QColor("#0F172A") if active else QColor("#1E293B")
+                            fg = QColor("#FFFFFF")
+                        else:
+                            bg = QColor("#FFFFFF") if active else QColor("#F1F5F9")
+                            fg = QColor("#0F1117")
                         painter.setBrush(bg)
                         painter.drawRoundedRect(rect, 5.0, 5.0)
                     elif kind == "pin":
-                        if self._always_on_top:
-                            painter.setBrush(QColor(255, 255, 255, 44 if active else 30))
-                            painter.setPen(QPen(QColor(255, 255, 255, 62), 0.85))
-                            painter.drawRoundedRect(rect.adjusted(0.4, 0.4, -0.4, -0.4), 5.0, 5.0)
-                            fg = QColor("#FFFFFF")
+                        if self._is_light:
+                            if self._always_on_top:
+                                painter.setBrush(QColor(15, 23, 42, 26 if active else 18))
+                                painter.setPen(QPen(QColor(15, 23, 42, 46), 0.85))
+                                painter.drawRoundedRect(rect.adjusted(0.4, 0.4, -0.4, -0.4), 5.0, 5.0)
+                                fg = QColor("#0F172A")
+                            else:
+                                if active:
+                                    painter.setBrush(QColor(15, 23, 42, 16))
+                                    painter.drawRoundedRect(rect, 5.0, 5.0)
+                                fg = QColor("#1E293B") if active else QColor("#64748B")
                         else:
-                            if active:
-                                painter.setBrush(QColor(255, 255, 255, 26))
-                                painter.drawRoundedRect(rect, 5.0, 5.0)
-                            fg = QColor("#E2E8F0") if active else QColor("#8B93A6")
+                            if self._always_on_top:
+                                painter.setBrush(QColor(255, 255, 255, 44 if active else 30))
+                                painter.setPen(QPen(QColor(255, 255, 255, 62), 0.85))
+                                painter.drawRoundedRect(rect.adjusted(0.4, 0.4, -0.4, -0.4), 5.0, 5.0)
+                                fg = QColor("#FFFFFF")
+                            else:
+                                if active:
+                                    painter.setBrush(QColor(255, 255, 255, 26))
+                                    painter.drawRoundedRect(rect, 5.0, 5.0)
+                                fg = QColor("#E2E8F0") if active else QColor("#8B93A6")
                     elif kind == "close":
                         if active:
-                            painter.setBrush(QColor(244, 63, 94, 190))
+                            painter.setBrush(QColor(225, 29, 72, 210) if self._is_light else QColor(244, 63, 94, 190))
                             painter.drawRoundedRect(rect, 5.0, 5.0)
-                        fg = QColor("#FFFFFF") if active else QColor("#A1A8B8")
+                        if self._is_light:
+                            fg = QColor("#FFFFFF") if active else QColor("#64748B")
+                        else:
+                            fg = QColor("#FFFFFF") if active else QColor("#A1A8B8")
                     else:
-                        if active:
-                            painter.setBrush(QColor(255, 255, 255, 32))
-                            painter.drawRoundedRect(rect, 5.0, 5.0)
-                        fg = QColor("#FFFFFF") if active else QColor("#CBD5E1")
+                        if self._is_light:
+                            if active:
+                                painter.setBrush(QColor(15, 23, 42, 18))
+                                painter.drawRoundedRect(rect, 5.0, 5.0)
+                            fg = QColor("#0F172A") if active else QColor("#475569")
+                        else:
+                            if active:
+                                painter.setBrush(QColor(255, 255, 255, 32))
+                                painter.drawRoundedRect(rect, 5.0, 5.0)
+                            fg = QColor("#FFFFFF") if active else QColor("#CBD5E1")
                     icon_box = QRectF(rect.center().x() - 6.0, rect.center().y() - 6.0, 12.0, 12.0)
                     draw_compact_icon(painter, kind, icon_box, fg)
 
@@ -1620,10 +1661,19 @@ class PinnedImageWindow(QWidget):
                 and pill.top() > img.top() + 6.0
                 and (drawn_capsule.isNull() or not pill.intersects(drawn_capsule))
             ):
-                painter.setPen(QPen(QColor(255, 255, 255, 28), 0.9))
-                painter.setBrush(QColor(16, 18, 24, 220))
-                painter.drawRoundedRect(pill, 5.0, 5.0)
-                painter.setPen(QColor("#E2E8F0"))
+                if self._is_light:
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QColor(15, 23, 42, 22))
+                    painter.drawRoundedRect(pill.adjusted(0.0, 1.0, 0.0, 1.6), 5.5, 5.5)
+                    painter.setPen(QPen(QColor(15, 23, 42, 34), 0.9))
+                    painter.setBrush(QColor(253, 254, 255, 240))
+                    painter.drawRoundedRect(pill, 5.0, 5.0)
+                    painter.setPen(QColor("#1E293B"))
+                else:
+                    painter.setPen(QPen(QColor(255, 255, 255, 28), 0.9))
+                    painter.setBrush(QColor(16, 18, 24, 220))
+                    painter.drawRoundedRect(pill, 5.0, 5.0)
+                    painter.setPen(QColor("#E2E8F0"))
                 painter.drawText(pill, Qt.AlignCenter, self._hud_text)
 
     def enterEvent(self, event) -> None:

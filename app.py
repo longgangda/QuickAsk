@@ -485,6 +485,7 @@ class QuickAskApp:
             smart_hotkey=self.cfg["hotkeys"]["smart_ask"],
             region_hotkey=self.cfg["hotkeys"]["region_capture"],
             lang=self._lang,
+            is_light=self._is_light_theme(),
         )
         self.tray_menu.open_popup_requested.connect(
             lambda: self.popup.open_with_context(source_label="手动打开", reset_chat=False)
@@ -1131,6 +1132,8 @@ class QuickAskApp:
         mode = "light" if theme == "light" else "dark"
         self.cfg.setdefault("ui", {})["theme"] = mode
         is_light = mode == "light"
+        if hasattr(self, "tray_menu"):
+            self.tray_menu.set_theme(is_light)
         if self._pin_manager is not None:
             self._pin_manager.set_theme(is_light)
         if self._refboard is not None:
@@ -1515,6 +1518,7 @@ class QuickAskApp:
         if hasattr(self, "tray_menu"):
             self.tray_menu.update_hotkeys(norm_s, norm_r)
             self.tray_menu.set_language(self._lang)
+            self.tray_menu.set_theme(self._is_light_theme())
         if self._pin_manager is not None:
             self._pin_manager.set_language(self._lang)
             self._pin_manager.set_theme(self._is_light_theme())

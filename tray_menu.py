@@ -219,28 +219,35 @@ def _draw_linear_icon(painter: QPainter, kind: str, rect: QRectF, color: QColor)
 
 
 class _HairlineDivider(QWidget):
-    """1px 细腻发丝分隔线。"""
+    """1px 细腻发丝分隔线（自适应深浅主题）。"""
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, parent: Optional[QWidget] = None, *, is_light: bool = False) -> None:
         super().__init__(parent)
+        self._is_light = bool(is_light)
         self.setFixedHeight(9)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def set_theme(self, is_light: bool) -> None:
+        self._is_light = bool(is_light)
+        self.update()
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, False)
         y = self.height() // 2
-        painter.setPen(QPen(QColor(255, 255, 255, 19), 1))
+        col = QColor(15, 23, 42, 18) if self._is_light else QColor(255, 255, 255, 19)
+        painter.setPen(QPen(col, 1))
         painter.drawLine(6, y, self.width() - 6, y)
 
 
 class _HeaderIconButton(QWidget):
-    """顶栏左上角圆角齿轮设置按钮（支持平滑悬停高亮、按压微缩、Tooltip）。"""
+    """顶栏左上角圆角齿轮设置按钮（支持平滑悬停高亮、按压微缩、Tooltip 与深浅主题）。"""
 
     clicked = pyqtSignal()
 
-    def __init__(self, tooltip: str = "设置", parent: Optional[QWidget] = None) -> None:
+    def __init__(self, tooltip: str = "设置", parent: Optional[QWidget] = None, *, is_light: bool = False) -> None:
         super().__init__(parent)
+        self._is_light = bool(is_light)
         self.setFixedSize(26, 26)
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip(tooltip)
@@ -252,6 +259,10 @@ class _HeaderIconButton(QWidget):
         self._anim.setDuration(140)
         self._anim.setEasingCurve(QEasingCurve.OutCubic)
         self._anim.valueChanged.connect(self._on_anim_value)
+
+    def set_theme(self, is_light: bool) -> None:
+        self._is_light = bool(is_light)
+        self.update()
 
     def _on_anim_value(self, value) -> None:
         self._hover_progress = float(value)
@@ -306,15 +317,23 @@ class _HeaderIconButton(QWidget):
             painter.scale(0.94, 0.94)
             painter.translate(-cx, -cy)
 
-        # 圆角悬停底色与极淡微边框
-        bg_alpha = round(32 if self._pressed else 24 * t)
-        if bg_alpha > 0:
-            rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
-            painter.setBrush(QColor(255, 255, 255, bg_alpha))
-            painter.setPen(QPen(QColor(255, 255, 255, round(18 * t)), 1.0))
-            painter.drawRoundedRect(rect, 7.0, 7.0)
-
-        icon_color = _lerp_color(QColor(186, 194, 208, 215), QColor(248, 250, 252, 255), t)
+        # 圆角悬停底色与极淡微边框（深浅双主题精细明度阶梯）
+        if self._is_light:
+            bg_alpha = round(22 if self._pressed else 14 * t)
+            if bg_alpha > 0:
+                rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+                painter.setBrush(QColor(15, 23, 42, bg_alpha))
+                painter.setPen(QPen(QColor(15, 23, 42, round(18 * t)), 1.0))
+                painter.drawRoundedRect(rect, 7.0, 7.0)
+            icon_color = _lerp_color(QColor(71, 85, 105, 215), QColor(15, 23, 42, 255), t)
+        else:
+            bg_alpha = round(32 if self._pressed else 24 * t)
+            if bg_alpha > 0:
+                rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+                painter.setBrush(QColor(255, 255, 255, bg_alpha))
+                painter.setPen(QPen(QColor(255, 255, 255, round(18 * t)), 1.0))
+                painter.drawRoundedRect(rect, 7.0, 7.0)
+            icon_color = _lerp_color(QColor(186, 194, 208, 215), QColor(248, 250, 252, 255), t)
         icon_rect = QRectF((self.width() - 15.0) / 2.0, (self.height() - 15.0) / 2.0, 15.0, 15.0)
         _draw_linear_icon(painter, "settings", icon_rect, icon_color)
 
@@ -332,6 +351,7 @@ class _FluentMenuItem(QWidget):
         title: str,
         shortcut: str = "",
         danger: bool = False,
+        is_light: bool = False,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -339,6 +359,7 @@ class _FluentMenuItem(QWidget):
         self.title = title
         self.shortcut = shortcut.strip()
         self.danger = bool(danger)
+        self._is_light = bool(is_light)
 
         self.setFixedHeight(ITEM_HEIGHT)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -369,6 +390,10 @@ class _FluentMenuItem(QWidget):
 
     def set_title(self, title: str) -> None:
         self.title = title
+        self.update()
+
+    def set_theme(self, is_light: bool) -> None:
+        self._is_light = bool(is_light)
         self.update()
 
     def _on_anim_value(self, value) -> None:
@@ -429,9 +454,22 @@ class _FluentMenuItem(QWidget):
             painter.scale(0.985, 0.96)
             painter.translate(-w / 2.0, -h / 2.0)
 
-        # 1. 圆角悬停高亮底色
+        # 1. 圆角悬停高亮底色（深浅双主题对齐主窗视觉体系）
         row_rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
-        if self.danger:
+        if self._is_light:
+            if self.danger:
+                bg_hover = QColor(225, 29, 72, 24 if self._pressed else 18)
+                bg_color = _lerp_color(QColor(225, 29, 72, 0), bg_hover, t)
+                border_color = _lerp_color(QColor(225, 29, 72, 0), QColor(225, 29, 72, 38), t)
+                icon_color = _lerp_color(QColor(100, 116, 139, 225), QColor(220, 38, 38, 255), t)
+                text_color = _lerp_color(QColor(51, 65, 85, 240), QColor(185, 28, 28, 255), t)
+            else:
+                bg_hover = QColor(15, 23, 42, 18 if self._pressed else 12)
+                bg_color = _lerp_color(QColor(15, 23, 42, 0), bg_hover, t)
+                border_color = _lerp_color(QColor(15, 23, 42, 0), QColor(15, 23, 42, 14), t)
+                icon_color = _lerp_color(QColor(71, 85, 105, 220), QColor(15, 23, 42, 255), t)
+                text_color = _lerp_color(QColor(30, 41, 59, 245), QColor(15, 23, 42, 255), t)
+        elif self.danger:
             bg_hover = QColor(239, 68, 68, 44 if self._pressed else 36)
             bg_color = _lerp_color(QColor(239, 68, 68, 0), bg_hover, t)
             border_color = _lerp_color(QColor(248, 113, 113, 0), QColor(248, 113, 113, 44), t)
@@ -466,9 +504,14 @@ class _FluentMenuItem(QWidget):
             pill_y = (h - pill_h) / 2.0
             pill_rect = QRectF(pill_x, pill_y, pill_w, pill_h)
 
-            pill_bg = _lerp_color(QColor(255, 255, 255, 13), QColor(255, 255, 255, 24), t)
-            pill_border = _lerp_color(QColor(255, 255, 255, 20), QColor(255, 255, 255, 34), t)
-            pill_fg = _lerp_color(QColor(186, 194, 208, 175), QColor(236, 242, 249, 235), t)
+            if self._is_light:
+                pill_bg = _lerp_color(QColor(15, 23, 42, 9), QColor(15, 23, 42, 16), t)
+                pill_border = _lerp_color(QColor(15, 23, 42, 22), QColor(15, 23, 42, 34), t)
+                pill_fg = _lerp_color(QColor(71, 85, 105, 210), QColor(15, 23, 42, 240), t)
+            else:
+                pill_bg = _lerp_color(QColor(255, 255, 255, 13), QColor(255, 255, 255, 24), t)
+                pill_border = _lerp_color(QColor(255, 255, 255, 20), QColor(255, 255, 255, 34), t)
+                pill_fg = _lerp_color(QColor(186, 194, 208, 175), QColor(236, 242, 249, 235), t)
 
             painter.setBrush(pill_bg)
             painter.setPen(QPen(pill_border, 1.0))
@@ -493,8 +536,9 @@ class _TrayHeaderBar(QWidget):
 
     settings_clicked = pyqtSignal()
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, parent: Optional[QWidget] = None, *, is_light: bool = False) -> None:
         super().__init__(parent)
+        self._is_light = bool(is_light)
         self.setFixedHeight(HEADER_HEIGHT)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
@@ -503,7 +547,7 @@ class _TrayHeaderBar(QWidget):
         layout.setContentsMargins(5, 3, 8, 3)
         layout.setSpacing(6)
 
-        self.btn_settings = _HeaderIconButton("设置", self)
+        self.btn_settings = _HeaderIconButton("设置", self, is_light=self._is_light)
         self.btn_settings.clicked.connect(self.settings_clicked.emit)
         layout.addWidget(self.btn_settings, 0, Qt.AlignLeft | Qt.AlignVCenter)
         layout.addStretch(1)
@@ -511,6 +555,11 @@ class _TrayHeaderBar(QWidget):
         self._brand_font = QFont("Segoe UI")
         self._brand_font.setPixelSize(12)
         self._brand_font.setWeight(QFont.DemiBold)
+
+    def set_theme(self, is_light: bool) -> None:
+        self._is_light = bool(is_light)
+        self.btn_settings.set_theme(self._is_light)
+        self.update()
 
     def set_settings_tooltip(self, tooltip: str) -> None:
         self.btn_settings.setToolTip(tooltip)
@@ -529,17 +578,24 @@ class _TrayHeaderBar(QWidget):
         text_x = self.width() - right_pad - tw
         text_rect = QRectF(text_x, 0.0, tw + 2.0, float(self.height()))
 
-        painter.setPen(QColor(218, 224, 236, 152))
+        brand_col = QColor(51, 65, 85, 205) if self._is_light else QColor(218, 224, 236, 152)
+        painter.setPen(brand_col)
         painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignRight, label)
 
         # 在线状态微点（翡翠绿 + 极淡光晕）
         dot_cx = text_x - 8.5
         dot_cy = self.height() / 2.0
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(52, 211, 153, 52))
-        painter.drawEllipse(QPointF(dot_cx, dot_cy), 4.4, 4.4)
-        painter.setBrush(QColor(52, 211, 153, 235))
-        painter.drawEllipse(QPointF(dot_cx, dot_cy), 2.3, 2.3)
+        if self._is_light:
+            painter.setBrush(QColor(16, 185, 129, 44))
+            painter.drawEllipse(QPointF(dot_cx, dot_cy), 4.4, 4.4)
+            painter.setBrush(QColor(16, 185, 129, 240))
+            painter.drawEllipse(QPointF(dot_cx, dot_cy), 2.3, 2.3)
+        else:
+            painter.setBrush(QColor(52, 211, 153, 52))
+            painter.drawEllipse(QPointF(dot_cx, dot_cy), 4.4, 4.4)
+            painter.setBrush(QColor(52, 211, 153, 235))
+            painter.drawEllipse(QPointF(dot_cx, dot_cy), 2.3, 2.3)
 
 
 class FluentTrayMenu(QWidget):
@@ -558,10 +614,12 @@ class FluentTrayMenu(QWidget):
         smart_hotkey: str = "Alt+Q",
         region_hotkey: str = "Alt+Shift+Q",
         lang: str = "zh",
+        is_light: bool = False,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._lang = "en" if lang == "en" else "zh"
+        self._is_light = bool(is_light)
         self.setWindowFlags(
             Qt.Popup
             | Qt.FramelessWindowHint
@@ -570,19 +628,6 @@ class FluentTrayMenu(QWidget):
         )
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setFocusPolicy(Qt.StrongFocus)
-
-        # 深色圆角 Tooltip，匹配 Fluent 风格
-        self.setStyleSheet(
-            "QToolTip {"
-            "  background-color: #262932;"
-            "  color: #EEF2F7;"
-            "  border: 1px solid rgba(255, 255, 255, 32);"
-            "  border-radius: 6px;"
-            "  padding: 4px 8px;"
-            "  font-family: 'Microsoft YaHei UI';"
-            "  font-size: 11px;"
-            "}"
-        )
 
         self._active_idx = -1
         self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
@@ -599,34 +644,42 @@ class FluentTrayMenu(QWidget):
         root.setSpacing(2)
 
         # 1. 紧凑顶栏（左上角齿轮设置按钮 + 右侧 QuickAsk 状态标识）
-        self.header = _TrayHeaderBar(self)
+        self.header = _TrayHeaderBar(self, is_light=self._is_light)
         self.header.settings_clicked.connect(lambda: self._trigger_and_close(self.open_settings_requested))
+        self._dividers: List[_HairlineDivider] = [
+            _HairlineDivider(self, is_light=self._is_light),
+            _HairlineDivider(self, is_light=self._is_light),
+        ]
         root.addWidget(self.header)
-        root.addWidget(_HairlineDivider(self))
+        root.addWidget(self._dividers[0])
 
         # 2. 主菜单项
         self.item_open = _FluentMenuItem(
             icon_kind="window",
             title="打开悬浮提问窗",
             shortcut=smart_hotkey,
+            is_light=self._is_light,
             parent=self,
         )
         self.item_capture = _FluentMenuItem(
             icon_kind="crop",
             title="框选截屏",
             shortcut=region_hotkey,
+            is_light=self._is_light,
             parent=self,
         )
         self.item_refboard = _FluentMenuItem(
             icon_kind="board",
             title="参考图画板",
             shortcut="",
+            is_light=self._is_light,
             parent=self,
         )
         self.item_dir = _FluentMenuItem(
             icon_kind="folder",
             title="打开截图目录",
             shortcut="",
+            is_light=self._is_light,
             parent=self,
         )
         self.item_quit = _FluentMenuItem(
@@ -634,6 +687,7 @@ class FluentTrayMenu(QWidget):
             title="退出 QuickAsk",
             shortcut="",
             danger=True,
+            is_light=self._is_light,
             parent=self,
         )
 
@@ -658,12 +712,47 @@ class FluentTrayMenu(QWidget):
         root.addWidget(self.item_capture)
         root.addWidget(self.item_refboard)
         root.addWidget(self.item_dir)
-        root.addWidget(_HairlineDivider(self))
+        root.addWidget(self._dividers[1])
         root.addWidget(self.item_quit)
 
         self.setFixedWidth(CARD_WIDTH + SHADOW_PAD * 2)
         self.set_language(self._lang)
+        self.set_theme(self._is_light)
         self.adjustSize()
+
+    def set_theme(self, is_light: bool) -> None:
+        """实时同步主窗深色/浅色主题。"""
+        self._is_light = bool(is_light)
+        if self._is_light:
+            self.setStyleSheet(
+                "QToolTip {"
+                "  background-color: #FFFFFF;"
+                "  color: #0F172A;"
+                "  border: 1px solid rgba(15, 23, 42, 34);"
+                "  border-radius: 6px;"
+                "  padding: 4px 8px;"
+                "  font-family: 'Microsoft YaHei UI';"
+                "  font-size: 11px;"
+                "}"
+            )
+        else:
+            self.setStyleSheet(
+                "QToolTip {"
+                "  background-color: #262932;"
+                "  color: #EEF2F7;"
+                "  border: 1px solid rgba(255, 255, 255, 32);"
+                "  border-radius: 6px;"
+                "  padding: 4px 8px;"
+                "  font-family: 'Microsoft YaHei UI';"
+                "  font-size: 11px;"
+                "}"
+            )
+        self.header.set_theme(self._is_light)
+        for div in self._dividers:
+            div.set_theme(self._is_light)
+        for item in self._items:
+            item.set_theme(self._is_light)
+        self.update()
 
     @property
     def card_size(self) -> QSize:
@@ -790,32 +879,57 @@ class FluentTrayMenu(QWidget):
             self.height() - SHADOW_PAD * 2,
         )
 
-        # 1. 多层柔和扩散阴影（底部略偏移，模拟 Win11 悬浮浮层深度）
-        shadow_layers = (
-            (10.0, 4.0, 8),
-            (7.0, 3.0, 14),
-            (4.5, 2.0, 22),
-            (2.2, 1.0, 34),
-        )
+        # 1. 多层柔和扩散阴影（底部略偏移，深浅双主题独立阴影透明度，浅色轻盈不发脏）
+        if self._is_light:
+            shadow_layers = (
+                (10.0, 4.0, 5),
+                (7.0, 3.0, 9),
+                (4.5, 2.0, 14),
+                (2.2, 1.0, 20),
+            )
+            shadow_rgb = (15, 23, 42)
+        else:
+            shadow_layers = (
+                (10.0, 4.0, 8),
+                (7.0, 3.0, 14),
+                (4.5, 2.0, 22),
+                (2.2, 1.0, 34),
+            )
+            shadow_rgb = (4, 6, 12)
         painter.setPen(Qt.NoPen)
         for spread, y_off, alpha in shadow_layers:
             s_rect = card_rect.adjusted(-spread, -spread + y_off, spread, spread + y_off)
-            painter.setBrush(QColor(4, 6, 12, alpha))
+            painter.setBrush(QColor(shadow_rgb[0], shadow_rgb[1], shadow_rgb[2], alpha))
             painter.drawRoundedRect(s_rect, CARD_RADIUS + spread * 0.45, CARD_RADIUS + spread * 0.45)
 
-        # 2. 主体深炭灰半透明圆角卡片（#1E2025 叠加顶部柔和亚克力冷光层次）
-        painter.setBrush(QColor(30, 32, 37, 242))
-        painter.drawRoundedRect(card_rect, CARD_RADIUS, CARD_RADIUS)
+        # 2. 主体半透明圆角卡片 + 柔和顶部光泽层次
+        if self._is_light:
+            painter.setBrush(QColor(252, 253, 255, 244))
+            painter.drawRoundedRect(card_rect, CARD_RADIUS, CARD_RADIUS)
 
-        sheen = QLinearGradient(card_rect.topLeft(), card_rect.bottomLeft())
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 11))
-        sheen.setColorAt(0.28, QColor(255, 255, 255, 3))
-        sheen.setColorAt(1.0, QColor(0, 0, 0, 14))
-        painter.setBrush(QBrush(sheen))
-        painter.drawRoundedRect(card_rect, CARD_RADIUS, CARD_RADIUS)
+            sheen = QLinearGradient(card_rect.topLeft(), card_rect.bottomLeft())
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 90))
+            sheen.setColorAt(0.32, QColor(255, 255, 255, 22))
+            sheen.setColorAt(1.0, QColor(226, 232, 240, 28))
+            painter.setBrush(QBrush(sheen))
+            painter.drawRoundedRect(card_rect, CARD_RADIUS, CARD_RADIUS)
 
-        # 3. 1px 细腻微亮发丝边框（rgba(255, 255, 255, 0.085)）
+            border_col = QColor(15, 23, 42, 26)
+        else:
+            painter.setBrush(QColor(30, 32, 37, 242))
+            painter.drawRoundedRect(card_rect, CARD_RADIUS, CARD_RADIUS)
+
+            sheen = QLinearGradient(card_rect.topLeft(), card_rect.bottomLeft())
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 11))
+            sheen.setColorAt(0.28, QColor(255, 255, 255, 3))
+            sheen.setColorAt(1.0, QColor(0, 0, 0, 14))
+            painter.setBrush(QBrush(sheen))
+            painter.drawRoundedRect(card_rect, CARD_RADIUS, CARD_RADIUS)
+
+            border_col = QColor(255, 255, 255, 22)
+
+        # 3. 1px 细腻发丝边框
         border_rect = card_rect.adjusted(0.5, 0.5, -0.5, -0.5)
         painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
+        painter.setPen(QPen(border_col, 1.0))
         painter.drawRoundedRect(border_rect, CARD_RADIUS - 0.5, CARD_RADIUS - 0.5)

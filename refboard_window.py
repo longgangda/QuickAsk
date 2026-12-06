@@ -3089,12 +3089,21 @@ def _view_draw_foreground(self: RefBoardView, painter: QPainter, _rect: QRectF) 
         tw = fm.horizontalAdvance(parent._toast_text) + 20.0
         th = fm.height() + 10.0
         pill = QRectF((vw - tw) * 0.5, vh - th - 14.0, tw, th)
-        bg = QColor(15, 23, 42, 224) if parent._is_light else QColor(20, 22, 28, 238)
-        bd = QColor(255, 255, 255, 32)
+        if parent._is_light:
+            bg = QColor(253, 254, 255, 246)
+            bd = QColor(15, 23, 42, 28)
+            fg = QColor("#1E293B")
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(15, 23, 42, 22))
+            painter.drawRoundedRect(pill.adjusted(0.0, 1.5, 0.0, 2.5), 7.5, 7.5)
+        else:
+            bg = QColor(20, 22, 28, 238)
+            bd = QColor(255, 255, 255, 32)
+            fg = QColor("#F1F5F9")
         painter.setBrush(bg)
         painter.setPen(QPen(bd, 1.0))
         painter.drawRoundedRect(pill, 7.0, 7.0)
-        painter.setPen(QColor("#F1F5F9"))
+        painter.setPen(fg)
         painter.drawText(pill, Qt.AlignCenter, parent._toast_text)
 
     painter.restore()
