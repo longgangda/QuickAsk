@@ -752,6 +752,37 @@ class TestQuickAskSuite(unittest.TestCase):
         self.assertLessEqual(crop_edge.right(), 1919)
         self.assertLessEqual(crop_edge.bottom(), 1079)
 
+    def test_auto_start_sync_ignores_other_config_profiles(self):
+        from unittest.mock import MagicMock, patch
+        import platform_utils
+
+        if sys.platform != "win32":
+            self.skipTest("Windows autostart registry")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            default_config = root / "default" / "config.json"
+            custom_config = root / "project profile" / "custom.json"
+            old_default_command = f'"{root / "old" / "QuickAsk.exe"}" --silent'
+            old_custom_command = f'"{root / "old" / "QuickAsk.exe"}" --config "{custom_config}" --silent'
+            registry = MagicMock()
+            with (
+                patch.dict(sys.modules, {"winreg": registry}),
+                patch.object(platform_utils, "resolve_default_config_path", return_value=default_config),
+                patch.object(platform_utils, "set_auto_start_enabled", return_value=(True, "")) as write,
+            ):
+                registry.QueryValueEx.return_value = old_default_command, 1
+                self.assertFalse(platform_utils.sync_auto_start_command_if_enabled(root, custom_config))
+                write.assert_not_called()
+                self.assertTrue(platform_utils.sync_auto_start_command_if_enabled(root, default_config))
+                write.assert_called_once()
+                write.reset_mock()
+
+                registry.QueryValueEx.return_value = old_custom_command, 1
+                self.assertFalse(platform_utils.sync_auto_start_command_if_enabled(root, default_config))
+                write.assert_not_called()
+                self.assertTrue(platform_utils.sync_auto_start_command_if_enabled(root, custom_config))
+                self.assertIn(f'--config "{custom_config}"', write.call_args.kwargs["command"])
+
     def test_batch1_history_store_key_detect_and_greetings(self):
         import io
         from unittest.mock import patch

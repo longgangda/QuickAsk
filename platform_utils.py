@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -291,7 +292,7 @@ def sync_auto_start_command_if_enabled(
     config_path: Optional[Path] = None,
     app_name: str = "QuickAsk",
 ) -> bool:
-    """若当前用户已开启开机自启且注册表启动命令过期（如旧版缺少 --config 或更换目录），自动静默校准。"""
+    """只有当前运行的配置与开机自启使用的配置一致时，才自动更新启动命令。"""
     if os.name != "nt" or not is_auto_start_enabled(app_name):
         return False
     desired = get_app_launch_command(base_dir, config_path=config_path)
@@ -300,11 +301,21 @@ def sync_auto_start_command_if_enabled(
         key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as key:
             current, _ = winreg.QueryValueEx(key, app_name)
-        if str(current or "").strip() == desired:
+        current = str(current or "").strip()
+        if current == desired:
+            return False
+        default_config = resolve_default_config_path(base_dir).resolve()
+        active_config = Path(config_path).resolve() if config_path is not None else default_config
+        # QuickAsk 生成的自启命令将带引号的配置路径放在 --silent 前。
+        registered = re.search(r'\s--config\s+"([^"]+)"\s+--silent$', current)
+        if not registered and re.search(r'\s--config(?:\s|=)', current):
+            return False
+        registered_config = Path(registered.group(1)).resolve() if registered else default_config
+        if registered_config != active_config:
             return False
         ok, _ = set_auto_start_enabled(True, command=desired, app_name=app_name)
         return ok
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
