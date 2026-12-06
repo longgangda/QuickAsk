@@ -415,7 +415,7 @@
         } else if (status === 'applying') {
           statusLabel = en ? 'Applying…' : '正在写入…';
         } else if (status === 'done') {
-          const msTxt = st.duration_ms ? ` · ${st.duration_ms}ms` : '';
+          const msTxt = st.duration_ms ? ` · ${escapeHtml(st.duration_ms)}ms` : '';
           statusLabel = (en ? 'Applied' : '已写入磁盘') + msTxt;
           if (st.undo_id) {
             actionsHtml = `<button class="tool-act-btn undo" type="button" data-tool-action="undo" data-call-id="${escapeHtml(st.undo_id)}">${en ? 'Undo' : '撤销修改'}</button>`;
@@ -453,7 +453,7 @@
       } else if (status === 'error' || status === 'denied') {
         ico = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
       }
-      const dur = st.duration_ms ? `<span class="tool-step-dur">${st.duration_ms}ms</span>` : '';
+      const dur = st.duration_ms ? `<span class="tool-step-dur">${escapeHtml(st.duration_ms)}ms</span>` : '';
       return `
         <div class="tool-step-pill" data-status="${escapeHtml(status)}" data-call-id="${escapeHtml(st.call_id || '')}">
           <span class="tool-step-ico" aria-hidden="true">${ico}</span>
@@ -616,7 +616,7 @@
 
   if (elCtxGauge && elCtxGaugeTip) {
     elCtxGauge.addEventListener('mouseenter', () => {
-      if (!state.messages.length) return;
+      if (!state.messages.length && !hasAnyContext()) return;
       elCtxGaugeTip.textContent = elCtxGauge.dataset.summary || '';
       elCtxGaugeTip.classList.add('visible');
     });
@@ -881,15 +881,17 @@
       return;
     }
     const last = state.messages[state.messages.length - 1];
-    if (last && last.role === 'assistant' && !last.isError && last.text) {
+    if (!state.compacting && last && last.role === 'assistant' && !last.isError && last.text) {
       removeInlineThinkingNode();
       return;
     }
     let holder = elChat.querySelector('.msg-thinking-holder');
     const en = state.lang === 'en';
-    const labelText = state.thinkStep === 0
-      ? (en ? 'Preparing context…' : '整理上下文…')
-      : (en ? 'Thinking…' : '思考中…');
+    const labelText = state.compacting
+      ? ((I18N[state.lang] && I18N[state.lang].compact_running) || (en ? 'Summarizing the conversation…' : '正在生成对话摘要…'))
+      : (state.thinkStep === 0
+        ? (en ? 'Preparing context…' : '整理上下文…')
+        : (en ? 'Thinking…' : '思考中…'));
     const sec = state.thinkStartedAt
       ? Math.max(0.1, (performance.now() - state.thinkStartedAt) / 1000).toFixed(1) + 's'
       : '';
@@ -920,7 +922,9 @@
     if (secEl) secEl.textContent = sec;
   }
 
-  function renderChat() {
+  let lastRenderedSessionId = '';
+
+  function renderChat(forceRebuild = false) {
     if (streamRenderRaf) {
       cancelAnimationFrame(streamRenderRaf);
       streamRenderRaf = 0;
@@ -928,17 +932,20 @@
     if (syncChatEmptyState()) {
       elChat.innerHTML = '';
       state.codeBlocksByMsg = [];
+      lastRenderedSessionId = state.sessionId;
       renderChatNavRail();
       updateContextGauge();
       return;
     }
     removeInlineThinkingNode();
-    // 增量同步：仅追加新增消息，更新最后一条流式消息，绝不销毁历史消息 DOM（保留用户选区与滚动条）
+    // 增量同步：仅追加新增消息，更新最后一条流式消息，绝不销毁历史消息 DOM（保留用户选区与滚动条）；
+    // 切换会话或显式 forceRebuild 时强制整表重建，防止跨会话旧 DOM 残留串台
     const existingCount = elChat.children.length;
-    if (existingCount > state.messages.length) {
+    if (forceRebuild || lastRenderedSessionId !== state.sessionId || existingCount > state.messages.length) {
       elChat.innerHTML = '';
       state.codeBlocksByMsg = [];
     }
+    lastRenderedSessionId = state.sessionId;
     const prevCount = elChat.children.length;
     for (let i = prevCount; i < state.messages.length; i++) {
       elChat.appendChild(buildMessageRowNode(state.messages[i], i));
@@ -1038,7 +1045,7 @@
         const addTip = en ? 'Add another screenshot' : '继续截屏加图';
         const tilesHtml = state.attachedImages.map((img, idx) => `
           <div class="ctx-img-tile" data-img-idx="${idx}" title="${escapeHtml(img.dim ? `${img.dim} · ${en ? 'Click to preview' : '点击查看大图'}` : (en ? 'Click to preview' : '点击查看大图'))}">
-            <img class="ctx-img-thumb" src="${img.data_url}" alt="attachment-${idx + 1}" />
+            <img class="ctx-img-thumb" src="${escapeHtml(img.data_url || '')}" alt="attachment-${idx + 1}" />
             <button class="ctx-img-rm" type="button" data-img-rm="${idx}" aria-label="${rmLabel}">
               <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
                 <path d="M6 6l12 12M18 6L6 18"/>
@@ -1092,6 +1099,7 @@
     updateInputPlaceholder();
     syncNewChatBtn();
     updateSendReady();
+    updateContextGauge();
   }
 
   if (elCtxImagesRow) {
@@ -1369,9 +1377,16 @@
   }
 
   function startCompaction() {
-    const dict = I18N[state.lang];
+    const dict = I18N[state.lang] || I18N.zh;
     if (!bridge || !bridge.compactConversation) {
       showToast(dict.compact_unavailable);
+      return;
+    }
+    if (state.historyTurns <= 0) {
+      closeCmdMenu();
+      showToast(state.lang === 'en'
+        ? 'Single-turn mode (History Turns = 0) does not need compaction.'
+        : '当前为单轮模式（历史轮数为 0），无需压缩对话');
       return;
     }
     const session = currentSessionPayload();
@@ -1382,6 +1397,7 @@
     closeCmdMenu();
     elInput.value = '';
     autoResizeInput();
+    state.userScrolledUp = false;
     state.compacting = true;
     setBusy(true);
     setStepProgress(0, true);
@@ -1428,7 +1444,13 @@
       .map((m) => ({ role: m.role, text: m.historyText || m.text }));
 
     const sendSelected = state.selectedText;
-    const sendImagePaths = state.attachedImages.map((img) => img.path).filter(Boolean);
+    const sendImagesSnap = state.attachedImages.map((img) => ({
+      path: img.path || '',
+      name: img.name || '',
+      data_url: img.data_url || '',
+      dim: img.dim || '',
+    }));
+    const sendImagePaths = sendImagesSnap.map((img) => img.path).filter(Boolean);
     const sendImagePath = sendImagePaths[0] || '';
     const sendFiles = state.attachedFiles.map((f) => ({
       name: f.name,
@@ -1438,6 +1460,16 @@
     }));
     const ctxSummary = buildContextSummary();
     const historyText = buildHistoryTextForUser(text, sendSelected, sendFiles);
+    const retryCtx = {
+      selectedText: sendSelected,
+      images: sendImagesSnap,
+      files: sendFiles.map((f) => ({
+        name: f.name,
+        path: f.path,
+        truncated: f.truncated,
+        content: f.content,
+      })),
+    };
 
     // 本轮附件立即归档到该条用户消息并清空待发送方砖，防止后续追问重复上传大图与大文件
     state.selectedText = '';
@@ -1446,7 +1478,7 @@
     renderContext();
 
     state.userScrolledUp = false;
-    state.messages.push({ role: 'user', text, historyText, ctxSummary });
+    state.messages.push({ role: 'user', text, historyText, ctxSummary, retryCtx });
     renderChat();
     setBusy(true);
     setStepProgress(0, true);
@@ -1596,14 +1628,43 @@
           if (sp) sp.textContent = en ? 'Copy' : '复制全文';
         }, 1300);
       } else if (action === 'retry' && !state.busy) {
-        let userText = '';
+        let userIdx = -1;
+        let userMsg = null;
         for (let i = msgIdx - 1; i >= 0; i--) {
           if (state.messages[i] && state.messages[i].role === 'user') {
-            userText = state.messages[i].text || '';
+            userIdx = i;
+            userMsg = state.messages[i];
             break;
           }
         }
-        if (userText) {
+        const userText = userMsg ? (userMsg.text || '') : '';
+        if (userIdx >= 0 && userText) {
+          const savedCtx = userMsg.retryCtx || null;
+          // 弹出旧提问与不满意的旧回答（及其后续轮次），避免将旧错误/旧回复带入历史并重复堆叠气泡
+          state.messages.splice(userIdx);
+          if (state.compaction && state.compaction.covered > userIdx) {
+            state.compaction = null;
+          }
+          renderChat(true);
+          if (savedCtx) {
+            state.selectedText = savedCtx.selectedText || '';
+            state.attachedImages = Array.isArray(savedCtx.images)
+              ? savedCtx.images.map((im) => ({
+                path: im.path || '',
+                name: im.name || '',
+                data_url: im.data_url || '',
+                dim: im.dim || '',
+              }))
+              : [];
+            state.attachedFiles = Array.isArray(savedCtx.files)
+              ? savedCtx.files.map((f) => ({
+                name: f.name,
+                path: f.path,
+                truncated: !!f.truncated,
+                content: f.content,
+              }))
+              : [];
+          }
           submitPrompt(userText, false);
         }
       }
@@ -2638,13 +2699,13 @@
   if (elBtnRecRegion) elBtnRecRegion.addEventListener('click', () => startHotkeyRecording('hotkey_region'));
   if (elBtnRecSmart) elBtnRecSmart.addEventListener('click', () => startHotkeyRecording('hotkey_smart'));
   document.getElementById('btnResetRegion').addEventListener('click', () => {
-    state.recordingRole = '';
+    cancelHotkeyRecording();
     state.hotkeyRegion = 'Alt+Shift+Q';
     setHotkeyButtonValue('hotkey_region', 'Alt+Shift+Q');
     if (bridge && bridge.testHotkey) bridge.testHotkey('Alt+Shift+Q', 'hotkey_region', state.hotkeySmart);
   });
   document.getElementById('btnResetSmart').addEventListener('click', () => {
-    state.recordingRole = '';
+    cancelHotkeyRecording();
     state.hotkeySmart = 'Alt+Q';
     setHotkeyButtonValue('hotkey_smart', 'Alt+Q');
     if (bridge && bridge.testHotkey) bridge.testHotkey('Alt+Q', 'hotkey_smart', state.hotkeyRegion);
@@ -2801,6 +2862,26 @@
     if (elLblSharks) elLblSharks.textContent = code === 'en' ? 'Sharks' : '鲨鱼';
     if (elLblFish) elLblFish.textContent = code === 'en' ? 'Fish' : '小鱼群';
     if (elBtnOceanDock) elBtnOceanDock.dataset.tip = code === 'en' ? 'Fish & sharks' : '鱼群数量';
+    const elAccentHexBtn = document.getElementById('valAccentHex');
+    if (elAccentHexBtn) elAccentHexBtn.title = code === 'en' ? 'Toggle color picker' : '展开调色板';
+    const elAccentWrap = document.getElementById('accentCustomWrap');
+    if (elAccentWrap) {
+      elAccentWrap.dataset.tip = code === 'en' ? 'Custom color' : '自定义颜色';
+      elAccentWrap.setAttribute('aria-label', code === 'en' ? 'Custom color palette' : '自定义调色板');
+    }
+    const elColorPanel = document.getElementById('colorPickerPanel');
+    if (elColorPanel) elColorPanel.setAttribute('aria-label', code === 'en' ? 'Color palette' : '调色板');
+    const elCpHex = document.getElementById('cpHexInput');
+    if (elCpHex) elCpHex.setAttribute('aria-label', code === 'en' ? 'HEX color value' : 'HEX 色值');
+    document.querySelectorAll('.msg-act-btn').forEach((btn) => {
+      const act = btn.dataset.msgAction;
+      const sp = btn.querySelector('span');
+      if (act === 'copy' && sp && !btn.classList.contains('copied')) {
+        sp.textContent = code === 'en' ? 'Copy' : '复制全文';
+      } else if (act === 'retry' && sp) {
+        sp.textContent = code === 'en' ? 'Retry' : '重新回答';
+      }
+    });
     syncModeToggleVisuals();
     if (typeof syncQuickAddPresetUI === 'function') syncQuickAddPresetUI();
     updateInputPlaceholder();
@@ -3320,6 +3401,7 @@
       elBtnSaveSettings.classList.remove('shake');
       void elBtnSaveSettings.offsetWidth;
       elBtnSaveSettings.classList.add('shake');
+      switchSettingsPane('general');
       showToast(state.lang === 'en' ? 'Fix hotkey conflict before saving' : '请先解决快捷键冲突再保存');
       return;
     }
@@ -3552,7 +3634,7 @@
       setStepProgress(-1, false);
       updateSourceDisplay(state.source);
       renderContext();
-      renderChat();
+      renderChat(true);
       elInput.focus();
     },
     onHistoryDeleted(res) {
@@ -3712,15 +3794,30 @@
         applyRandomGreeting(true);
       }
 
-      if (data.image_path) {
-        const imgObj = {
+      const incomingImgs = [];
+      if (Array.isArray(data.images) && data.images.length) {
+        for (let i = 0; i < data.images.length; i++) {
+          const item = data.images[i];
+          if (item && item.path) {
+            incomingImgs.push({
+              path: item.path,
+              name: item.name || item.path.split(/[\\/]/).pop() || 'screenshot.png',
+              data_url: item.data_url || '',
+              dim: item.dim || '',
+            });
+          }
+        }
+      } else if (data.image_path) {
+        incomingImgs.push({
           path: data.image_path,
           name: data.image_name || data.image_path.split(/[\\/]/).pop() || 'screenshot.png',
           data_url: data.image_data_url || '',
           dim: data.image_dim || '',
-        };
+        });
+      }
+      if (incomingImgs.length) {
         const prevLen = state.attachedImages.length;
-        const added = addAttachedImages([imgObj], !data.append_image && !!data.reset_chat);
+        const added = addAttachedImages(incomingImgs, !data.append_image && !!data.reset_chat);
         if (data.append_image && added > 0 && prevLen > 0) {
           showToast(state.lang === 'en'
             ? `Added image #${state.attachedImages.length}`
@@ -3736,6 +3833,7 @@
       setTimeout(() => elInput.focus(), 40);
     },
     onPopupHidden() {
+      cancelHotkeyRecording();
       persistCurrentSession();
       ocean.pause();
       if (state.busy) {

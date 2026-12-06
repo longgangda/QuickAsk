@@ -10,7 +10,7 @@ if not exist "%EXE_PATH%" (
   exit /b 1
 )
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$WshShell = New-Object -ComObject WScript.Shell; $Desktop = [Environment]::GetFolderPath('Desktop'); $Lnk = Join-Path $Desktop 'QuickAsk.lnk'; $Sc = $WshShell.CreateShortcut($Lnk); $Sc.TargetPath = '%EXE_PATH%'; $Sc.WorkingDirectory = '%APP_DIR%'; $Sc.IconLocation = '%EXE_PATH%,0'; $Sc.Description = 'QuickAsk - Floating Desktop AI Assistant'; $Sc.Save(); Write-Host ('Desktop shortcut created: ' + $Lnk) -ForegroundColor Green"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$WshShell = New-Object -ComObject WScript.Shell; $Desktop = [Environment]::GetFolderPath('Desktop'); $Lnk = Join-Path $Desktop 'QuickAsk.lnk'; $Sc = $WshShell.CreateShortcut($Lnk); $Sc.TargetPath = $env:EXE_PATH; $Sc.WorkingDirectory = $env:APP_DIR; $Sc.IconLocation = ($env:EXE_PATH + ',0'); $Sc.Description = 'QuickAsk - Floating Desktop AI Assistant'; $Sc.Save(); Write-Host ('Desktop shortcut created: ' + $Lnk) -ForegroundColor Green"
 if %errorlevel% neq 0 (
   echo Failed to create desktop shortcut.
   pause

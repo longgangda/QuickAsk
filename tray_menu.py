@@ -689,6 +689,7 @@ class FluentTrayMenu(QWidget):
         sig.emit()
 
     def _on_item_hovered(self, hovered_item: _FluentMenuItem) -> None:
+        self.header.btn_settings.set_hovered_visual(False)
         for idx, item in enumerate(self._items):
             if item is hovered_item:
                 self._active_idx = idx
@@ -697,11 +698,14 @@ class FluentTrayMenu(QWidget):
                     item.set_active_visual(False)
 
     def _set_keyboard_index(self, idx: int) -> None:
-        if not self._items:
+        # 索引 0..len(items)-1 为菜单项，len(items) 为顶部设置齿轮按钮，支持完整键盘循环导航
+        total = len(self._items) + 1
+        if total <= 0:
             return
-        self._active_idx = idx % len(self._items)
+        self._active_idx = idx % total
         for i, item in enumerate(self._items):
             item.set_active_visual(i == self._active_idx)
+        self.header.btn_settings.set_hovered_visual(self._active_idx == len(self._items))
 
     def _reset_hover_states(self) -> None:
         self._active_idx = -1
@@ -710,9 +714,15 @@ class FluentTrayMenu(QWidget):
             item.set_active_visual(False, immediate=True)
 
     def popup_at(self, anchor: Optional[QPoint] = None) -> None:
-        """在指定屏幕坐标附近弹出，自动避开任务栏与屏幕四边。"""
+        """在指定屏幕坐标附近弹出，自动避开任务栏与屏幕四边，并先绑定目标屏幕防异 DPI 偏移。"""
         pt = anchor if anchor is not None else QCursor.pos()
         screen = QGuiApplication.screenAt(pt) or QGuiApplication.primaryScreen()
+        if screen is not None:
+            # 提前确保原生句柄存在并绑定到目标屏幕，防止异 DPI 副屏任务栏定位错位
+            self.winId()
+            wh = self.windowHandle()
+            if wh is not None and wh.screen() is not screen:
+                wh.setScreen(screen)
         self.adjustSize()
         csize = self.card_size
 
@@ -754,13 +764,17 @@ class FluentTrayMenu(QWidget):
             event.accept()
             return
         if key == Qt.Key_Up:
-            prev_idx = len(self._items) - 1 if self._active_idx < 0 else self._active_idx - 1
+            prev_idx = len(self._items) if self._active_idx < 0 else self._active_idx - 1
             self._set_keyboard_index(prev_idx)
             event.accept()
             return
         if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
             if 0 <= self._active_idx < len(self._items):
                 self._items[self._active_idx].clicked.emit()
+                event.accept()
+                return
+            if self._active_idx == len(self._items):
+                self.header.btn_settings.clicked.emit()
                 event.accept()
                 return
         super().keyPressEvent(event)

@@ -13,6 +13,7 @@ import difflib
 import fnmatch
 import os
 from pathlib import Path
+import tempfile
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -129,13 +130,65 @@ def _looks_binary(sample: bytes) -> bool:
     return False
 
 
-def _decode_text_bytes(raw: bytes) -> str:
-    for enc in ("utf-8", "utf-8-sig", "gb18030"):
+def _is_reparse_or_link(path: Path) -> bool:
+    """判断路径是否为符号链接或 Windows NTFS 目录联接（Junction）。"""
+    try:
+        if path.is_symlink():
+            return True
+        is_junc = getattr(path, "is_junction", None)
+        if callable(is_junc) and is_junc():
+            return True
+        if hasattr(os.path, "isjunction") and os.path.isjunction(str(path)):
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def _strip_incomplete_utf8_tail(raw: bytes) -> bytes:
+    """当按字节上限截断大文本文件时，剥离末尾可能被腰斩的 UTF-8 多字节残片，防止误回退到 GB18030 乱码。"""
+    if not raw:
+        return raw
+    n = len(raw)
+    i = n - 1
+    while i >= max(0, n - 4) and (raw[i] & 0xC0) == 0x80:
+        i -= 1
+    if i < 0:
+        return raw
+    lead = raw[i]
+    if lead < 0x80:
+        return raw
+    if (lead & 0xE0) == 0xC0:
+        expected = 2
+    elif (lead & 0xF0) == 0xE0:
+        expected = 3
+    elif (lead & 0xF8) == 0xF0:
+        expected = 4
+    else:
+        return raw
+    if (n - i) < expected:
+        return raw[:i]
+    return raw
+
+
+def _decode_text_bytes_with_encoding(raw: bytes) -> Tuple[str, str]:
+    """解码文本字节并返回 (text, detected_encoding)，尽量保留原文件编码（含 BOM/GB18030）。"""
+    if raw.startswith(b"\xef\xbb\xbf"):
         try:
-            return raw.decode(enc)
+            return raw.decode("utf-8-sig"), "utf-8-sig"
+        except UnicodeDecodeError:
+            pass
+    for enc in ("utf-8", "gb18030"):
+        try:
+            return raw.decode(enc), enc
         except UnicodeDecodeError:
             continue
-    return raw.decode("utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace"), "utf-8"
+
+
+def _decode_text_bytes(raw: bytes) -> str:
+    text, _enc = _decode_text_bytes_with_encoding(raw)
+    return text
 
 
 def _compute_unified_diff(
@@ -246,7 +299,7 @@ class UndoManager:
             target: Path = item["abs_path"]
             rel_path: str = item["rel_path"]
             try:
-                if target.resolve() != target:
+                if _is_reparse_or_link(target) or target.resolve() != target:
                     return {
                         "ok": False,
                         "call_id": call_id,
@@ -304,14 +357,19 @@ class WorkspaceSandbox:
         if not self._is_within_root(resolved):
             raise SandboxViolationError(f"拒绝访问授权工作区之外的路径: {text}")
 
-        # 额外检查已存在的祖先是否通过符号链接跳出工作区
+        # 额外检查已存在的祖先或符号链接/目录联接是否跳出工作区
         probe = joined
         while True:
-            if probe.exists():
-                real_probe = probe.resolve(strict=True)
+            is_link = _is_reparse_or_link(probe)
+            if is_link or probe.exists():
+                try:
+                    real_probe = probe.resolve(strict=not is_link)
+                except OSError as exc:
+                    raise SandboxViolationError(f"检测到非法链接路径，已拒绝访问: {text}") from exc
                 if not self._is_within_root(real_probe):
-                    raise SandboxViolationError(f"检测到符号链接越界，已拒绝访问: {text}")
-                break
+                    raise SandboxViolationError(f"检测到符号链接或目录联接越界，已拒绝访问: {text}")
+                if not is_link:
+                    break
             if probe == probe.parent:
                 break
             probe = probe.parent
@@ -333,6 +391,7 @@ class WorkspaceSandbox:
         depth_limit = max(1, min(4, int(max_depth or 2)))
         entries: List[str] = []
         truncated = False
+        visited_dirs: set[Path] = {target.resolve(strict=True)}
 
         def _walk(cur: Path, depth: int) -> None:
             nonlocal truncated
@@ -348,20 +407,30 @@ class WorkspaceSandbox:
             for child in children:
                 if child.name in IGNORED_DIRS:
                     continue
-                if child.is_symlink():
+                is_link = _is_reparse_or_link(child)
+                is_dir = False
+                try:
+                    is_dir = child.is_dir()
+                except OSError:
+                    continue
+                resolved_child: Optional[Path] = None
+                if is_link or is_dir:
                     try:
-                        if not self._is_within_root(child.resolve(strict=True)):
-                            continue
+                        resolved_child = child.resolve(strict=True)
                     except OSError:
                         continue
+                    if not self._is_within_root(resolved_child):
+                        continue
                 rel_child = child.relative_to(self.root).as_posix()
-                suffix = "/" if child.is_dir() else ""
+                suffix = "/" if is_dir else ""
                 entries.append(rel_child + suffix)
                 if len(entries) >= MAX_LIST_ENTRIES:
                     truncated = True
                     return
-                if child.is_dir() and depth < depth_limit:
-                    _walk(child, depth + 1)
+                if is_dir and depth < depth_limit and resolved_child is not None:
+                    if resolved_child not in visited_dirs:
+                        visited_dirs.add(resolved_child)
+                        _walk(child, depth + 1)
 
         _walk(target, 1)
         return {
@@ -394,10 +463,34 @@ class WorkspaceSandbox:
         filename_hits: List[str] = []
         content_hits: List[Dict[str, Any]] = []
         truncated = False
+        visited_dirs: set[Path] = {target.resolve(strict=True)}
 
         for dirpath, dirnames, filenames in os.walk(target):
-            dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
             cur_dir = Path(dirpath)
+            try:
+                resolved_cur = cur_dir.resolve(strict=True)
+            except OSError:
+                dirnames[:] = []
+                continue
+            if not self._is_within_root(resolved_cur):
+                dirnames[:] = []
+                continue
+            safe_dirs: List[str] = []
+            for d in sorted(dirnames):
+                if d in IGNORED_DIRS:
+                    continue
+                sub = cur_dir / d
+                try:
+                    resolved_sub = sub.resolve(strict=True)
+                except OSError:
+                    continue
+                if not self._is_within_root(resolved_sub):
+                    continue
+                if resolved_sub in visited_dirs:
+                    continue
+                visited_dirs.add(resolved_sub)
+                safe_dirs.append(d)
+            dirnames[:] = safe_dirs
             for fname in sorted(filenames):
                 if glob_pat != "*" and not fnmatch.fnmatch(fname, glob_pat):
                     continue
@@ -462,25 +555,37 @@ class WorkspaceSandbox:
         target, rel = self.resolve_path(path, must_exist=True)
         if not target.is_file():
             raise ToolExecutionError(f"目标不是文件: {rel}")
-        size = target.stat().st_size
-        if size > MAX_READ_BYTES:
-            raw = target.read_bytes()[:MAX_READ_BYTES]
+        # 按字节上限流式读取，避免大文件整块读入内存
+        with target.open("rb") as fh:
+            chunk = fh.read(MAX_READ_BYTES + 1)
+        if len(chunk) > MAX_READ_BYTES:
+            raw = chunk[:MAX_READ_BYTES]
             bytes_truncated = True
         else:
-            raw = target.read_bytes()
+            raw = chunk
             bytes_truncated = False
         if _looks_binary(raw[:4096]):
             raise ToolExecutionError(f"不支持直接读取二进制文件: {rel}")
 
-        text = _decode_text_bytes(raw)
+        decode_buf = _strip_incomplete_utf8_tail(raw) if bytes_truncated else raw
+        text = _decode_text_bytes(decode_buf)
         lines = text.splitlines()
         total_lines = len(lines)
         s = max(1, int(start_line or 1))
         requested_end = int(end_line or (s + 199))
         e = min(total_lines, max(s, min(requested_end, s + MAX_READ_LINES - 1)))
-        sliced = lines[s - 1 : e] if total_lines > 0 else []
+        sliced = lines[s - 1 : e] if (total_lines > 0 and s <= total_lines) else []
         numbered = "\n".join(f"{s + idx}: {ln}" for idx, ln in enumerate(sliced))
         more_lines = e < total_lines or bytes_truncated
+        if total_lines == 0:
+            summary_zh = f"读取 {rel}（空文件，共 0 行）"
+            summary_en = f"Read {rel} (empty file, 0 lines)"
+        elif s > total_lines:
+            summary_zh = f"读取 {rel}（起始行 {s} 超出总行数 {total_lines}）"
+            summary_en = f"Read {rel} (L{s} exceeds total {total_lines} lines)"
+        else:
+            summary_zh = f"读取 {rel}（第 {s}-{e} 行 / 共 {total_lines} 行）"
+            summary_en = f"Read {rel} (L{s}-{e} of {total_lines})"
         return {
             "ok": True,
             "path": rel,
@@ -489,8 +594,8 @@ class WorkspaceSandbox:
             "total_lines": total_lines,
             "truncated": more_lines,
             "content": numbered,
-            "summary_zh": f"读取 {rel}（第 {s}-{e} 行 / 共 {total_lines} 行）",
-            "summary_en": f"Read {rel} (L{s}-{e} of {total_lines})",
+            "summary_zh": summary_zh,
+            "summary_en": summary_en,
         }
 
     # -------------------------------------------------------------------------
@@ -513,7 +618,10 @@ class WorkspaceSandbox:
             prev_bytes = target.read_bytes() if existed else None
             if prev_bytes is not None and _looks_binary(prev_bytes[:4096]):
                 raise ToolExecutionError(f"拒绝覆盖二进制文件: {rel}")
-            old_text = _decode_text_bytes(prev_bytes) if prev_bytes is not None else ""
+            if prev_bytes is not None:
+                old_text, detected_enc = _decode_text_bytes_with_encoding(prev_bytes)
+            else:
+                old_text, detected_enc = "", "utf-8"
             diff_text, added, removed, truncated = _compute_unified_diff(
                 rel, old_text, new_content, is_new=not existed
             )
@@ -523,6 +631,7 @@ class WorkspaceSandbox:
                 "path": rel,
                 "is_new": not existed,
                 "prev_bytes": prev_bytes,
+                "encoding": detected_enc,
                 "new_content": new_content,
                 "diff": diff_text,
                 "added": added,
@@ -547,7 +656,7 @@ class WorkspaceSandbox:
             prev_bytes = target.read_bytes()
             if _looks_binary(prev_bytes[:4096]):
                 raise ToolExecutionError(f"拒绝修改二进制文件: {rel}")
-            old_text = _decode_text_bytes(prev_bytes)
+            old_text, detected_enc = _decode_text_bytes_with_encoding(prev_bytes)
             count = old_text.count(old_sub)
             if count == 0:
                 raise ToolExecutionError(f"在 {rel} 中未找到完全匹配的 old_text，请先 read_file 核对精确文本。")
@@ -565,6 +674,7 @@ class WorkspaceSandbox:
                 "path": rel,
                 "is_new": False,
                 "prev_bytes": prev_bytes,
+                "encoding": detected_enc,
                 "new_content": new_content,
                 "diff": diff_text,
                 "added": added,
@@ -575,16 +685,64 @@ class WorkspaceSandbox:
         raise ToolExecutionError(f"未知的变更工具: {tool_name}")
 
     def commit_mutation(self, call_id: str, prepared: Dict[str, Any]) -> Dict[str, Any]:
-        """在用户点击「允许写入」后执行原子写入并记录 Undo 快照。"""
+        """在用户点击「允许写入」后校验未发生外部并发变更，原子落盘成功后再记录 Undo 快照。"""
         target: Path = prepared["abs_path"]
         rel: str = prepared["path"]
         existed = not bool(prepared["is_new"])
         prev_bytes: Optional[bytes] = prepared.get("prev_bytes")
         new_content: str = str(prepared.get("new_content") or "")
+        encoding: str = str(prepared.get("encoding") or "utf-8")
 
-        # 写入前再次校验路径安全
-        self.resolve_path(rel, must_exist=False)
+        # 写入前再次校验路径安全与链接边界
+        resolved_target, _ = self.resolve_path(rel, must_exist=False)
+        if resolved_target != target or _is_reparse_or_link(target):
+            raise SandboxViolationError(f"目标路径在审批期间发生变化或为链接，已拒绝写入: {rel}")
+
+        # TOCTOU 保护：确认磁盘文件在等待审批期间未被外部修改、删除或新建
+        if existed:
+            if not target.exists() or not target.is_file():
+                raise ToolExecutionError(
+                    f"文件 {rel} 在等待审批期间已被外部删除或不再是文件，请重新 read_file 后再操作。"
+                )
+            current_bytes = target.read_bytes()
+            if prev_bytes is not None and current_bytes != prev_bytes:
+                raise ToolExecutionError(
+                    f"文件 {rel} 在等待审批期间已被外部修改，为防静默覆盖已取消写入，请重新 read_file 核对后再操作。"
+                )
+        else:
+            if target.exists():
+                raise ToolExecutionError(
+                    f"目标文件 {rel} 在等待审批期间已被外部创建，为防覆盖已取消写入，请先 read_file 核对。"
+                )
+
+        try:
+            new_bytes = new_content.encode(encoding)
+        except (LookupError, UnicodeEncodeError):
+            new_bytes = new_content.encode("utf-8")
+
         target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Optional[Path] = None
+        try:
+            fd, raw_tmp = tempfile.mkstemp(
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                dir=str(target.parent),
+            )
+            tmp_path = Path(raw_tmp)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(new_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, target)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+        # 仅在原子落盘彻底成功后才登记撤销快照，避免失败时残留虚假 Undo 记录
         self.undo_manager.record(
             call_id,
             abs_path=target,
@@ -593,7 +751,6 @@ class WorkspaceSandbox:
             existed=existed,
             prev_bytes=prev_bytes,
         )
-        target.write_text(new_content, encoding="utf-8", newline="")
         added = int(prepared.get("added", 0))
         removed = int(prepared.get("removed", 0))
         action_zh = "已创建" if not existed else "已更新"

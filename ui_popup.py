@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PyQt5.QtCore import QBuffer, QEvent, QIODevice, QObject, QPoint, QRectF, Qt, QThread, QTimer, QUrl, pyqtSignal, pyqtSlot
@@ -192,10 +193,12 @@ class _QuickAskWebView(QWebEngineView):
 
 
 def is_left_mouse_button_down() -> bool:
-    """检测鼠标左键物理按下状态，用于非阻塞拖窗时自动识别松手。"""
+    """检测逻辑主鼠标按键（兼容 Windows 交换左右键）是否处于物理按下态，用于非阻塞拖窗自动识别松手。"""
     if os.name != "nt":
         return False
-    return bool(ctypes.windll.user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+    from platform_utils import is_primary_mouse_button_down
+
+    return is_primary_mouse_button_down()
 
 
 def compute_drag_position(
@@ -268,6 +271,12 @@ class ImagePreviewDialog(QDialog):
 
     def __init__(self, image_path: str, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
+        # 仅依据父窗当前实时置顶状态（_pinned 或临时置顶），不读可能过期的 Qt WindowFlags
+        if parent is not None and (
+            getattr(parent, "_pinned", False)
+            or getattr(parent, "is_temporarily_topmost", False)
+        ):
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         self.setWindowTitle(Path(image_path).name)
         self.setStyleSheet("background:#09090B; color:#F4F4F6;")
         layout = QVBoxLayout(self)
@@ -599,12 +608,21 @@ class QuickAskPopup(QWidget):
         self.cfg = cfg
         self._config_path = Path(config_path).resolve() if config_path else None
         self._pinned = bool((cfg.get("ui") or {}).get("pinned", False))
+        self._temp_topmost = False
+        self._temp_topmost_guard_until = 0.0
+        self._owned_popup_seen = False
+        self._topmost_ref_checker: Optional[Callable[[], bool]] = None
+        self._temp_topmost_recheck_timer = QTimer(self)
+        self._temp_topmost_recheck_timer.setSingleShot(True)
+        self._temp_topmost_recheck_timer.timeout.connect(self._recheck_temp_topmost_on_deactivate)
         self._web_ready = False
-        self._pending_open: Optional[Dict[str, Any]] = None
+        self._pending_opens: List[Dict[str, Any]] = []
         self._pending_settings_pane: Optional[str] = None
         self._hotkey_probe_cb: Optional[Callable[[str, str, str], Dict[str, Any]]] = None
         self._hotkey_conflicts: List[str] = []
         self._async_workers: List[_AsyncCallWorker] = []
+        self._closing = False
+        self._last_deactivated_at: float = 0.0
         self._user_resized = False
         self._screen_change_connected = False
         self._last_screen_dpr: float = 1.0
@@ -642,9 +660,19 @@ class QuickAskPopup(QWidget):
         self._build_webview()
 
     def _calc_target_size(self, screen) -> Tuple[int, int]:
-        ui_cfg = self.cfg["ui"]
-        w_ratio = float(ui_cfg.get("width_ratio", 0.5))
-        h_ratio = float(ui_cfg.get("height_ratio", 0.5))
+        ui_cfg = self.cfg.get("ui") if isinstance(self.cfg.get("ui"), dict) else {}
+        try:
+            w_ratio = float(ui_cfg.get("width_ratio", 0.5))
+        except (TypeError, ValueError):
+            w_ratio = 0.5
+        try:
+            h_ratio = float(ui_cfg.get("height_ratio", 0.5))
+        except (TypeError, ValueError):
+            h_ratio = 0.5
+        if not (0.1 <= w_ratio <= 1.0):
+            w_ratio = max(0.1, min(1.0, w_ratio)) if w_ratio == w_ratio else 0.5
+        if not (0.1 <= h_ratio <= 1.0):
+            h_ratio = max(0.1, min(1.0, h_ratio)) if h_ratio == h_ratio else 0.5
         if screen is not None:
             avail = screen.availableGeometry()
             sw, sh = avail.width(), avail.height()
@@ -664,12 +692,17 @@ class QuickAskPopup(QWidget):
                 self._last_screen_dpr = float(cur_scr.devicePixelRatio() or 1.0)
 
     def _on_screen_changed(self, screen) -> None:
-        """跨不同 DPI 缩放屏幕时同步重算前端 Canvas DPR，并在需要时安全夹紧窗口尺寸。"""
+        """跨不同 DPI 缩放屏幕时同步重算前端 Canvas DPR，并在拖动或越界时安全重锚/夹紧窗口尺寸。"""
         if screen is None:
             return
         new_dpr = float(screen.devicePixelRatio() or 1.0)
         dpr_changed = abs(new_dpr - self._last_screen_dpr) > 0.01
         self._last_screen_dpr = new_dpr
+
+        if self._dragging and dpr_changed:
+            cur = QCursor.pos()
+            self._drag_win_origin = (self.x(), self.y())
+            self._drag_cursor_origin = (cur.x(), cur.y())
 
         avail = screen.availableGeometry()
         cw, ch = clamp_panel_to_screen((self.width(), self.height()), (avail.width(), avail.height()))
@@ -686,6 +719,91 @@ class QuickAskPopup(QWidget):
         if self._web_ready:
             QTimer.singleShot(30, lambda: self._run_js("onDisplayMetricsChanged"))
 
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self._clear_temp_topmost()
+        self.hotkey_recording_changed.emit(False)
+
+    def _is_widget_owned_by_self(self, w: Optional[QWidget]) -> bool:
+        """判断给定 QWidget 是否为本主窗自身或其直接/间接子级弹出层（排除托盘菜单、画板/贴屏右键菜单等）。"""
+        cur = w
+        seen = set()
+        for _ in range(12):
+            if cur is None or id(cur) in seen:
+                break
+            seen.add(id(cur))
+            if cur is self:
+                return True
+            parent_w = cur.parentWidget()
+            if parent_w is None:
+                p_obj = cur.parent()
+                parent_w = p_obj if isinstance(p_obj, QWidget) else None
+            cur = parent_w
+        return False
+
+    def _is_self_or_owned_active(self) -> bool:
+        """判断当前焦点是否仍在主聊天窗自身、其自有模态/弹出菜单或 Win32 自有弹窗链中。"""
+        if self.isActiveWindow():
+            return True
+        modal = QApplication.activeModalWidget()
+        if modal is not None and self._is_widget_owned_by_self(modal):
+            return True
+        popup = QApplication.activePopupWidget()
+        if popup is not None and self._is_widget_owned_by_self(popup):
+            return True
+        active_win = QApplication.activeWindow()
+        if active_win is not None and self._is_widget_owned_by_self(active_win):
+            return True
+        from platform_utils import is_window_or_owned_foreground
+
+        return is_window_or_owned_foreground(self)
+
+    def _recheck_temp_topmost_on_deactivate(self) -> None:
+        """失焦后复核：确认焦点离开本窗及自有弹窗后解除临时置顶；自有弹窗关闭瞬间给予 1 次交接宽限防误清。"""
+        if not self._temp_topmost or self._pinned:
+            self._owned_popup_seen = False
+            return
+        if self.isActiveWindow():
+            self._owned_popup_seen = False
+            return
+        if not self._is_self_or_owned_active():
+            if self._owned_popup_seen:
+                # 刚从自有弹窗（如大图预览窗）关闭：给 Windows 一帧把焦点交回本窗后再复核
+                self._owned_popup_seen = False
+                self._temp_topmost_recheck_timer.start(80)
+                return
+            self._clear_temp_topmost()
+            return
+        # 仍有自有弹窗/对话框占焦时持续低频复核，确保关闭弹窗且焦点移去外部软件时能自动退回普通层级
+        self._owned_popup_seen = True
+        self._temp_topmost_recheck_timer.start(120)
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() != QEvent.ActivationChange:
+            return
+        if self.isActiveWindow():
+            self._temp_topmost_recheck_timer.stop()
+            self._owned_popup_seen = False
+            # 置顶画板/贴屏并存时，用户直接用鼠标点击主窗激活也同步临时升至其上方（不重复抢焦）
+            if not self._pinned and not self._temp_topmost and self._should_elevate_above_topmost(None):
+                self._temp_topmost = True
+                self._temp_topmost_guard_until = time.monotonic() + 0.12
+                from platform_utils import set_window_topmost_native
+
+                set_window_topmost_native(self, True)
+            return
+        self._last_deactivated_at = time.monotonic()
+        if not self._temp_topmost or self._pinned:
+            return
+        now = time.monotonic()
+        if now < self._temp_topmost_guard_until:
+            delay_ms = max(20, int((self._temp_topmost_guard_until - now) * 1000) + 25)
+        else:
+            # 延后 1 帧复核，避免本窗 -> 子对话框/菜单/WebEngine 焦点交接间隙误清临时置顶
+            delay_ms = 16
+        self._temp_topmost_recheck_timer.start(delay_ms)
+
     def _init_window(self) -> None:
         flags = Qt.FramelessWindowHint | Qt.Tool
         if self._pinned:
@@ -697,38 +815,71 @@ class QuickAskPopup(QWidget):
         win_w, win_h = self._calc_target_size(QGuiApplication.primaryScreen())
         self.resize(win_w, win_h)
 
+    @property
+    def is_temporarily_topmost(self) -> bool:
+        return self._temp_topmost
+
+    def set_topmost_ref_checker(self, checker: Optional[Callable[[], bool]]) -> None:
+        """注册“是否存在可见置顶画板/贴屏”的回调，使所有唤起聊天窗入口都能自动浮在其上方。"""
+        self._topmost_ref_checker = checker
+
+    def _should_elevate_above_topmost(self, explicit: Optional[bool]) -> bool:
+        if explicit is not None:
+            return bool(explicit)
+        if self._topmost_ref_checker is not None:
+            try:
+                return bool(self._topmost_ref_checker())
+            except Exception:
+                return False
+        return False
+
     def is_truly_foreground(self) -> bool:
         """判断窗口是否不仅可见，而且确实处于系统最前焦点态（未被其他应用窗口遮挡）。"""
         if not self.isVisible() or self.isMinimized():
             return False
         if os.name == "nt":
-            try:
-                return int(ctypes.windll.user32.GetForegroundWindow()) == int(self.winId())
-            except Exception:
-                pass
+            from platform_utils import get_foreground_hwnd_native, is_window_or_owned_foreground
+
+            if get_foreground_hwnd_native():
+                return is_window_or_owned_foreground(self)
         return self.isActiveWindow()
 
-    def bring_to_front_native(self) -> None:
-        """毫秒级强制前置并激活焦点：穿透 Windows 11 任务栏托盘溢出区焦点拦截。"""
+    def _clear_temp_topmost(self) -> None:
+        """退出因压过置顶画板/贴屏而触发的临时置顶，无痕恢复用户原本的图钉状态。"""
+        self._temp_topmost_recheck_timer.stop()
+        self._owned_popup_seen = False
+        if not self._temp_topmost:
+            return
+        self._temp_topmost = False
+        self._temp_topmost_guard_until = 0.0
+        if self._pinned:
+            return
+        from platform_utils import set_window_topmost_native
+
+        if not set_window_topmost_native(self, False, allow_hidden=True):
+            if bool(self.windowFlags() & Qt.WindowStaysOnTopHint):
+                was_visible = self.isVisible()
+                self.setWindowFlag(Qt.WindowStaysOnTopHint, False)
+                if was_visible:
+                    self.show()
+
+    def bring_to_front_native(self, *, elevate_above_topmost: Optional[bool] = None) -> None:
+        """毫秒级强制前置并激活焦点：穿透 Windows 11 托盘焦点拦截，并在需要时临时压过置顶画板/贴屏。"""
+        should_elevate = self._should_elevate_above_topmost(elevate_above_topmost)
+        self._temp_topmost_recheck_timer.stop()
+        if should_elevate and not self._pinned:
+            self._temp_topmost = True
+            self._temp_topmost_guard_until = time.monotonic() + 0.35
+        elif not should_elevate and not self._pinned and self._temp_topmost:
+            self._clear_temp_topmost()
+        effective_topmost = bool(self._pinned or self._temp_topmost)
         if self.isMinimized():
             self.setWindowState((self.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
         self.show()
-        if os.name == "nt":
-            try:
-                user32 = ctypes.windll.user32
-                hwnd = int(self.winId())
-                user32.AllowSetForegroundWindow(0xFFFFFFFF)
-                flags = 0x0001 | 0x0002 | 0x0040  # SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
-                if self._pinned:
-                    user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, flags)
-                else:
-                    user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, flags)
-                    user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, flags)
-                user32.SetForegroundWindow(hwnd)
-            except Exception:
-                self._apply_native_topmost(self._pinned)
-        else:
-            self._apply_native_topmost(self._pinned)
+        from platform_utils import bring_window_to_front_native
+
+        if not bring_window_to_front_native(self, topmost=effective_topmost):
+            self._apply_native_topmost(effective_topmost)
         self.raise_()
         self.activateWindow()
         self.web.setFocus()
@@ -748,6 +899,9 @@ class QuickAskPopup(QWidget):
 
     def set_pinned(self, pinned: bool, emit_change: bool = False) -> None:
         new_val = bool(pinned)
+        self._temp_topmost_recheck_timer.stop()
+        self._temp_topmost = False
+        self._temp_topmost_guard_until = 0.0
         self._pinned = new_val
         self._apply_native_topmost(new_val)
         if emit_change:
@@ -943,6 +1097,8 @@ class QuickAskPopup(QWidget):
         self.web.page().runJavaScript(f"window.QuickAskUI && window.QuickAskUI.{fn_name}({serialized});")
 
     def _run_async(self, fn: Callable[[], Any], on_done: Callable[[Any], None]) -> None:
+        if self._closing:
+            return
         worker = _AsyncCallWorker(fn, self)
         self._async_workers.append(worker)
 
@@ -950,7 +1106,8 @@ class QuickAskPopup(QWidget):
             if w in self._async_workers:
                 self._async_workers.remove(w)
             w.deleteLater()
-            on_done(result)
+            if not self._closing:
+                on_done(result)
 
         worker.completed.connect(_finish)
         worker.start()
@@ -1065,7 +1222,7 @@ class QuickAskPopup(QWidget):
                 "proxy_label": "直连",
                 "net_score": 88,
                 "screenshot_dir": capture_cfg.get("screenshot_dir", ""),
-                "retention_days": int(capture_cfg.get("retention_days", 7)),
+                "retention_days": self._safe_retention_days(capture_cfg),
                 "auto_start": is_auto_start_enabled(),
                 "lang": lang,
                 "opacity": app_cfg["opacity"],
@@ -1082,14 +1239,22 @@ class QuickAskPopup(QWidget):
         self._run_js("initConfig", init_payload)
         # 冷启动零阻塞：先渲染首屏，再后台异步探测真实网络状态并静默更新
         self.check_network_async(show_toast=False)
-        if self._pending_open is not None:
-            data = self._pending_open
-            self._pending_open = None
-            self._apply_open_context(data)
+        if self._pending_opens:
+            queued = list(self._pending_opens)
+            self._pending_opens.clear()
+            for data in queued:
+                self._apply_open_context(data)
         if self._pending_settings_pane is not None:
             pane = self._pending_settings_pane
             self._pending_settings_pane = None
             self._run_js("openSettings", pane)
+
+    @staticmethod
+    def _safe_retention_days(capture_cfg: Dict[str, Any]) -> int:
+        try:
+            return max(0, min(365, int(capture_cfg.get("retention_days", 7))))
+        except (TypeError, ValueError):
+            return 7
 
     # -------------------------------------------------------------------------
     # 对外 API（与 app.py 及后续 agy_backend.py 保持一致）
@@ -1101,15 +1266,36 @@ class QuickAskPopup(QWidget):
         source_label: str = "桌面",
         selected_text: str = "",
         image_path: str = "",
+        image_paths: Optional[List[str]] = None,
         anchor: Optional[QPoint] = None,
         reset_chat: bool = True,
         append_image: bool = False,
         center_screen: bool = False,
+        preserve_position: bool = False,
+        elevate_above_topmost: Optional[bool] = None,
     ) -> None:
         if reset_chat:
             self._stop_demo()
             self.stop_requested.emit()
-        img_url, img_dim = encode_thumbnail_data_url(image_path, max_w=180, max_h=180) if image_path else ("", "")
+        all_paths: List[str] = []
+        if image_paths:
+            for p in image_paths:
+                sp = str(p or "").strip()
+                if sp and sp not in all_paths:
+                    all_paths.append(sp)
+        if image_path and image_path.strip() and image_path.strip() not in all_paths:
+            all_paths.insert(0, image_path.strip())
+
+        encoded_images: List[Dict[str, str]] = []
+        for sp in all_paths:
+            u, d = encode_thumbnail_data_url(sp, max_w=180, max_h=180)
+            encoded_images.append({
+                "path": sp,
+                "name": Path(sp).name,
+                "data_url": u,
+                "dim": d,
+            })
+        first_img = encoded_images[0] if encoded_images else None
         if center_screen:
             screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
             target_anchor = screen.availableGeometry().center() if screen is not None else QCursor.pos()
@@ -1118,37 +1304,43 @@ class QuickAskPopup(QWidget):
         data = {
             "source": source_label or "桌面",
             "selected_text": selected_text.strip(),
-            "image_path": image_path.strip(),
-            "image_name": Path(image_path).name if image_path.strip() else "",
-            "image_data_url": img_url,
-            "image_dim": img_dim,
+            "image_path": first_img["path"] if first_img else "",
+            "image_name": first_img["name"] if first_img else "",
+            "image_data_url": first_img["data_url"] if first_img else "",
+            "image_dim": first_img["dim"] if first_img else "",
+            "images": encoded_images,
             "reset_chat": bool(reset_chat),
             "append_image": bool(append_image),
             "_anchor": target_anchor,
         }
-        if not (append_image and self.isVisible()):
+        if not preserve_position and not (append_image and self.isVisible()):
             self._position_near(data["_anchor"])
-        self.bring_to_front_native()
+        self.bring_to_front_native(elevate_above_topmost=elevate_above_topmost)
 
         if self._web_ready:
             self._apply_open_context(data)
         else:
-            self._pending_open = data
+            if reset_chat:
+                self._pending_opens.clear()
+            self._pending_opens.append(data)
 
     def _apply_open_context(self, data: Dict[str, Any]) -> None:
         js_data = {k: v for k, v in data.items() if not k.startswith("_")}
         self._run_js("openContext", js_data)
         self.web.setFocus()
 
-    def open_settings(self, pane: str = "general", anchor: Optional[QPoint] = None) -> None:
-        """打开浮窗并直达指定设置面板，兼容首次冷启动 WebView 尚未就绪的场景。"""
+    def open_settings(
+        self,
+        pane: str = "general",
+        anchor: Optional[QPoint] = None,
+        *,
+        elevate_above_topmost: Optional[bool] = None,
+    ) -> None:
+        """打开浮窗并直达指定设置面板，兼容首次冷启动 WebView 尚未就绪与置顶画板并存场景。"""
         target_pane = pane if pane in ("general", "appearance", "models") else "general"
         if not self.isVisible():
             self._position_near(anchor or QCursor.pos())
-            self.show()
-        self._apply_native_topmost(self._pinned)
-        self.raise_()
-        self.activateWindow()
+        self.bring_to_front_native(elevate_above_topmost=elevate_above_topmost)
 
         if self._web_ready:
             self._run_js("openSettings", target_pane)
@@ -1171,13 +1363,12 @@ class QuickAskPopup(QWidget):
         excluded_via_affinity = False
         hwnd = int(self.winId()) if self.isVisible() else 0
         if os.name == "nt" and hwnd:
-            try:
-                # WDA_EXCLUDEFROMCAPTURE = 0x11：抓屏时自动隐去本浮窗，用户肉眼完全不闪烁
-                if ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x00000011):
-                    excluded_via_affinity = True
-                    QApplication.processEvents()
-            except Exception:
-                excluded_via_affinity = False
+            from platform_utils import set_window_display_affinity_native
+
+            # WDA_EXCLUDEFROMCAPTURE = 0x11：64 位安全调用，抓屏时自动隐去本浮窗且肉眼不闪烁
+            if set_window_display_affinity_native(hwnd, 0x00000011):
+                excluded_via_affinity = True
+                QApplication.processEvents()
 
         prev_opacity = self.windowOpacity()
         hid_for_fallback = False
@@ -1189,10 +1380,9 @@ class QuickAskPopup(QWidget):
             pix = screen.grabWindow(0)
         finally:
             if excluded_via_affinity and hwnd:
-                try:
-                    ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x00000000)
-                except Exception:
-                    pass
+                from platform_utils import set_window_display_affinity_native
+
+                set_window_display_affinity_native(hwnd, 0x00000000)
             if hid_for_fallback:
                 self.setWindowOpacity(prev_opacity if prev_opacity > 0 else 1.0)
                 QApplication.processEvents()
@@ -1276,12 +1466,17 @@ class QuickAskPopup(QWidget):
 
     def start_window_drag(self, cursor_pos: Optional[QPoint] = None) -> None:
         """启动非阻塞窗口拖动：通过主事件循环高频同步全局光标位移，不冻结 WebView 动画帧。"""
+        btn_down = is_left_mouse_button_down()
+        if os.name == "nt" and cursor_pos is None and not btn_down:
+            # 快速点击后 QWebChannel 到达时鼠标已松开：直接拒绝启动拖动，防止粘死鼠标
+            self._run_js("endDragVisual")
+            return
         cur = cursor_pos if cursor_pos is not None else QCursor.pos()
         pos = self.pos()
         self._dragging = True
         self._drag_win_origin = (pos.x(), pos.y())
         self._drag_cursor_origin = (cur.x(), cur.y())
-        self._drag_started_with_lbutton = is_left_mouse_button_down()
+        self._drag_started_with_lbutton = btn_down
         if not self._drag_timer.isActive():
             self._drag_timer.start()
 
@@ -1302,15 +1497,6 @@ class QuickAskPopup(QWidget):
             self.stop_window_drag()
             return
         cur = QCursor.pos()
-        cur_screen = QGuiApplication.screenAt(cur)
-        cur_dpr = float(cur_screen.devicePixelRatio() or 1.0) if cur_screen is not None else self._last_screen_dpr
-        if abs(cur_dpr - self._last_screen_dpr) > 0.01:
-            # 跨异 DPI 屏幕瞬间重锚拖拽原点，消除 Qt5 逻辑坐标跳变
-            self._last_screen_dpr = cur_dpr
-            self._drag_win_origin = (self.x(), self.y())
-            self._drag_cursor_origin = (cur.x(), cur.y())
-            QTimer.singleShot(50, lambda: self._run_js("onDisplayMetricsChanged"))
-            return
         target_x, target_y = compute_drag_position(
             self._drag_win_origin,
             self._drag_cursor_origin,
@@ -1322,21 +1508,27 @@ class QuickAskPopup(QWidget):
     def start_window_resize(self, cursor_pos: Optional[QPoint] = None) -> None:
         """启动右下角丝滑缩放：拖拽期间用 ~1.3ms 纯 Qt 圆角轮廓实时预览，松手一次性完成 WebEngine 缩放。"""
         self.stop_window_drag()
+        btn_down = is_left_mouse_button_down()
+        if os.name == "nt" and cursor_pos is None and not btn_down:
+            self._run_js("endResizeVisual")
+            return
         cur = cursor_pos if cursor_pos is not None else QCursor.pos()
         screen = QGuiApplication.screenAt(self.frameGeometry().center()) or QGuiApplication.primaryScreen()
         if screen is not None:
             avail = screen.availableGeometry()
-            max_w = max(MIN_PANEL_W, avail.right() - self.x() + 1)
-            max_h = max(MIN_PANEL_H, avail.bottom() - self.y() + 1)
+            # 下限至少保留当前窗口宽高，防止窗口贴近右/下边缘点击缩放手柄时被瞬间压扁
+            max_w = max(MIN_PANEL_W, self.width(), avail.right() - self.x() + 1)
+            max_h = max(MIN_PANEL_H, self.height(), avail.bottom() - self.y() + 1)
         else:
-            max_w, max_h = 1400, 960
+            max_w = max(1400, self.width())
+            max_h = max(960, self.height())
         self._resizing = True
         self._user_resized = True
         self._resize_win_size = (self.width(), self.height())
         self._resize_target_size = (self.width(), self.height())
         self._resize_cursor_origin = (cur.x(), cur.y())
         self._resize_max_size = (max_w, max_h)
-        self._resize_started_with_lbutton = is_left_mouse_button_down()
+        self._resize_started_with_lbutton = btn_down
 
         ui_cfg = self.cfg.get("ui") or {}
         self._resize_overlay.configure_style(
@@ -1389,10 +1581,23 @@ class QuickAskPopup(QWidget):
         self._demo_timer.stop()
 
     def closeEvent(self, event) -> None:
+        self._closing = True
+        self._temp_topmost_recheck_timer.stop()
+        self._stop_demo()
         self.stop_window_drag()
         self.stop_window_resize()
+        self.hotkey_recording_changed.emit(False)
         if hasattr(self, "_resize_overlay") and self._resize_overlay is not None:
+            self._resize_overlay.hide()
             self._resize_overlay.close()
+        for w in list(self._async_workers):
+            try:
+                if w.isRunning():
+                    w.requestInterruption()
+                    w.wait(600)
+            except Exception:
+                pass
+        self._async_workers.clear()
         super().closeEvent(event)
 
     def hide_popup(self) -> None:
@@ -1400,6 +1605,7 @@ class QuickAskPopup(QWidget):
         self.stop_window_resize()
         self._stop_demo()
         self.stop_requested.emit()
+        self.hotkey_recording_changed.emit(False)
         self._run_js("onPopupHidden")
         self.hide()
 

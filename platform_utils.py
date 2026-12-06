@@ -169,18 +169,153 @@ def open_text_file(path: Path) -> None:
             raise
 
 
-def set_window_topmost_native(widget, pinned: bool) -> bool:
-    """Windows 下通过 SetWindowPos 实现零闪烁置顶切换；其他平台返回 False 交由 Qt 处理。"""
-    if os.name != "nt" or not widget.isVisible():
+_WIN32_USER32 = None
+
+
+def _get_win32_user32():
+    """返回已声明 64 位安全签名的 user32 句柄，避免 64 位 Python 下 HWND/-1 被截断导致 ERROR_INVALID_WINDOW_HANDLE。"""
+    global _WIN32_USER32
+    if os.name != "nt":
+        return None
+    if _WIN32_USER32 is None:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.SetWindowPos.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        user32.SetWindowPos.restype = ctypes.c_int
+        user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        user32.SetForegroundWindow.restype = ctypes.c_int
+        user32.AllowSetForegroundWindow.argtypes = [ctypes.c_uint32]
+        user32.AllowSetForegroundWindow.restype = ctypes.c_int
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = ctypes.c_void_p
+        user32.IsChild.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        user32.IsChild.restype = ctypes.c_int
+        user32.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        user32.GetWindow.restype = ctypes.c_void_p
+        user32.SetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        user32.SetWindowDisplayAffinity.restype = ctypes.c_int
+        user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        user32.GetSystemMetrics.restype = ctypes.c_int
+        user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        user32.GetAsyncKeyState.restype = ctypes.c_short
+        user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        _WIN32_USER32 = user32
+    return _WIN32_USER32
+
+
+def set_window_display_affinity_native(hwnd: int, affinity: int) -> bool:
+    """Windows 下 64 位安全调用 SetWindowDisplayAffinity（避免 64 位 HWND 溢出）。"""
+    user32 = _get_win32_user32()
+    if user32 is None or not hwnd:
         return False
     try:
+        return bool(user32.SetWindowDisplayAffinity(ctypes.c_void_p(int(hwnd)), ctypes.c_uint32(int(affinity))))
+    except Exception:
+        return False
+
+
+def is_primary_mouse_button_down() -> bool:
+    """Windows 下检测逻辑主鼠标按键（兼容系统交换左右键 SM_SWAPBUTTON）是否处于按下态。"""
+    user32 = _get_win32_user32()
+    if user32 is None:
+        return False
+    try:
+        SM_SWAPBUTTON = 23
+        VK_LBUTTON = 0x01
+        VK_RBUTTON = 0x02
+        vk = VK_RBUTTON if user32.GetSystemMetrics(SM_SWAPBUTTON) else VK_LBUTTON
+        return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+    except Exception:
+        return False
+
+
+def is_foreground_taskbar_native() -> bool:
+    """判断当前系统前景窗口是否为 Windows 任务栏或托盘溢出区（用于托盘单击切换显隐防抢焦）。"""
+    user32 = _get_win32_user32()
+    if user32 is None:
+        return False
+    try:
+        fg = int(user32.GetForegroundWindow() or 0)
+        if not fg:
+            return False
+        buf = ctypes.create_unicode_buffer(128)
+        if user32.GetClassNameW(ctypes.c_void_p(fg), buf, 128) <= 0:
+            return False
+        return buf.value in (
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "NotifyIconOverflowWindow",
+            "TopLevelWindowForOverflowXamlIsland",
+        )
+    except Exception:
+        return False
+
+
+def get_foreground_hwnd_native() -> int:
+    """Windows 下返回当前系统前景窗口句柄（64 位安全）；其他平台返回 0。"""
+    user32 = _get_win32_user32()
+    if user32 is None:
+        return 0
+    try:
+        return int(user32.GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def is_window_or_owned_foreground(widget) -> bool:
+    """判断系统当前前景窗口是否为 widget 自身、其子窗口（如 WebEngine 渲染窗）或其任意层级拥有的弹窗。"""
+    user32 = _get_win32_user32()
+    if user32 is None:
+        return bool(widget.isActiveWindow())
+    try:
+        fg = int(user32.GetForegroundWindow() or 0)
+        if not fg:
+            return False
+        self_hwnd = int(widget.winId())
+        GW_OWNER = 4
+        cur = fg
+        seen = set()
+        for _ in range(8):
+            if not cur or cur in seen:
+                break
+            seen.add(cur)
+            if cur == self_hwnd:
+                return True
+            if user32.IsChild(ctypes.c_void_p(self_hwnd), ctypes.c_void_p(cur)):
+                return True
+            cur = int(user32.GetWindow(ctypes.c_void_p(cur), GW_OWNER) or 0)
+        return False
+    except Exception:
+        return bool(widget.isActiveWindow())
+
+
+def set_window_topmost_native(widget, pinned: bool, *, allow_hidden: bool = False) -> bool:
+    """Windows 下通过 SetWindowPos 实现零闪烁置顶切换；其他平台返回 False 交由 Qt 处理。"""
+    user32 = _get_win32_user32()
+    if user32 is None:
+        return False
+    if not allow_hidden and not widget.isVisible():
+        return False
+    try:
+        from PyQt5.QtCore import Qt
+
+        if allow_hidden and not widget.isVisible() and not widget.testAttribute(Qt.WA_WState_Created):
+            return False
         hwnd = int(widget.winId())
         HWND_TOPMOST = ctypes.c_void_p(-1)
         HWND_NOTOPMOST = ctypes.c_void_p(-2)
         SWP_NOMOVE = 0x0002
         SWP_NOSIZE = 0x0001
         SWP_NOACTIVATE = 0x0010
-        ctypes.windll.user32.SetWindowPos(
+        res = user32.SetWindowPos(
             ctypes.c_void_p(hwnd),
             HWND_TOPMOST if pinned else HWND_NOTOPMOST,
             0,
@@ -189,7 +324,32 @@ def set_window_topmost_native(widget, pinned: bool) -> bool:
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         )
-        return True
+        return bool(res)
+    except Exception:
+        return False
+
+
+def bring_window_to_front_native(widget, *, topmost: bool) -> bool:
+    """Windows 下 64 位安全强制前置并激活窗口：topmost=True 时确保压过其他置顶窗口。"""
+    user32 = _get_win32_user32()
+    if user32 is None:
+        return False
+    try:
+        hwnd_p = ctypes.c_void_p(int(widget.winId()))
+        HWND_TOPMOST = ctypes.c_void_p(-1)
+        HWND_NOTOPMOST = ctypes.c_void_p(-2)
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_SHOWWINDOW = 0x0040
+        flags = SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
+        user32.AllowSetForegroundWindow(0xFFFFFFFF)
+        if topmost:
+            ok = bool(user32.SetWindowPos(hwnd_p, HWND_TOPMOST, 0, 0, 0, 0, flags))
+        else:
+            user32.SetWindowPos(hwnd_p, HWND_TOPMOST, 0, 0, 0, 0, flags)
+            ok = bool(user32.SetWindowPos(hwnd_p, HWND_NOTOPMOST, 0, 0, 0, 0, flags))
+        user32.SetForegroundWindow(hwnd_p)
+        return ok
     except Exception:
         return False
 
@@ -234,7 +394,8 @@ def load_secret_from_keyring(ref: str) -> str:
 
 def cleanup_old_screenshots(screenshot_dir: Path, retention_days: int = 7) -> int:
     """
-    清理超过 retention_days 天的 QuickAsk 历史截图（仅匹配 quickask_*.png，绝不碰用户其他文件）。
+    清理超过 retention_days 天的 QuickAsk 历史截图与临时缓存图
+    （仅匹配 quickask_*.png、paste_*.png、live_screen_*.jpg，绝不碰用户其他文件）。
     retention_days <= 0 表示关闭自动清理。返回实际删除的文件数。
     """
     try:
@@ -250,16 +411,45 @@ def cleanup_old_screenshots(screenshot_dir: Path, retention_days: int = 7) -> in
 
     cutoff = time.time() - days * 86400
     removed = 0
+    patterns = ("quickask_*.png", "paste_*.png", "live_screen_*.jpg")
+    for pat in patterns:
+        try:
+            for fp in root.glob(pat):
+                try:
+                    if fp.is_file() and fp.stat().st_mtime < cutoff:
+                        fp.unlink()
+                        removed += 1
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return removed
+
+
+def cleanup_old_temp_files(target_dir: Path, patterns: Tuple[str, ...] = ("*.png", "*.jpg", "*.webp"), retention_days: int = 7) -> int:
+    """清理指定 QuickAsk 临时缓存目录（如 pins/、refboard_exports/）中的过期文件。"""
     try:
-        for fp in root.glob("quickask_*.png"):
-            try:
-                if fp.is_file() and fp.stat().st_mtime < cutoff:
-                    fp.unlink()
-                    removed += 1
-            except OSError:
-                continue
-    except OSError:
-        pass
+        days = int(retention_days)
+    except (TypeError, ValueError):
+        return 0
+    if days <= 0:
+        return 0
+    root = Path(target_dir).expanduser()
+    if not root.exists() or not root.is_dir():
+        return 0
+    cutoff = time.time() - days * 86400
+    removed = 0
+    for pat in patterns:
+        try:
+            for fp in root.glob(pat):
+                try:
+                    if fp.is_file() and fp.stat().st_mtime < cutoff:
+                        fp.unlink()
+                        removed += 1
+                except OSError:
+                    continue
+        except OSError:
+            continue
     return removed
 
 

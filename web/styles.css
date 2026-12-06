@@ -3029,6 +3029,18 @@ html[data-theme="light"] .scan-adapt-all-btn:hover {
   background: rgba(245, 158, 11, 0.13);
   color: #FBBF24;
 }
+html[data-theme="light"] .scan-status-badge.ready {
+  background: rgba(5, 150, 105, 0.11);
+  color: #047857;
+}
+html[data-theme="light"] .scan-status-badge.auto {
+  background: rgba(2, 132, 199, 0.11);
+  color: #0369A1;
+}
+html[data-theme="light"] .scan-status-badge.setup {
+  background: rgba(180, 83, 9, 0.11);
+  color: #B45309;
+}
 .scan-empty-guide {
   padding: 12px 14px;
   border-radius: 10px;
@@ -3104,6 +3116,9 @@ html[data-theme="light"] .scan-adapt-all-btn:hover {
   opacity: 0;
   transition: opacity 160ms ease;
 }
+html[data-theme="light"] .qa-detected-tag {
+  color: #047857;
+}
 .qa-detected-tag.visible {
   opacity: 1;
 }
@@ -3128,6 +3143,11 @@ html[data-theme="light"] .scan-adapt-all-btn:hover {
   border-color: rgba(52, 211, 153, 0.45);
   color: #34D399;
   background: rgba(52, 211, 153, 0.10);
+}
+html[data-theme="light"] .qa-test-btn[data-state="ok"] {
+  border-color: rgba(4, 120, 87, 0.36);
+  color: #047857;
+  background: rgba(5, 150, 105, 0.09);
 }
 .qa-primary-btn {
   border-color: var(--inline-border);
@@ -3156,6 +3176,9 @@ html[data-theme="light"] .scan-adapt-all-btn:hover {
   color: #34D399;
   font-variant-numeric: tabular-nums;
   margin-bottom: 6px;
+}
+html[data-theme="light"] .qa-fetched-head {
+  color: #047857;
 }
 .qa-fetched-chips {
   display: flex;
@@ -3391,6 +3414,16 @@ html[data-theme="light"] .scan-adapt-all-btn:hover {
   border-color: #EF4444;
   background: rgba(239, 68, 68, 0.12);
   color: #FCA5A5;
+}
+html[data-theme="light"] .hotkey-recorder.recording {
+  border-color: #0284C7;
+  background: rgba(2, 132, 199, 0.10);
+  color: #0369A1;
+}
+html[data-theme="light"] .hotkey-recorder.has-error {
+  border-color: #DC2626;
+  background: rgba(220, 38, 38, 0.09);
+  color: #B91C1C;
 }
 .hotkey-reset {
   height: 28px;

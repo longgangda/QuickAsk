@@ -1,4 +1,4 @@
-# Build portable Windows package for QuickAsk (requires: pip install pyinstaller)
+﻿# Build portable Windows package for QuickAsk (requires: pip install pyinstaller)
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Push-Location $Root
@@ -21,7 +21,8 @@ try {
     }
     $ZipPath = Join-Path $Root "dist\QuickAsk-Windows-x64.zip"
     if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
-    Compress-Archive -Path "$DistDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
+    # 直接压缩 QuickAsk 目录本身，确保解压后包含统一外层 QuickAsk/ 文件夹而不散落平铺
+    Compress-Archive -Path $DistDir -DestinationPath $ZipPath -CompressionLevel Optimal
     Write-Host "Build succeeded: $ZipPath" -ForegroundColor Green
 } finally {
     Pop-Location

@@ -58,15 +58,55 @@ def _sanitize_messages(messages: Any) -> List[Dict[str, Any]]:
     return cleaned
 
 
-def normalize_compaction(value: Any, message_count: int) -> Dict[str, Any]:
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _escape_like(text: str) -> str:
+    """转义 SQLite LIKE 通配符与反斜杠，配合 ESCAPE '\\' 实现字面量匹配。"""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _build_search_text(messages: List[Dict[str, Any]]) -> str:
+    """提取纯文本检索内容，避免匹配 JSON 键名及反斜杠转义失真。"""
+    parts: List[str] = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        txt = m.get("text")
+        if isinstance(txt, str) and txt.strip():
+            parts.append(txt)
+        ctx = m.get("ctxSummary")
+        if isinstance(ctx, str) and ctx.strip():
+            parts.append(ctx)
+    return "\n".join(parts)
+
+
+def normalize_compaction(value: Any, message_count: int, *, truncate: bool = True) -> Dict[str, Any]:
     if not isinstance(value, dict):
         return {}
     summary, covered = value.get("summary"), value.get("covered")
     if not isinstance(summary, str) or type(covered) is not int:
         return {}
     summary = summary.strip()
-    if not summary or len(summary) > MAX_COMPACT_SUMMARY_CHARS or not 0 <= covered <= message_count:
+    if not summary or not 0 <= covered <= message_count:
         return {}
+    if len(summary) > MAX_COMPACT_SUMMARY_CHARS:
+        if not truncate:
+            return {}
+        summary = summary[:MAX_COMPACT_SUMMARY_CHARS].rstrip()
+        if not summary:
+            return {}
     return {"summary": summary, "covered": covered}
 
 
@@ -83,7 +123,6 @@ class HistoryStore:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
             yield conn
             conn.commit()
@@ -93,31 +132,82 @@ class HistoryStore:
         finally:
             conn.close()
 
+    def _backup_corrupt_db(self) -> None:
+        """将损坏的数据库文件备份为 .broken 并清理残留 WAL/SHM 伴生文件。"""
+        if self.db_path.exists():
+            broken_path = self.db_path.with_name(self.db_path.name + ".broken")
+            try:
+                if broken_path.exists():
+                    broken_path.unlink()
+                self.db_path.replace(broken_path)
+            except OSError:
+                fallback = self.db_path.with_name(f"{self.db_path.name}.broken.{int(time.time())}")
+                try:
+                    self.db_path.replace(fallback)
+                except OSError:
+                    try:
+                        self.db_path.unlink()
+                    except OSError:
+                        pass
+        for suffix in ("-wal", "-shm"):
+            sidecar = self.db_path.with_name(self.db_path.name + suffix)
+            if sidecar.exists():
+                try:
+                    sidecar.unlink()
+                except OSError:
+                    pass
+
+    def _ensure_schema(self) -> None:
+        with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            check_row = conn.execute("PRAGMA quick_check").fetchone()
+            if not check_row or str(check_row[0]).lower() != "ok":
+                raise sqlite3.DatabaseError("SQLite integrity quick_check failed")
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    model TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT '',
+                    messages_json TEXT NOT NULL,
+                    turn_count INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    compaction_json TEXT NOT NULL DEFAULT '{}',
+                    search_text TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            columns = conn.execute("PRAGMA table_info(sessions)").fetchall()
+            col_names = {column["name"] for column in columns}
+            if "compaction_json" not in col_names:
+                conn.execute("ALTER TABLE sessions ADD COLUMN compaction_json TEXT NOT NULL DEFAULT '{}'")
+            if "search_text" not in col_names:
+                conn.execute("ALTER TABLE sessions ADD COLUMN search_text TEXT NOT NULL DEFAULT ''")
+                # 迁移旧库记录：从 messages_json 回填纯文本检索列
+                legacy_rows = conn.execute("SELECT id, messages_json FROM sessions").fetchall()
+                for lr in legacy_rows:
+                    try:
+                        parsed_msgs = json.loads(lr["messages_json"])
+                    except Exception:
+                        parsed_msgs = []
+                    stext = _build_search_text(parsed_msgs if isinstance(parsed_msgs, list) else [])
+                    conn.execute("UPDATE sessions SET search_text = ? WHERE id = ?", (stext, lr["id"]))
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC)"
+            )
+
     def _init_db(self) -> None:
         try:
-            with self._connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS sessions (
-                        id TEXT PRIMARY KEY,
-                        title TEXT NOT NULL,
-                        model TEXT NOT NULL DEFAULT '',
-                        source TEXT NOT NULL DEFAULT '',
-                        messages_json TEXT NOT NULL,
-                        turn_count INTEGER NOT NULL DEFAULT 0,
-                        created_at REAL NOT NULL,
-                        updated_at REAL NOT NULL,
-                        compaction_json TEXT NOT NULL DEFAULT '{}'
-                    )
-                    """
-                )
-                columns = conn.execute("PRAGMA table_info(sessions)").fetchall()
-                if not any(column["name"] == "compaction_json" for column in columns):
-                    conn.execute("ALTER TABLE sessions ADD COLUMN compaction_json TEXT NOT NULL DEFAULT '{}'")
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC)"
-                )
+            self._ensure_schema()
+        except sqlite3.DatabaseError:
+            self._backup_corrupt_db()
+            try:
+                self._ensure_schema()
+            except sqlite3.Error:
+                pass
         except sqlite3.Error:
             pass
 
@@ -140,25 +230,32 @@ class HistoryStore:
         if user_turns <= 0:
             return False
 
-        now = time.time()
-        resolved_title = _derive_session_title(clean_msgs, title)
-        payload = json.dumps(clean_msgs, ensure_ascii=False)
-        compact = normalize_compaction(compaction, len(messages))
+        has_compaction_input = compaction is not None and compaction != {}
+        compact = normalize_compaction(compaction, len(messages), truncate=True)
+        # 传入非空但非法/越界的 compaction 时拒绝写入，绝不静默覆盖清空已有有效摘要
+        if has_compaction_input and not compact:
+            return False
         if compact:
             retained_start = max(0, len(messages) - MAX_MESSAGES_PER_SESSION)
             compact["covered"] = len(_sanitize_messages(messages[retained_start:compact["covered"]]))
+
+        now = time.time()
+        resolved_title = _derive_session_title(clean_msgs, title)
+        payload = json.dumps(clean_msgs, ensure_ascii=False)
+        search_text = _build_search_text(clean_msgs)
         compact_json = json.dumps(compact, ensure_ascii=False)
         try:
             with self._connect() as conn:
                 cur = conn.execute("SELECT created_at FROM sessions WHERE id = ?", (sid,))
                 row = cur.fetchone()
-                created_at = float(row["created_at"]) if row else now
+                created_at = _safe_float(row["created_at"], now) if row else now
                 conn.execute(
                     """
                     INSERT INTO sessions (
-                        id, title, model, source, messages_json, turn_count, created_at, updated_at, compaction_json
+                        id, title, model, source, messages_json, turn_count, created_at, updated_at,
+                        compaction_json, search_text
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         title = excluded.title,
                         model = excluded.model,
@@ -166,10 +263,11 @@ class HistoryStore:
                         messages_json = excluded.messages_json,
                         turn_count = excluded.turn_count,
                         updated_at = excluded.updated_at,
-                        compaction_json = excluded.compaction_json
+                        compaction_json = excluded.compaction_json,
+                        search_text = excluded.search_text
                     """,
                     (sid, resolved_title, str(model or ""), str(source or ""), payload, user_turns, created_at, now,
-                     compact_json),
+                     compact_json, search_text),
                 )
                 # 超过上限时自动清理最旧会话，保持数据库轻量
                 conn.execute(
@@ -186,16 +284,16 @@ class HistoryStore:
 
     def list_sessions(self, query: str = "", limit: int = 80) -> List[Dict[str, Any]]:
         q = (query or "").strip()
-        safe_limit = max(1, min(200, int(limit)))
+        safe_limit = max(1, min(200, _safe_int(limit, 80)))
         try:
             with self._connect() as conn:
                 if q:
-                    like = f"%{q}%"
+                    like = f"%{_escape_like(q)}%"
                     rows = conn.execute(
                         """
                         SELECT id, title, model, source, turn_count, created_at, updated_at
                         FROM sessions
-                        WHERE title LIKE ? OR messages_json LIKE ?
+                        WHERE title LIKE ? ESCAPE '\\' OR search_text LIKE ? ESCAPE '\\'
                         ORDER BY updated_at DESC
                         LIMIT ?
                         """,
@@ -217,9 +315,9 @@ class HistoryStore:
                     "title": str(r["title"]),
                     "model": str(r["model"]),
                     "source": str(r["source"]),
-                    "turn_count": int(r["turn_count"]),
-                    "created_at": float(r["created_at"]),
-                    "updated_at": float(r["updated_at"]),
+                    "turn_count": _safe_int(r["turn_count"], 0),
+                    "created_at": _safe_float(r["created_at"], 0.0),
+                    "updated_at": _safe_float(r["updated_at"], 0.0),
                 }
                 for r in rows
             ]
@@ -257,9 +355,9 @@ class HistoryStore:
                 "source": str(row["source"]),
                 "messages": msgs,
                 "compaction": compact,
-                "turn_count": int(row["turn_count"]),
-                "created_at": float(row["created_at"]),
-                "updated_at": float(row["updated_at"]),
+                "turn_count": _safe_int(row["turn_count"], 0),
+                "created_at": _safe_float(row["created_at"], 0.0),
+                "updated_at": _safe_float(row["updated_at"], 0.0),
             }
         except sqlite3.Error:
             return None

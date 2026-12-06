@@ -115,27 +115,71 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
     for key in REQUIRED_KEYS:
         if key not in cfg:
             raise ValueError(f"配置文件缺少必需字段: {key}")
-    cfg.setdefault("hotkeys", {})
-    cfg["hotkeys"].setdefault("smart_ask", DEFAULT_HOTKEY_SMART)
-    cfg["hotkeys"].setdefault("region_capture", DEFAULT_HOTKEY_REGION)
-    cfg.setdefault("capture", {})
-    if not str(cfg["capture"].get("screenshot_dir") or "").strip():
-        cfg["capture"]["screenshot_dir"] = "~/Pictures/QuickAsk"
-    cfg["capture"].setdefault("clipboard_wait_ms", 130)
-    cfg["capture"].setdefault("retention_days", 7)
-    cfg.setdefault("context", {})
-    cfg["context"].setdefault("history_turns", 6)
-    cfg["context"].setdefault("max_tokens", 0)
-    cfg["context"].setdefault("memory_enabled", False)
-    cfg.setdefault("agent", {})
-    cfg["agent"].setdefault("enabled", False)
-    cfg["agent"].setdefault("workspace_dir", "")
-    cfg["agent"].setdefault("recent_workspaces", [])
-    cfg.setdefault("ui", {})
-    cfg["ui"].setdefault("theme", "dark")
-    cfg["ui"].setdefault("pinned", False)
-    cfg["ui"].setdefault("width_ratio", 0.5)
-    cfg["ui"].setdefault("height_ratio", 0.5)
+
+    def _require_dict_section(name: str) -> Dict[str, Any]:
+        val = cfg.get(name)
+        if val is None:
+            if name in cfg:
+                raise ValueError(f"配置节 {name} 类型损坏（期望对象，实际为 null）")
+            cfg[name] = {}
+            return cfg[name]
+        if not isinstance(val, dict):
+            raise ValueError(f"配置节 {name} 类型损坏（期望对象，实际为 {type(val).__name__}）")
+        return val
+
+    if "models" in cfg and not isinstance(cfg["models"], list):
+        raise ValueError("配置字段 models 必须是数组")
+    if "providers" in cfg and not isinstance(cfg["providers"], dict):
+        raise ValueError("配置字段 providers 必须是对象")
+
+    hk = _require_dict_section("hotkeys")
+    hk.setdefault("smart_ask", DEFAULT_HOTKEY_SMART)
+    hk.setdefault("region_capture", DEFAULT_HOTKEY_REGION)
+    if not isinstance(hk["smart_ask"], str) or not isinstance(hk["region_capture"], str):
+        raise ValueError("配置节 hotkeys 中的快捷键必须是字符串")
+
+    cap = _require_dict_section("capture")
+    if not str(cap.get("screenshot_dir") or "").strip():
+        cap["screenshot_dir"] = "~/Pictures/QuickAsk"
+    cap.setdefault("clipboard_wait_ms", 130)
+    cap.setdefault("retention_days", 7)
+    try:
+        cap["clipboard_wait_ms"] = max(40, min(2000, int(cap["clipboard_wait_ms"])))
+        cap["retention_days"] = max(0, min(365, int(cap["retention_days"])))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"配置节 capture 数值字段无效: {exc}") from exc
+
+    ctx = _require_dict_section("context")
+    ctx.setdefault("history_turns", 6)
+    ctx.setdefault("max_tokens", 0)
+    ctx.setdefault("memory_enabled", False)
+    try:
+        ctx["history_turns"] = max(0, min(30, int(ctx["history_turns"])))
+        ctx["max_tokens"] = max(0, min(128000, int(ctx["max_tokens"])))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"配置节 context 数值字段无效: {exc}") from exc
+
+    agent = _require_dict_section("agent")
+    agent.setdefault("enabled", False)
+    agent.setdefault("workspace_dir", "")
+    agent.setdefault("recent_workspaces", [])
+    if not isinstance(agent["recent_workspaces"], list):
+        agent["recent_workspaces"] = []
+
+    ui = _require_dict_section("ui")
+    ui.setdefault("theme", "dark")
+    ui.setdefault("pinned", False)
+    ui.setdefault("width_ratio", 0.5)
+    ui.setdefault("height_ratio", 0.5)
+    try:
+        wr = float(ui["width_ratio"])
+        hr = float(ui["height_ratio"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"配置节 ui 窗口比例无效: {exc}") from exc
+    if not (0.1 <= wr <= 1.0 and 0.1 <= hr <= 1.0):
+        raise ValueError(f"配置节 ui 窗口比例超出有效范围 [0.1, 1.0]: width_ratio={wr}, height_ratio={hr}")
+    ui["width_ratio"] = wr
+    ui["height_ratio"] = hr
     return cfg
 
 
@@ -163,7 +207,7 @@ def load_or_recover_config(
             if migrated_from is not None:
                 try:
                     return load_config(target), t("cfg_migrated_notice", sys_lang)
-                except (json.JSONDecodeError, ValueError, OSError):
+                except (json.JSONDecodeError, ValueError, TypeError, AttributeError, OSError):
                     pass
         cfg = build_default_config(lang=sys_lang)
         try:
@@ -174,7 +218,7 @@ def load_or_recover_config(
 
     try:
         return load_config(target), ""
-    except (json.JSONDecodeError, ValueError, OSError) as exc:
+    except (json.JSONDecodeError, ValueError, TypeError, AttributeError, OSError) as exc:
         if interactive:
             box = QMessageBox()
             box.setIcon(QMessageBox.Warning)
@@ -369,9 +413,11 @@ class QuickAskApp:
         self._capture_return_to_popup: bool = False
         self._capture_append_mode: bool = False
         self._capture_return_to_board: bool = False
+        self._capture_hidden_pins: list[Any] = []
         self._last_tray_toggle_at: float = 0.0
         self._pin_manager = None
         self._refboard = None
+        self._hk_filter = None
 
         raw_shot_dir = str((cfg.get("capture") or {}).get("screenshot_dir") or "~/Pictures/QuickAsk")
         self.screenshot_dir = Path(raw_shot_dir).expanduser()
@@ -410,6 +456,7 @@ class QuickAskApp:
         self.popup.tool_approval_decided.connect(self._on_tool_approval_decided)
         self.popup.tool_undo_requested.connect(self._on_tool_undo_requested)
         self.popup.set_hotkey_probe(self._probe_hotkey_for_ui)
+        self.popup.set_topmost_ref_checker(self._has_visible_topmost_ref_window)
         app_icon = build_tray_icon()
         self.qt_app.setWindowIcon(app_icon)
         self.popup.setWindowIcon(app_icon)
@@ -513,7 +560,7 @@ class QuickAskApp:
         }
 
     def _on_hotkey_recording_changed(self, active: bool) -> None:
-        """录制快捷键期间临时反注册当前全局热键，避免按到原快捷键误触截屏/划词；结束立刻恢复。"""
+        """录制快捷键期间临时反注册当前全局热键，避免按到原快捷键误触截屏/划词；结束立刻恢复并检查抢注。"""
         if os.name != "nt":
             return
         user32 = ctypes.windll.user32
@@ -530,23 +577,96 @@ class QuickAskApp:
                 return
             to_restore = dict(self._paused_hotkey_combos)
             self._paused_hotkey_combos = None
+            failed_specs: list[str] = []
             for hk_id, (m, v) in to_restore.items():
                 if user32.RegisterHotKey(None, hk_id, m, v):
                     self._registered_ids.append(hk_id)
                     self._registered_combos[hk_id] = (m, v)
+                else:
+                    key_name = "smart_ask" if hk_id == HOTKEY_ID_SMART else "region_capture"
+                    spec = str((self.cfg.get("hotkeys") or {}).get(key_name) or "")
+                    if spec:
+                        failed_specs.append(spec)
+            if failed_specs:
+                for sp in failed_specs:
+                    if sp not in self._hotkey_conflicts:
+                        self._hotkey_conflicts.append(sp)
+                self.popup.set_hotkey_conflicts(self._hotkey_conflicts)
+                tip = (
+                    f"Hotkey occupied while restoring: {', '.join(failed_specs)}"
+                    if self._lang == "en"
+                    else f"恢复全局快捷键时被其他软件占用：{'、'.join(failed_specs)}"
+                )
+                self.popup.set_status(tip)
 
     def _cleanup_old_screenshots(self) -> None:
-        from platform_utils import cleanup_old_screenshots
+        import tempfile
+        from platform_utils import cleanup_old_screenshots, cleanup_old_temp_files
 
-        days = int((self.cfg.get("capture") or {}).get("retention_days", 7))
+        try:
+            days = int((self.cfg.get("capture") or {}).get("retention_days", 7))
+        except (TypeError, ValueError):
+            days = 7
         if days > 0:
             cleanup_old_screenshots(self.screenshot_dir, retention_days=days)
+            tmp_root = Path(tempfile.gettempdir()) / "QuickAsk"
+            cleanup_old_screenshots(tmp_root, retention_days=days)
+            cleanup_old_temp_files(tmp_root / "pins", ("*.png",), retention_days=days)
+            cleanup_old_temp_files(tmp_root / "refboard_export", ("*.png", "*.jpg", "*.webp"), retention_days=days)
 
     def _handle_hotkey(self, hk_id: int) -> None:
         if hk_id == HOTKEY_ID_SMART:
             self.trigger_smart_ask()
         elif hk_id == HOTKEY_ID_REGION:
             self.trigger_region_capture()
+
+    def _prepare_capture_hide(self, *, hide_popup: bool, hide_board: bool = True, hide_pins: bool = True) -> None:
+        """截屏前统一暂隐主窗/画板/可见贴屏并收起缩放预览框，短等 DWM 完成刷新防止截入残影。"""
+        import time
+
+        hid_any = False
+        if hide_popup and self.popup.isVisible():
+            self.popup.stop_window_drag()
+            self.popup.stop_window_resize()
+            self.popup.hide()
+            hid_any = True
+        elif hasattr(self.popup, "stop_window_resize"):
+            self.popup.stop_window_resize()
+
+        if hide_board and getattr(self, "_refboard", None) is not None and self._refboard.isVisible():
+            self._refboard.hide()
+            hid_any = True
+
+        hidden_pins: list[Any] = list(getattr(self, "_capture_hidden_pins", []))
+        if hide_pins and getattr(self, "_pin_manager", None) is not None:
+            for win in list(self._pin_manager.active_windows):
+                try:
+                    if win.isVisible():
+                        win.hide()
+                        if win not in hidden_pins:
+                            hidden_pins.append(win)
+                        hid_any = True
+                except RuntimeError:
+                    continue
+        self._capture_hidden_pins = hidden_pins
+
+        if hid_any and getattr(self, "qt_app", None) is not None:
+            self.qt_app.processEvents()
+            # Win11 DWM 窗口隐藏需要 1~2 帧合成刷新，短等 45ms 避免把淡出残影截入画面
+            deadline = time.monotonic() + 0.045
+            while time.monotonic() < deadline:
+                self.qt_app.processEvents()
+                time.sleep(0.01)
+
+    def _restore_hidden_pins(self) -> None:
+        pins = list(getattr(self, "_capture_hidden_pins", []))
+        self._capture_hidden_pins = []
+        for win in pins:
+            try:
+                if not win.isVisible():
+                    win.show()
+            except RuntimeError:
+                continue
 
     def trigger_smart_ask(self) -> None:
         from capture import capture_selected_text_lossless, get_foreground_window_info
@@ -564,8 +684,10 @@ class QuickAskApp:
             if popup_is_fg:
                 self._capture_return_to_popup = True
                 self._capture_append_mode = True
-                self.popup.hide()
-                self.qt_app.processEvents()
+                self._capture_return_to_board = bool(
+                    getattr(self, "_refboard", None) is not None and self._refboard.isVisible()
+                )
+                self._prepare_capture_hide(hide_popup=True, hide_board=True, hide_pins=True)
                 self.overlay.start_capture()
                 return
 
@@ -583,29 +705,33 @@ class QuickAskApp:
                     reset_chat=not popup_visible,
                 )
             else:
-                # 若浮窗当前正显示（例如已置顶），先临时隐去浮窗避免挡住截屏画面，截完自动追加新图
+                # 若浮窗/画板/贴屏当前可见，先统一暂隐避免挡住截屏画面，截完自动恢复并追加新图
                 self._capture_return_to_popup = popup_visible
                 self._capture_append_mode = popup_visible
-                if popup_visible:
-                    self.popup.hide()
-                    self.qt_app.processEvents()
+                self._capture_return_to_board = bool(
+                    getattr(self, "_refboard", None) is not None and self._refboard.isVisible()
+                )
+                self._prepare_capture_hide(hide_popup=popup_visible, hide_board=True, hide_pins=True)
                 self.overlay.start_capture()
         finally:
             self._capturing_smart = False
 
-    def trigger_region_capture(self) -> None:
+    def trigger_region_capture(self, *, default_action: str = "ask") -> None:
         from capture import get_foreground_window_info
 
+        # 截屏期间防重入，杜绝连按热键套娃黑屏及覆盖原窗口恢复标记
+        if self.overlay.isVisible() or self._capturing_smart:
+            return
         popup_visible = self.popup.isVisible()
+        board_visible = bool(getattr(self, "_refboard", None) is not None and self._refboard.isVisible())
         self._capture_return_to_popup = popup_visible
         self._capture_append_mode = popup_visible
+        self._capture_return_to_board = bool(self._capture_return_to_board or board_visible)
         if not popup_visible:
             fg = get_foreground_window_info()
             self._last_source_label = fg.display_label
-        else:
-            self.popup.hide()
-            self.qt_app.processEvents()
-        self.overlay.start_capture()
+        self._prepare_capture_hide(hide_popup=popup_visible, hide_board=True, hide_pins=True)
+        self.overlay.start_capture(default_action=default_action)
 
     def _is_light_theme(self) -> bool:
         return (self.cfg.get("ui") or {}).get("theme") == "light"
@@ -639,12 +765,11 @@ class QuickAskApp:
         board.open_board()
 
     def _on_board_capture_requested(self) -> None:
+        if self.overlay.isVisible() or self._capturing_smart:
+            return
         board = self._ensure_refboard()
         self._capture_return_to_board = board.isVisible()
-        if board.isVisible():
-            board.hide()
-            self.qt_app.processEvents()
-        self.trigger_region_capture()
+        self.trigger_region_capture(default_action="board")
 
     def _on_pin_send_to_board(self, img_path: str) -> None:
         board = self._ensure_refboard()
@@ -653,7 +778,22 @@ class QuickAskApp:
 
     def _on_board_pop_pin(self, img_path: str) -> None:
         mgr = self._ensure_pin_manager()
-        mgr.create_pin_from_path(img_path, anchor=QCursor.pos())
+        offset = (len(mgr.active_windows) % 6) * 26
+        anchor = QCursor.pos() + QPoint(offset, offset)
+        mgr.create_pin_from_path(img_path, anchor=anchor)
+
+    def _has_visible_topmost_ref_window(self) -> bool:
+        if self._refboard is not None and self._refboard.isVisible() and self._refboard.always_on_top:
+            return True
+        if self._pin_manager is not None:
+            for win in self._pin_manager.active_windows:
+                if win.isVisible() and win.always_on_top:
+                    return True
+        return False
+
+    def _reassert_popup_above_topmost(self) -> None:
+        if self.popup.isVisible() and self._has_visible_topmost_ref_window():
+            self.popup.bring_to_front_native(elevate_above_topmost=True)
 
     def _on_ref_ask_ai(self, image_paths: list) -> None:
         valid = [str(p) for p in image_paths if p and Path(str(p)).is_file()]
@@ -662,50 +802,83 @@ class QuickAskApp:
         from i18n import t
 
         source = t("board_title", self._lang)
+        above_topmost = self._has_visible_topmost_ref_window()
+        was_visible = self.popup.isVisible()
+        # 一次性批量传入所有图片路径，解决冷启动 _web_ready=False 时多图被覆盖丢失问题
         self.popup.open_with_context(
             source_label=source,
             image_path=valid[0],
-            reset_chat=not self.popup.isVisible(),
-            append_image=self.popup.isVisible(),
-            center_screen=not self.popup.isVisible(),
+            image_paths=valid,
+            reset_chat=not was_visible,
+            append_image=was_visible,
+            center_screen=not was_visible,
+            elevate_above_topmost=above_topmost,
         )
-        for extra in valid[1:]:
-            self.popup.open_with_context(
-                source_label=source,
-                image_path=extra,
-                reset_chat=False,
-                append_image=True,
-            )
+        # 即使画板或贴屏处于置顶态，发给 AI 提问时也确保聊天主窗立即置前可输入（下一 tick 护航防止菜单关闭反抢焦点）
+        self.popup.bring_to_front_native(elevate_above_topmost=above_topmost)
+        if above_topmost:
+            QTimer.singleShot(0, self._reassert_popup_above_topmost)
 
     def _on_region_action_captured(self, action: str, img_path: str, anchor: QPoint) -> None:
         restore_board = self._capture_return_to_board
+        restore_popup = self._capture_return_to_popup
         self._capture_return_to_board = False
         if action == "pin":
             self._capture_return_to_popup = False
             self._capture_append_mode = False
-            self._ensure_pin_manager().create_pin_from_path(img_path, anchor=anchor)
-            if restore_board and self._refboard is not None:
+            self._restore_hidden_pins()
+            if restore_popup and not self.popup.isVisible():
+                self.popup.show()
+            if restore_board and getattr(self, "_refboard", None) is not None:
                 self._refboard.open_board()
+            screen = QGuiApplication.screenAt(anchor) or QGuiApplication.primaryScreen()
+            scr_dpr = float(screen.devicePixelRatio()) if screen is not None else 1.0
+            self._ensure_pin_manager().create_pin_from_path(
+                img_path,
+                anchor=anchor,
+                source_dpr=scr_dpr if scr_dpr > 1.0 else None,
+            )
             return
         if action == "board":
             self._capture_return_to_popup = False
             self._capture_append_mode = False
+            self._restore_hidden_pins()
+            if restore_popup and not self.popup.isVisible():
+                self.popup.show()
             board = self._ensure_refboard()
             board.open_board()
             board.add_image_from_path(img_path)
             return
+        # action == "ask"：先恢复原可见贴屏与画板，再前置主窗进入提问
+        self._restore_hidden_pins()
+        if restore_board and getattr(self, "_refboard", None) is not None and not self._refboard.isVisible():
+            self._refboard.show()
         self._on_region_captured(img_path, anchor)
 
     def _on_region_copied(self) -> None:
+        from i18n import t
+        from pin_window import show_floating_toast
+
         restore_board = self._capture_return_to_board
+        restore_popup = self._capture_return_to_popup
         self._capture_return_to_board = False
         self._capture_return_to_popup = False
         self._capture_append_mode = False
-        if restore_board and self._refboard is not None:
+        self._restore_hidden_pins()
+        if restore_board and getattr(self, "_refboard", None) is not None and not self._refboard.isVisible():
             self._refboard.open_board()
+        if restore_popup and not self.popup.isVisible():
+            self.popup.bring_to_front_native()
+        show_floating_toast(
+            t("pin_copied_clipboard", self._lang),
+            anchor=QCursor.pos(),
+            duration_ms=850,
+            is_light=self._is_light_theme(),
+        )
 
     def _on_region_captured(self, img_path: str, anchor: QPoint) -> None:
         append_mode = self._capture_append_mode
+        was_popup_visible = self._capture_return_to_popup
         self._capture_return_to_popup = False
         self._capture_append_mode = False
         self.popup.open_with_context(
@@ -714,6 +887,7 @@ class QuickAskApp:
             anchor=anchor,
             reset_chat=not append_mode,
             append_image=append_mode,
+            preserve_position=bool(append_mode and was_popup_visible),
         )
 
     def _on_region_cancelled(self) -> None:
@@ -722,10 +896,11 @@ class QuickAskApp:
         self._capture_return_to_popup = False
         self._capture_append_mode = False
         self._capture_return_to_board = False
+        self._restore_hidden_pins()
+        if restore_board and getattr(self, "_refboard", None) is not None and not self._refboard.isVisible():
+            self._refboard.open_board()
         if should_restore and not self.popup.isVisible():
             self.popup.bring_to_front_native()
-        if restore_board and self._refboard is not None and not self._refboard.isVisible():
-            self._refboard.open_board()
 
     def _on_send_requested(self, payload: Dict[str, Any]) -> None:
         from i18n import t
@@ -821,14 +996,33 @@ class QuickAskApp:
     def _on_compaction_finished(
         self, req_id: int, payload: Dict[str, Any], covered: int, summary: str, error: str
     ) -> None:
+        from history_store import normalize_compaction
+
         if req_id != self._active_request_id:
             return
         sid = self._compact_session_id
         self._compact_session_id = ""
-        compact = {"summary": summary, "covered": covered}
-        if not error and not self._on_save_session({**payload, "compaction": compact}):
-            error = "Could not save the conversation summary." if self._lang == "en" else "保存对话摘要失败。"
-        self.popup._run_js("onCompactResult", {"id": sid, "compaction": compact, "error": error})
+        msgs = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+        raw_compact = {"summary": summary, "covered": covered}
+        compact = normalize_compaction(raw_compact, len(msgs))
+        if not error:
+            if not compact:
+                error = (
+                    "Generated summary was invalid and was not saved."
+                    if self._lang == "en"
+                    else "生成的对话摘要无效，已保留原有摘要。"
+                )
+            elif not self._on_save_session({**payload, "compaction": compact}):
+                error = "Could not save the conversation summary." if self._lang == "en" else "保存对话摘要失败。"
+            else:
+                saved_sess = self.history_store.get_session(sid)
+                if saved_sess and isinstance(saved_sess.get("compaction"), dict) and saved_sess["compaction"].get("summary"):
+                    compact = saved_sess["compaction"]
+        self.popup._run_js("onCompactResult", {
+            "id": sid,
+            "compaction": compact if not error else {},
+            "error": error,
+        })
 
     def _on_worker_step(self, req_id: int, step_idx: int, visible: bool) -> None:
         if req_id == self._active_request_id:
@@ -964,19 +1158,37 @@ class QuickAskApp:
         except OSError:
             pass
 
-    def _rebind_hotkeys(self, new_smart: str, new_region: str) -> Tuple[bool, str, str]:
-        """实时重新注册全局热键；若任一注册失败，自动回滚恢复旧热键，免重启热生效。"""
+    def _rebind_hotkeys(
+        self,
+        new_smart: str,
+        new_region: str,
+        *,
+        strict_smart: bool = True,
+        strict_region: bool = True,
+    ) -> Tuple[bool, str, str]:
+        """实时重新注册全局热键；支持对未变更的已有冲突热键宽容放行，不阻断保存主题等其他无关设置。"""
         if os.name != "nt":
             return True, "", ""
 
-        new_s_combo = parse_hotkey(new_smart)
-        new_r_combo = parse_hotkey(new_region)
+        try:
+            new_s_combo = parse_hotkey(new_smart)
+        except ValueError as exc:
+            if strict_smart:
+                return False, "hotkey_smart", str(exc)
+            new_s_combo = None
+        try:
+            new_r_combo = parse_hotkey(new_region)
+        except ValueError as exc:
+            if strict_region:
+                return False, "hotkey_region", str(exc)
+            new_r_combo = None
+
         old_combos = dict(self._registered_combos)
         if (
             old_combos.get(HOTKEY_ID_SMART) == new_s_combo
             and old_combos.get(HOTKEY_ID_REGION) == new_r_combo
-            and HOTKEY_ID_SMART in self._registered_ids
-            and HOTKEY_ID_REGION in self._registered_ids
+            and (new_s_combo is None or HOTKEY_ID_SMART in self._registered_ids)
+            and (new_r_combo is None or HOTKEY_ID_REGION in self._registered_ids)
         ):
             return True, "", ""
 
@@ -996,20 +1208,39 @@ class QuickAskApp:
                     self._registered_ids.append(hk_id)
                     self._registered_combos[hk_id] = (m, v)
 
-        if not user32.RegisterHotKey(None, HOTKEY_ID_SMART, new_s_combo[0], new_s_combo[1]):
-            _restore_old()
-            return False, "hotkey_smart", f"全局快捷键 {new_smart} 已被其他软件占用，请换一个组合"
-        self._registered_ids.append(HOTKEY_ID_SMART)
-        self._registered_combos[HOTKEY_ID_SMART] = new_s_combo
+        new_conflicts: list[str] = []
+        if new_s_combo is not None:
+            if user32.RegisterHotKey(None, HOTKEY_ID_SMART, new_s_combo[0], new_s_combo[1]):
+                self._registered_ids.append(HOTKEY_ID_SMART)
+                self._registered_combos[HOTKEY_ID_SMART] = new_s_combo
+            elif strict_smart:
+                _restore_old()
+                msg = (
+                    f"Global hotkey {new_smart} is occupied by another app."
+                    if self._lang == "en"
+                    else f"全局快捷键 {new_smart} 已被其他软件占用，请换一个组合"
+                )
+                return False, "hotkey_smart", msg
+            else:
+                new_conflicts.append(new_smart)
 
-        if not user32.RegisterHotKey(None, HOTKEY_ID_REGION, new_r_combo[0], new_r_combo[1]):
-            _restore_old()
-            return False, "hotkey_region", f"全局快捷键 {new_region} 已被其他软件占用，请换一个组合"
-        self._registered_ids.append(HOTKEY_ID_REGION)
-        self._registered_combos[HOTKEY_ID_REGION] = new_r_combo
+        if new_r_combo is not None:
+            if user32.RegisterHotKey(None, HOTKEY_ID_REGION, new_r_combo[0], new_r_combo[1]):
+                self._registered_ids.append(HOTKEY_ID_REGION)
+                self._registered_combos[HOTKEY_ID_REGION] = new_r_combo
+            elif strict_region:
+                _restore_old()
+                msg = (
+                    f"Global hotkey {new_region} is occupied by another app."
+                    if self._lang == "en"
+                    else f"全局快捷键 {new_region} 已被其他软件占用，请换一个组合"
+                )
+                return False, "hotkey_region", msg
+            else:
+                new_conflicts.append(new_region)
 
-        self._hotkey_conflicts.clear()
-        self.popup.set_hotkey_conflicts([])
+        self._hotkey_conflicts = new_conflicts
+        self.popup.set_hotkey_conflicts(new_conflicts)
         return True, "", ""
 
     def _on_handoff_requested(self, payload: Dict[str, Any]) -> None:
@@ -1154,25 +1385,43 @@ class QuickAskApp:
         if self._paused_hotkey_combos is not None:
             self._on_hotkey_recording_changed(False)
 
-        # 1. 热键合法性与系统占用预检（冲突时阻止保存，返回明确错误给前端）
-        cur_smart = self.cfg["hotkeys"].get("smart_ask", DEFAULT_HOTKEY_SMART)
-        cur_region = self.cfg["hotkeys"].get("region_capture", DEFAULT_HOTKEY_REGION)
+        # 1. 热键合法性与系统占用预检：仅对本次实际改动的热键严格拦截，未改动的既有冲突热键不阻断保存主题等其他设置
+        cur_smart = str(self.cfg["hotkeys"].get("smart_ask", DEFAULT_HOTKEY_SMART) or DEFAULT_HOTKEY_SMART).strip()
+        cur_region = str(self.cfg["hotkeys"].get("region_capture", DEFAULT_HOTKEY_REGION) or DEFAULT_HOTKEY_REGION).strip()
         new_smart = str(data.get("hotkey_smart") or cur_smart).strip()
         new_region = str(data.get("hotkey_region") or cur_region).strip()
+
+        def _safe_norm(spec: str) -> str:
+            try:
+                return normalize_hotkey_spec(spec)
+            except ValueError:
+                return spec
+
+        smart_changed = _safe_norm(new_smart) != _safe_norm(cur_smart)
+        region_changed = _safe_norm(new_region) != _safe_norm(cur_region)
 
         owned = set(self._registered_combos.values())
         ok_s, norm_s, err_s = probe_hotkey_available(new_smart, owned)
         if not ok_s:
-            self.popup._run_js("onSettingsSaveError", {"field": "hotkey_smart", "message": err_s})
-            return
+            if smart_changed:
+                self.popup._run_js("onSettingsSaveError", {"field": "hotkey_smart", "message": err_s})
+                return
+            norm_s = _safe_norm(cur_smart)
         ok_r, norm_r, err_r = probe_hotkey_available(new_region, owned)
         if not ok_r:
-            self.popup._run_js("onSettingsSaveError", {"field": "hotkey_region", "message": err_r})
-            return
+            if region_changed:
+                self.popup._run_js("onSettingsSaveError", {"field": "hotkey_region", "message": err_r})
+                return
+            norm_r = _safe_norm(cur_region)
         if norm_s == norm_r:
+            same_msg = (
+                "Smart Ask and Region Capture hotkeys cannot be the same."
+                if self._lang == "en"
+                else "智能划词快捷键与截图快捷键不能相同"
+            )
             self.popup._run_js("onSettingsSaveError", {
                 "field": "hotkey_region",
-                "message": "智能划词快捷键与截图快捷键不能相同",
+                "message": same_msg,
             })
             return
 
@@ -1228,17 +1477,22 @@ class QuickAskApp:
                 source_type=str(data.get("selected_model_source") or ""),
             )
 
-        # 3. 实时重绑全局热键（免重启生效；失败自动回滚旧热键）
-        ok_rebind, err_field, err_msg = self._rebind_hotkeys(norm_s, norm_r)
+        # 3. 实时重绑全局热键（免重启生效；未变更的已有冲突热键不阻断保存其他设置）
+        ok_rebind, err_field, err_msg = self._rebind_hotkeys(
+            norm_s,
+            norm_r,
+            strict_smart=smart_changed,
+            strict_region=region_changed,
+        )
         if not ok_rebind:
             self.popup._run_js("onSettingsSaveError", {"field": err_field, "message": err_msg})
             return
 
-        # 4. 原子写入磁盘（失败时回滚热键并返回可读错误，避免保存按钮卡死）
+        # 4. 原子写入磁盘（失败时安全回滚热键并返回可读错误，避免保存按钮卡死）
         try:
             save_config_atomic(self.config_path, candidate_cfg)
         except OSError as exc:
-            self._rebind_hotkeys(cur_smart, cur_region)
+            self._rebind_hotkeys(cur_smart, cur_region, strict_smart=False, strict_region=False)
             lang = candidate_cfg.get("ui", {}).get("lang", "zh")
             msg = (
                 f"Failed to write config.json: {exc}"
@@ -1456,11 +1710,18 @@ class QuickAskApp:
             except Exception:
                 pass
         if os.name == "nt":
+            if getattr(self, "_hk_filter", None) is not None:
+                try:
+                    self.qt_app.removeNativeEventFilter(self._hk_filter)
+                except Exception:
+                    pass
+                self._hk_filter = None
             user32 = ctypes.windll.user32
             for hk_id in list(self._registered_ids):
                 user32.UnregisterHotKey(None, hk_id)
             self._registered_ids.clear()
             self._registered_combos.clear()
+            self._paused_hotkey_combos = None
         if self.ipc_server is not None:
             try:
                 self.ipc_server.close()
@@ -1468,6 +1729,16 @@ class QuickAskApp:
                 pass
             QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
             self.ipc_server = None
+        if getattr(self, "overlay", None) is not None:
+            try:
+                self.overlay.close()
+            except Exception:
+                pass
+        if getattr(self, "popup", None) is not None:
+            try:
+                self.popup.close()
+            except Exception:
+                pass
         if getattr(self, "_refboard", None) is not None:
             try:
                 self._refboard.flush_autosave()
@@ -1480,8 +1751,13 @@ class QuickAskApp:
             except Exception:
                 pass
         if hasattr(self, "tray_menu"):
-            self.tray_menu.hide()
-        self.tray.hide()
+            try:
+                self.tray_menu.hide()
+                self.tray_menu.close()
+            except Exception:
+                pass
+        if hasattr(self, "tray"):
+            self.tray.hide()
 
     def build_restart_command(self) -> list[str]:
         """构建安全重启命令行：兼容 PyInstaller 打包后的 .exe 与源码脚本入口。"""
@@ -1517,7 +1793,15 @@ class QuickAskApp:
             self._last_tray_toggle_at = now
             if hasattr(self, "tray_menu") and self.tray_menu.isVisible():
                 self.tray_menu.hide()
-            if self.popup.is_truly_foreground():
+            from platform_utils import is_foreground_taskbar_native
+
+            just_lost_to_taskbar = (
+                self.popup.isVisible()
+                and not self.popup.isMinimized()
+                and is_foreground_taskbar_native()
+                and (now - getattr(self.popup, "_last_deactivated_at", 0.0)) < 0.35
+            )
+            if self.popup.is_truly_foreground() or just_lost_to_taskbar:
                 self.popup.hide_popup()
             elif self.popup.isVisible():
                 self.popup.bring_to_front_native()
@@ -1591,26 +1875,44 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
     ipc_server = QLocalServer(qt_app)
-    ipc_server.listen(SINGLE_INSTANCE_KEY)
+    if not ipc_server.listen(SINGLE_INSTANCE_KEY):
+        ipc_server.close()
+        ipc_server = None
 
     controller = QuickAskApp(cfg, qt_app, config_path=cfg_path, ipc_server=ipc_server)
 
     def _on_ipc_connection() -> None:
         from i18n import t
 
-        conn = ipc_server.nextPendingConnection()
+        if ipc_server is None:
+            return
         incoming_cfg = ""
-        if conn is not None:
-            if conn.bytesAvailable() == 0:
-                conn.waitForReadyRead(120)
-            raw_bytes = bytes(conn.readAll())
-            conn.disconnectFromServer()
+        handled_any = False
+        while ipc_server.hasPendingConnections():
+            conn = ipc_server.nextPendingConnection()
+            if conn is None:
+                continue
+            handled_any = True
             try:
-                parsed = json.loads(raw_bytes.decode("utf-8", errors="ignore"))
-                if isinstance(parsed, dict):
-                    incoming_cfg = str(parsed.get("config_path") or "").strip()
-            except Exception:
-                pass
+                if conn.bytesAvailable() == 0:
+                    conn.waitForReadyRead(120)
+                raw_bytes = bytes(conn.readAll())
+                conn.disconnectFromServer()
+                try:
+                    parsed = json.loads(raw_bytes.decode("utf-8", errors="ignore"))
+                    if isinstance(parsed, dict):
+                        val = str(parsed.get("config_path") or "").strip()
+                        if val:
+                            incoming_cfg = val
+                except Exception:
+                    pass
+            finally:
+                conn.deleteLater()
+        if not handled_any:
+            return
+        # 若正在截屏框选中，不强行弹出主窗打断当前截屏
+        if controller.overlay.isVisible():
+            return
         controller.popup.open_with_context(source_label="桌面", reset_chat=False)
         if incoming_cfg:
             try:
@@ -1622,7 +1924,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             except OSError:
                 pass
 
-    ipc_server.newConnection.connect(_on_ipc_connection)
+    if ipc_server is not None:
+        ipc_server.newConnection.connect(_on_ipc_connection)
     if startup_notice:
         QTimer.singleShot(450, lambda: controller.popup.set_status(startup_notice))
     if args.silent and not args.demo:

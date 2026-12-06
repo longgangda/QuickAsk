@@ -58,13 +58,20 @@ if os.name == "nt":
 
     INPUT_KEYBOARD = 1
     KEYEVENTF_KEYUP = 0x0002
+    VK_SHIFT = 0x10
     VK_CONTROL = 0x11
     VK_MENU = 0x12
-    VK_SHIFT = 0x10
+    VK_LSHIFT = 0xA0
+    VK_RSHIFT = 0xA1
+    VK_LCONTROL = 0xA2
+    VK_RCONTROL = 0xA3
+    VK_LMENU = 0xA4
+    VK_RMENU = 0xA5
     VK_LWIN = 0x5B
     VK_RWIN = 0x5C
     VK_C = 0x43
     VK_Q = 0x51
+    VK_MENU_MASK_DUMMY = 0xE8  # Windows 未分配虚拟键码，用于阻止单独释放 Alt 激活前台菜单栏
 
     ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
@@ -147,13 +154,38 @@ def _send_key_events(events: list[Tuple[int, int]]) -> None:
 
 
 def _release_hotkey_modifiers(extra_vk: int = VK_Q if os.name == "nt" else 0) -> None:
-    """在模拟 Ctrl+C 前释放用户可能尚未松开的修饰键与热键主键，避免变成组合误触。"""
+    """在模拟 Ctrl+C 前释放用户可能尚未松开的左右修饰键与热键主键，并抑制 Alt 抬起触发菜单栏。"""
     if os.name != "nt":
         return
-    release = []
-    vks = [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
-    if extra_vk and extra_vk not in vks:
+    release: list[Tuple[int, int]] = []
+    alt_down = any(
+        _user32.GetAsyncKeyState(vk) & 0x8000
+        for vk in (VK_LMENU, VK_RMENU, VK_MENU)
+    )
+    if alt_down:
+        # 发送无害未分配虚键打断系统“单按 Alt 抬起 -> 激活菜单栏”状态机
+        release.append((VK_MENU_MASK_DUMMY, 0))
+        release.append((VK_MENU_MASK_DUMMY, KEYEVENTF_KEYUP))
+
+    vks: list[int] = []
+    if extra_vk:
         vks.append(extra_vk)
+    for vk in (
+        VK_LMENU,
+        VK_RMENU,
+        VK_MENU,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_SHIFT,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_CONTROL,
+        VK_LWIN,
+        VK_RWIN,
+    ):
+        if vk not in vks:
+            vks.append(vk)
+
     for vk in vks:
         if _user32.GetAsyncKeyState(vk) & 0x8000:
             release.append((vk, KEYEVENTF_KEYUP))
@@ -165,7 +197,7 @@ def _release_hotkey_modifiers(extra_vk: int = VK_Q if os.name == "nt" else 0) ->
 def capture_selected_text_lossless(wait_ms: int = 130, hotkey_vk: int = 0) -> str:
     """
     无损抓取当前选中文字：
-    1. 记录当前剪贴板序列号并备份原纯文本/图片；
+    1. 记录当前剪贴板序列号并备份原纯文本/富文本/文件(含 DropEffect)/图片；
     2. 释放热键修饰键后模拟发送 Ctrl+C；
     3. 仅当剪贴板序列号确实递增时才认定抓到了新选中文字，避免误读历史剪贴板；
     4. 抓完后立即还原用户原有剪贴板。
@@ -181,9 +213,9 @@ def capture_selected_text_lossless(wait_ms: int = 130, hotkey_vk: int = 0) -> st
     had_text = mime.hasText() if mime else False
     had_image = mime.hasImage() if mime else False
     old_text = clipboard.text() if had_text else None
-    old_image = clipboard.image() if (had_image and not had_text) else None
+    old_image = clipboard.image() if had_image else None
 
-    # 尽可能克隆安全剪贴板格式（含 HTML/文件路径列表），减少富格式丢失
+    # 克隆安全剪贴板格式（含图文混合中的图片、HTML、文件路径列表与资源管理器 Preferred DropEffect）
     backup_mime: Optional[QMimeData] = None
     if mime is not None:
         safe_formats = ("text/plain", "text/html", "text/uri-list")
@@ -193,7 +225,15 @@ def capture_selected_text_lossless(wait_ms: int = 130, hotkey_vk: int = 0) -> st
             if mime.hasFormat(fmt):
                 cloned.setData(fmt, mime.data(fmt))
                 copied_any = True
-        if had_image and not copied_any and old_image is not None and not old_image.isNull():
+        for fmt in mime.formats():
+            if fmt in safe_formats:
+                continue
+            if "dropeffect" in fmt.lower():
+                raw = mime.data(fmt)
+                if not raw.isEmpty():
+                    cloned.setData(fmt, raw)
+                    copied_any = True
+        if had_image and old_image is not None and not old_image.isNull():
             cloned.setImageData(old_image)
             copied_any = True
         if copied_any:
@@ -391,11 +431,15 @@ class RegionCaptureOverlay(QWidget):
         self._dragging = False
         self._selection_locked = False
         self._moving_selection = False
+        self._resizing_edge = ""
+        self._reselecting = False
         self._move_anchor_pos = QPoint()
         self._move_origin_rect = QRect()
+        self._default_action = "ask"
         self._toolbar_rect = QRect()
         self._toolbar_buttons: List[Tuple[str, QRect, str]] = []
         self._hover_action: str = ""
+        self._pressed_toolbar_action: str = ""
         self._screen_geo = QRect()
         self._full_pixmap = QPixmap()
         self._dpr = 1.0
@@ -409,7 +453,8 @@ class RegionCaptureOverlay(QWidget):
         self.setCursor(Qt.CrossCursor)
         self.setMouseTracking(True)
 
-    def start_capture(self) -> None:
+    def start_capture(self, *, default_action: str = "ask") -> None:
+        self._default_action = "board" if default_action == "board" else "ask"
         cursor_pos = QCursor.pos()
         screen = QGuiApplication.screenAt(cursor_pos) or QGuiApplication.primaryScreen()
         if screen is None:
@@ -418,6 +463,17 @@ class RegionCaptureOverlay(QWidget):
 
         self._screen_geo = screen.geometry()
         self._full_pixmap = screen.grabWindow(0)
+        if self._full_pixmap.isNull() or self._full_pixmap.width() <= 0 or self._full_pixmap.height() <= 0:
+            self._reset_selection_state()
+            self.hide()
+            warn_msg = (
+                "抓屏失败：未能获取当前屏幕画面，请重试。"
+                if self._lang == "zh"
+                else "Screen capture failed: unable to grab display frame."
+            )
+            self.capture_warning.emit(warn_msg)
+            self.cancelled.emit()
+            return
         self._dpr = float(self._full_pixmap.devicePixelRatio() or screen.devicePixelRatio() or 1.0)
         self._reset_selection_state()
 
@@ -441,10 +497,56 @@ class RegionCaptureOverlay(QWidget):
         self._dragging = False
         self._selection_locked = False
         self._moving_selection = False
+        self._resizing_edge = ""
+        self._reselecting = False
         self._toolbar_rect = QRect()
         self._toolbar_buttons = []
         self._hover_action = ""
+        self._pressed_toolbar_action = ""
         self.setCursor(Qt.CrossCursor)
+
+    def _detect_selection_edge(self, pos: QPoint, sel: QRect) -> str:
+        """检测光标是否位于锁定选区的四边或四角微调热区内（小选区自动收缩热区，保留中心拖动区）。"""
+        if sel.isNull() or sel.width() < 12 or sel.height() < 12:
+            return ""
+        tol = min(8, max(3, min(sel.width(), sel.height()) // 4))
+        outer = sel.adjusted(-tol, -tol, tol, tol)
+        if not outer.contains(pos):
+            return ""
+        near_l = abs(pos.x() - sel.left()) <= tol
+        near_r = abs(pos.x() - sel.right()) <= tol
+        near_t = abs(pos.y() - sel.top()) <= tol
+        near_b = abs(pos.y() - sel.bottom()) <= tol
+        if near_t and near_l:
+            return "tl"
+        if near_t and near_r:
+            return "tr"
+        if near_b and near_l:
+            return "bl"
+        if near_b and near_r:
+            return "br"
+        if near_l:
+            return "l"
+        if near_r:
+            return "r"
+        if near_t:
+            return "t"
+        if near_b:
+            return "b"
+        return ""
+
+    @staticmethod
+    def _edge_cursor(edge: str):
+        return {
+            "tl": Qt.SizeFDiagCursor,
+            "br": Qt.SizeFDiagCursor,
+            "tr": Qt.SizeBDiagCursor,
+            "bl": Qt.SizeBDiagCursor,
+            "l": Qt.SizeHorCursor,
+            "r": Qt.SizeHorCursor,
+            "t": Qt.SizeVerCursor,
+            "b": Qt.SizeVerCursor,
+        }.get(edge, Qt.ArrowCursor)
 
     def _selection_rect(self) -> QRect:
         if self._origin is None or self._current is None:
@@ -479,6 +581,10 @@ class RegionCaptureOverlay(QWidget):
             ("copy", t("capture_action_copy", self._lang)),
             ("cancel", ""),
         ]
+        hint_keys = {"pin": "T", "board": "B", "copy": "C"}
+        key_font = QFont("Consolas", 7)
+        key_font.setStyleHint(QFont.Monospace)
+        fm_key = QFontMetrics(key_font)
 
         widths: List[int] = []
         for action, label in specs:
@@ -486,7 +592,9 @@ class RegionCaptureOverlay(QWidget):
                 widths.append(26)
             else:
                 tw = fm.horizontalAdvance(label)
-                widths.append(10 + icon_w + icon_text_gap + tw + 10)
+                hk = hint_keys.get(action, "")
+                kw = (4 + fm_key.horizontalAdvance(hk)) if hk else 0
+                widths.append(10 + icon_w + icon_text_gap + tw + kw + 10)
 
         total_w = pad_x * 2 + sum(widths) + gap * (len(specs) - 1) + sep_w
         total_h = pad_y * 2 + btn_h
@@ -555,7 +663,15 @@ class RegionCaptureOverlay(QWidget):
             painter.drawLine(R, B, R - arm, B)
             painter.drawLine(R, B, R, B - arm)
 
-        # 实时物理像素尺寸角标（等宽数字，紧凑贴合）
+        # 先确定是否绘制工具条及其区域（拉边/拖动选区期间自动隐藏，且供尺寸角标避让）
+        show_toolbar = self._selection_locked and not self._resizing_edge and not self._moving_selection
+        if show_toolbar:
+            self._layout_toolbar(sel)
+        else:
+            self._toolbar_rect = QRect()
+            self._toolbar_buttons = []
+
+        # 实时物理像素尺寸角标（等宽数字，紧凑贴合，并与上方工具条自动避让）
         phys_preview = compute_physical_crop_rect(
             sel,
             (self.width(), self.height()),
@@ -571,23 +687,42 @@ class RegionCaptureOverlay(QWidget):
         fm = painter.fontMetrics()
         tw = fm.horizontalAdvance(badge_text) + 12
         th = fm.height() + 6
-        bx = sel.left()
+        bx = max(8, min(sel.left(), r.right() - tw - 8))
         by = sel.top() - th - 6
         if by < 8:
             by = sel.top() + 8
-        if bx + tw > r.right() - 8:
-            bx = r.right() - tw - 8
-
         badge_rect = QRect(bx, by, tw, th)
+
+        if show_toolbar and not self._toolbar_rect.isNull() and badge_rect.intersects(self._toolbar_rect):
+            tb = self._toolbar_rect
+            candidates: List[QRect] = []
+            # 1. 选区内部左上角（空间足够时最自然）
+            if sel.width() >= tw + 12 and sel.height() >= th + 12:
+                candidates.append(QRect(sel.left() + 6, sel.top() + 6, tw, th))
+            # 2. 工具条正上方
+            if tb.top() - th - 6 >= 8:
+                candidates.append(QRect(bx, tb.top() - th - 6, tw, th))
+            # 3. 选区下方左对齐
+            if sel.bottom() + 6 + th <= r.bottom() - 8:
+                candidates.append(QRect(bx, sel.bottom() + 6, tw, th))
+            # 4. 工具条左侧或右侧
+            if tb.left() - tw - 6 >= 8:
+                candidates.append(QRect(tb.left() - tw - 6, tb.top() + (tb.height() - th) // 2, tw, th))
+            if tb.right() + 6 + tw <= r.right() - 8:
+                candidates.append(QRect(tb.right() + 6, tb.top() + (tb.height() - th) // 2, tw, th))
+            for cand in candidates:
+                if r.contains(cand) and not cand.intersects(tb):
+                    badge_rect = cand
+                    break
+
         painter.setPen(QPen(QColor(255, 255, 255, 24), 1.0))
         painter.setBrush(QColor(18, 20, 26, 232))
         painter.drawRoundedRect(badge_rect, 5, 5)
         painter.setPen(QColor("#E2E8F0"))
         painter.drawText(badge_rect, Qt.AlignCenter, badge_text)
 
-        # 选区锁定后绘制紧凑浮岛操作条
-        if self._selection_locked:
-            self._layout_toolbar(sel)
+        # 选区锁定且非拖拽调整中绘制紧凑浮岛操作条
+        if show_toolbar:
             self._draw_toolbar(painter)
 
     def _draw_toolbar(self, painter: QPainter) -> None:
@@ -620,11 +755,16 @@ class RegionCaptureOverlay(QWidget):
 
         font = QFont("Segoe UI" if self._lang == "en" else "Microsoft YaHei UI", 9)
         font.setWeight(QFont.Medium)
+        fm_lbl = QFontMetrics(font)
+        key_font = QFont("Consolas", 7)
+        key_font.setStyleHint(QFont.Monospace)
+        hint_keys = {"pin": "T", "board": "B", "copy": "C"}
         painter.setFont(font)
 
         for action, rect, label in self._toolbar_buttons:
             rf = QRectF(rect)
             hovered = action == self._hover_action
+            is_primary = action == self._default_action
 
             if action == "cancel":
                 sep_x = rf.left() - 4.0
@@ -632,8 +772,8 @@ class RegionCaptureOverlay(QWidget):
                 painter.drawLine(QPointF(sep_x, rf.top() + 5.0), QPointF(sep_x, rf.bottom() - 5.0))
 
             painter.setPen(Qt.NoPen)
-            if action == "ask":
-                # 高对比纯冰白主胶囊（Raycast / Linear 现代极简主动作，告别老式蓝块）
+            if is_primary:
+                # 高对比纯冰白主胶囊（自动跟随入口主动作：常规=问 AI，画板发起=画板）
                 bg = QColor("#FFFFFF") if hovered else QColor("#F1F5F9")
                 painter.setBrush(bg)
                 painter.drawRoundedRect(rf, 6.0, 6.0)
@@ -655,8 +795,9 @@ class RegionCaptureOverlay(QWidget):
             else:
                 icon_rect = QRectF(rf.left() + 10.0, rf.center().y() - 6.5, 13.0, 13.0)
                 _draw_toolbar_icon(painter, action, icon_rect, fg)
-                text_rect = QRectF(icon_rect.right() + 5.0, rf.top(), rf.right() - icon_rect.right() - 10.0, rf.height())
-                if action == "ask":
+                lbl_w = float(fm_lbl.horizontalAdvance(label))
+                text_rect = QRectF(icon_rect.right() + 5.0, rf.top(), lbl_w + 2.0, rf.height())
+                if is_primary:
                     bold_font = QFont(font)
                     bold_font.setWeight(QFont.DemiBold)
                     painter.setFont(bold_font)
@@ -664,6 +805,14 @@ class RegionCaptureOverlay(QWidget):
                     painter.setFont(font)
                 painter.setPen(fg)
                 painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, label)
+
+                hk = hint_keys.get(action, "")
+                if hk:
+                    painter.setFont(key_font)
+                    key_col = QColor(15, 17, 23, 125) if is_primary else QColor(203, 211, 225, 118)
+                    painter.setPen(key_col)
+                    key_rect = QRectF(text_rect.right() + 2.0, rf.top() + 0.5, rf.right() - text_rect.right() - 8.0, rf.height())
+                    painter.drawText(key_rect, Qt.AlignVCenter | Qt.AlignRight, hk)
 
     def set_language(self, lang: str) -> None:
         self._lang = "en" if lang == "en" else "zh"
@@ -685,6 +834,8 @@ class RegionCaptureOverlay(QWidget):
         painter.drawText(rect, Qt.AlignCenter, text)
 
     def _crop_current_selection(self) -> Optional[QPixmap]:
+        if self._full_pixmap.isNull() or self._full_pixmap.width() <= 0 or self._full_pixmap.height() <= 0:
+            return None
         sel = self._selection_rect()
         if sel.isNull() or sel.width() < 12 or sel.height() < 12:
             return None
@@ -693,7 +844,10 @@ class RegionCaptureOverlay(QWidget):
             (self.width(), self.height()),
             (self._full_pixmap.width(), self._full_pixmap.height()),
         )
-        return self._full_pixmap.copy(phys_rect)
+        cropped = self._full_pixmap.copy(phys_rect)
+        if cropped.isNull() or cropped.width() <= 0 or cropped.height() <= 0:
+            return None
+        return cropped
 
     def _commit_action(self, action: str) -> None:
         """执行选区确认动作：ask / pin / board / copy / cancel。"""
@@ -733,6 +887,28 @@ class RegionCaptureOverlay(QWidget):
             self.captured.emit(str(out_path), anchor)
         self.captured_action.emit(action, str(out_path), anchor)
 
+    def _refresh_locked_hover_and_cursor(self, pos: QPoint) -> None:
+        if not self._selection_locked:
+            self._hover_action = ""
+            self.setCursor(Qt.CrossCursor)
+            return
+        hit = self._hit_toolbar_action(pos)
+        if hit != self._hover_action:
+            self._hover_action = hit
+        if hit:
+            self.setCursor(Qt.PointingHandCursor)
+        elif self._toolbar_rect.contains(pos):
+            self.setCursor(Qt.ArrowCursor)
+        else:
+            sel = self._selection_rect()
+            edge = self._detect_selection_edge(pos, sel)
+            if edge:
+                self.setCursor(self._edge_cursor(edge))
+            elif sel.contains(pos):
+                self.setCursor(Qt.SizeAllCursor)
+            else:
+                self.setCursor(Qt.CrossCursor)
+
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.RightButton:
             self._cancel()
@@ -742,20 +918,41 @@ class RegionCaptureOverlay(QWidget):
 
         pos = event.pos()
         if self._selection_locked:
-            hit = self._hit_toolbar_action(pos)
-            if hit:
-                self._commit_action(hit)
+            # 只要点击落在操作条区域内即拦截：命中按钮仅记录按下态，松手仍在同按钮内才执行（支持拖离取消）
+            if self._toolbar_rect.contains(pos):
+                hit = self._hit_toolbar_action(pos)
+                self._pressed_toolbar_action = hit
+                if hit:
+                    self._hover_action = hit
+                    self.update()
                 return
+            self._pressed_toolbar_action = ""
             sel = self._selection_rect()
+            edge = self._detect_selection_edge(pos, sel)
+            if edge:
+                self._resizing_edge = edge
+                self._move_anchor_pos = pos
+                self._move_origin_rect = QRect(sel)
+                self._toolbar_rect = QRect()
+                self._toolbar_buttons = []
+                self._hover_action = ""
+                self.setCursor(self._edge_cursor(edge))
+                self.update()
+                return
             if sel.contains(pos):
                 # 选区内部拖动微调位置
                 self._moving_selection = True
                 self._move_anchor_pos = pos
                 self._move_origin_rect = QRect(sel)
+                self._toolbar_rect = QRect()
+                self._toolbar_buttons = []
+                self._hover_action = ""
                 self.setCursor(Qt.ClosedHandCursor)
+                self.update()
                 return
-            # 选区外点击拖拽则直接重新框选
+            # 选区外点击拖拽则进入重新框选态（短点松手仅清除选区回到待框选态，不退出整次截屏）
             self._selection_locked = False
+            self._reselecting = True
             self._toolbar_rect = QRect()
             self._toolbar_buttons = []
             self._hover_action = ""
@@ -770,6 +967,24 @@ class RegionCaptureOverlay(QWidget):
         pos = event.pos()
         if self._dragging:
             self._current = pos
+            self.update()
+            return
+
+        if self._resizing_edge:
+            delta = pos - self._move_anchor_pos
+            g = QRect(self._move_origin_rect)
+            bounds = self.rect()
+            min_s = 12
+            if "l" in self._resizing_edge:
+                g.setLeft(max(bounds.left(), min(g.right() - min_s, g.left() + delta.x())))
+            if "r" in self._resizing_edge:
+                g.setRight(min(bounds.right(), max(g.left() + min_s, g.right() + delta.x())))
+            if "t" in self._resizing_edge:
+                g.setTop(max(bounds.top(), min(g.bottom() - min_s, g.top() + delta.y())))
+            if "b" in self._resizing_edge:
+                g.setBottom(min(bounds.bottom(), max(g.top() + min_s, g.bottom() + delta.y())))
+            self._origin = g.topLeft()
+            self._current = g.bottomRight()
             self.update()
             return
 
@@ -792,25 +1007,34 @@ class RegionCaptureOverlay(QWidget):
             return
 
         if self._selection_locked:
-            hit = self._hit_toolbar_action(pos)
-            if hit != self._hover_action:
-                self._hover_action = hit
+            prev_hover = self._hover_action
+            self._refresh_locked_hover_and_cursor(pos)
+            if self._hover_action != prev_hover:
                 self.update()
-            if hit:
-                self.setCursor(Qt.PointingHandCursor)
-            elif self._toolbar_rect.contains(pos):
-                self.setCursor(Qt.ArrowCursor)
-            elif self._selection_rect().contains(pos):
-                self.setCursor(Qt.SizeAllCursor)
-            else:
-                self.setCursor(Qt.CrossCursor)
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() != Qt.LeftButton:
             return
+        if self._pressed_toolbar_action:
+            pressed = self._pressed_toolbar_action
+            self._pressed_toolbar_action = ""
+            hit = self._hit_toolbar_action(event.pos())
+            if hit == pressed:
+                self._commit_action(hit)
+            else:
+                self._refresh_locked_hover_and_cursor(event.pos())
+                self.update()
+            return
+        if self._resizing_edge:
+            self._resizing_edge = ""
+            self._layout_toolbar(self._selection_rect())
+            self._refresh_locked_hover_and_cursor(event.pos())
+            self.update()
+            return
         if self._moving_selection:
             self._moving_selection = False
-            self.setCursor(Qt.SizeAllCursor)
+            self._layout_toolbar(self._selection_rect())
+            self._refresh_locked_hover_and_cursor(event.pos())
             self.update()
             return
         if not self._dragging:
@@ -820,19 +1044,22 @@ class RegionCaptureOverlay(QWidget):
         self._current = event.pos()
         sel = self._selection_rect()
         if sel.width() < 12 or sel.height() < 12:
-            self._cancel()
+            # 短点/极小拖拽仅清除当前选区回到待框选态（右键或 Esc 退出整次截屏）
+            self._reset_selection_state()
+            self.update()
             return
 
         # 锁定选区并弹出迷你操作条，等待用户选择动作
+        self._reselecting = False
         self._selection_locked = True
         self._layout_toolbar(sel)
-        self._hover_action = self._hit_toolbar_action(event.pos())
+        self._refresh_locked_hover_and_cursor(event.pos())
         self.update()
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.LeftButton and self._selection_locked:
             if self._selection_rect().contains(event.pos()) and not self._toolbar_rect.contains(event.pos()):
-                self._commit_action("ask")
+                self._commit_action(self._default_action)
                 return
         super().mouseDoubleClickEvent(event)
 
@@ -866,6 +1093,9 @@ class RegionCaptureOverlay(QWidget):
             return
         if self._selection_locked:
             if key in (Qt.Key_Return, Qt.Key_Enter):
+                self._commit_action(self._default_action)
+                return
+            if key == Qt.Key_A:
                 self._commit_action("ask")
                 return
             if key == Qt.Key_T:

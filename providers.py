@@ -9,6 +9,7 @@ QuickAsk 多模型通道引擎（零第三方依赖，仅用 Python 标准库 + 
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import mimetypes
 import os
@@ -54,9 +55,11 @@ def sanitize_error_text(text: str) -> str:
 
 
 def _build_url_opener(proxy_url: str, target_url: str = "") -> urllib.request.OpenerDirector:
-    """按配置构建 HTTP Opener：对远端地址生效自定义代理，本地地址（localhost/127.0.0.1）自动直连。"""
+    """按配置构建 HTTP Opener：本地地址显式禁用所有代理直连，远端地址按配置生效代理。"""
+    if target_url and _is_local_url(target_url):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
     raw = (proxy_url or "").strip()
-    if raw and not _is_local_url(target_url):
+    if raw:
         norm = raw if "://" in raw else f"http://{raw}"
         return urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": norm, "https": norm})
@@ -71,6 +74,8 @@ def _extract_error_detail(raw_body: str) -> str:
         return ""
     try:
         data = json.loads(body)
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            data = data[0]
         if isinstance(data, dict):
             err = data.get("error")
             if isinstance(err, dict) and err.get("message"):
@@ -82,6 +87,55 @@ def _extract_error_detail(raw_body: str) -> str:
     except Exception:
         pass
     return sanitize_error_text(body)[:220]
+
+
+_NON_SSE_ERROR_MAX_CHARS = 8192
+
+
+def _append_non_sse_line(buf: List[str], current_chars: int, line: str) -> int:
+    """累积流中非 SSE 行用于兜底解析多行 JSON 错误体，严格限制上限避免内存膨胀。"""
+    if current_chars >= _NON_SSE_ERROR_MAX_CHARS:
+        return current_chars
+    low = line.lower()
+    if line.startswith(":") or low.startswith(("event:", "id:", "retry:")):
+        return current_chars
+    remain = _NON_SSE_ERROR_MAX_CHARS - current_chars
+    chunk = line[:remain]
+    buf.append(chunk)
+    return current_chars + len(chunk) + 1
+
+
+def _try_extract_single_line_json_error(line: str) -> str:
+    """仅当单行本身已是完整 JSON 且包含 error 字段时立即提取，避免截断多行 JSON 错误体。"""
+    if not (line.startswith("{") or line.startswith("[")) or '"error"' not in line:
+        return ""
+    try:
+        data = json.loads(line)
+    except Exception:
+        return ""
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        data = data[0]
+    if isinstance(data, dict) and data.get("error"):
+        return _extract_error_detail(line)
+    return ""
+
+
+def _extract_non_sse_error(lines: List[str]) -> str:
+    """将累积的非 SSE 文本整体尝试按 JSON 解析并提取错误详情。"""
+    if not lines:
+        return ""
+    raw = "\n".join(lines).strip()
+    if not raw or not (raw.startswith("{") or raw.startswith("[")):
+        return ""
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return ""
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        data = data[0]
+    if isinstance(data, dict) and (data.get("error") or data.get("message")):
+        return _extract_error_detail(raw)
+    return ""
 
 
 def format_request_error(exc: Exception, lang: str = "zh") -> Tuple[str, str]:
@@ -212,8 +266,10 @@ def _detect_clash_active_node() -> str:
     for port in (9097, 9090):
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.15):
-                req = urllib.request.Request(f"http://127.0.0.1:{port}/proxies", method="GET")
-                with urllib.request.urlopen(req, timeout=0.35) as resp:
+                url = f"http://127.0.0.1:{port}/proxies"
+                req = urllib.request.Request(url, method="GET")
+                opener = _build_url_opener("", target_url=url)
+                with opener.open(req, timeout=0.35) as resp:
                     data = json.loads(resp.read().decode("utf-8", errors="ignore"))
                     proxies = data.get("proxies") or {}
                     for group_name in ("PROXY", "Proxy", "节点选择", "手动切换", "GLOBAL"):
@@ -234,11 +290,17 @@ def evaluate_network_health(proxy_url: str = "", proxy_label: str = "") -> Dict[
 
     sys_enabled, sys_server = _read_windows_system_proxy()
     env_proxy = (os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or "").strip()
+    cfg_proxy = (proxy_url or "").strip()
 
     if sys_enabled and sys_server:
         raw = sys_server.split(";")[0].split("=")[-1].strip()
+        default_label = "系统代理"
     elif env_proxy:
         raw = env_proxy
+        default_label = "环境代理"
+    elif cfg_proxy:
+        raw = cfg_proxy
+        default_label = "配置代理"
     else:
         # 直连是全球大多数用户的默认健康网络形态，不应判为低分警示
         return {
@@ -253,7 +315,7 @@ def evaluate_network_health(proxy_url: str = "", proxy_label: str = "") -> Dict[
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port
     active_node = _detect_clash_active_node()
-    ptype = active_node or (proxy_label or "").strip() or "系统代理"
+    ptype = active_node or (proxy_label or "").strip() or default_label
 
     if not port:
         return {
@@ -366,8 +428,9 @@ def scan_available_models(cfg: Dict[str, Any]) -> Dict[str, Any]:
     # 3. 探测本地 Ollama (11434)
     try:
         with socket.create_connection(("127.0.0.1", 11434), timeout=0.25):
-            req = urllib.request.Request("http://127.0.0.1:11434/api/tags", method="GET")
-            with urllib.request.urlopen(req, timeout=0.6) as resp:
+            ollama_url = "http://127.0.0.1:11434/api/tags"
+            req = urllib.request.Request(ollama_url, method="GET")
+            with _build_url_opener("", target_url=ollama_url).open(req, timeout=0.6) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 for item in (data.get("models") or [])[:6]:
                     name = item.get("name")
@@ -379,8 +442,9 @@ def scan_available_models(cfg: Dict[str, Any]) -> Dict[str, Any]:
     # 4. 探测本地 LM Studio (1234)
     try:
         with socket.create_connection(("127.0.0.1", 1234), timeout=0.25):
-            req = urllib.request.Request("http://127.0.0.1:1234/v1/models", method="GET")
-            with urllib.request.urlopen(req, timeout=0.6) as resp:
+            lms_url = "http://127.0.0.1:1234/v1/models"
+            req = urllib.request.Request(lms_url, method="GET")
+            with _build_url_opener("", target_url=lms_url).open(req, timeout=0.6) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 for item in (data.get("data") or [])[:4]:
                     name = item.get("id")
@@ -628,6 +692,58 @@ def _strip_incomplete_utf8_tail(raw: bytes) -> bytes:
     return raw
 
 
+def _resolve_custom_provider_name(
+    cfg: Dict[str, Any],
+    base_url: str,
+    model_id: str,
+    api_key: str,
+) -> Tuple[str, str]:
+    """为 Custom 预设按目标 host/端口生成独立 provider key，防止多个自定义模型互相覆盖通道配置。"""
+    norm_url = (base_url or "").strip().rstrip("/").lower()
+    host = ""
+    port = None
+    try:
+        parsed = urllib.parse.urlparse(base_url if "://" in base_url else f"http://{base_url}")
+        host = (parsed.hostname or "").strip().lower()
+        port = parsed.port
+    except ValueError:
+        host = ""
+        port = None
+
+    slug_src = f"{host}_{port}" if (host and port and port not in (80, 443)) else host
+    slug = re.sub(r"[^a-z0-9]+", "_", slug_src).strip("_")[:32]
+    base_name = f"custom_{slug}" if slug else "custom"
+    plabel = f"Custom ({host})" if host else "Custom"
+
+    existing_providers = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
+    existing_models = cfg.get("models") if isinstance(cfg.get("models"), list) else []
+    new_resolved_key = _resolve_secret(api_key)
+
+    # 若已有相同 base_url 的 custom 通道且不会破坏其他模型的独立密钥，则复用该通道名
+    for k, pcfg in existing_providers.items():
+        if not (k == "custom" or k.startswith("custom_")) or not isinstance(pcfg, dict):
+            continue
+        if pcfg.get("type", "openai_compat") != "openai_compat":
+            continue
+        old_url = str(pcfg.get("base_url") or "").strip().rstrip("/").lower()
+        if old_url != norm_url:
+            continue
+        other_refs = [
+            m for m in existing_models
+            if isinstance(m, dict) and m.get("provider") == k and str(m.get("id") or "").strip() != model_id
+        ]
+        old_resolved_key = _resolve_secret(str(pcfg.get("api_key") or ""))
+        if not other_refs or old_resolved_key == new_resolved_key:
+            return k, str(pcfg.get("label") or plabel)
+
+    if base_name not in existing_providers:
+        return base_name, plabel
+    idx = 2
+    while f"{base_name}_{idx}" in existing_providers:
+        idx += 1
+    return f"{base_name}_{idx}", plabel
+
+
 def quick_add_provider_config(cfg: Dict[str, Any], data: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
     """
     通过图形化表单快速新增/更新一个模型通道并设为默认模型（免手改 config.json）。
@@ -668,6 +784,9 @@ def quick_add_provider_config(cfg: Dict[str, Any], data: Dict[str, Any]) -> Tupl
         resolved_key = _resolve_secret(api_key)
         if not resolved_key:
             return False, "Gemini API Key is required (or set env:GEMINI_API_KEY) / 请填写 Gemini API Key", {}
+
+    if pname == "custom":
+        pname, plabel = _resolve_custom_provider_name(cfg, base_url, model_id, api_key)
 
     # 若用户填入明文 Key 且本机安装了系统钥匙串（keyring），优先加密存入系统凭据库
     stored_key = api_key
@@ -1077,8 +1196,23 @@ def _resolve_secret(val: str) -> str:
 
 
 def _is_local_url(url: str) -> bool:
-    u = (url or "").lower()
-    return "localhost" in u or "127.0.0.1" in u
+    """精确解析 URL hostname 判断是否为本机回环地址（兼容 localhost / 127.0.0.0/8 / [::1]）。"""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw if "://" in raw else f"http://{raw}")
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def get_provider_configs(cfg: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
@@ -1396,6 +1530,23 @@ def _read_image_b64(
     return mime, base64.b64encode(raw_bytes).decode("ascii")
 
 
+def _apply_proxy_env(env: Dict[str, str], proxy: str) -> None:
+    """将显式配置的代理覆盖注入子进程环境变量，避免被已有系统环境变量或空串静默覆盖。"""
+    if not proxy:
+        return
+    if os.name == "nt":
+        for key in list(env.keys()):
+            if key.upper() in ("HTTP_PROXY", "HTTPS_PROXY"):
+                del env[key]
+        env["HTTP_PROXY"] = proxy
+        env["HTTPS_PROXY"] = proxy
+    else:
+        env["HTTP_PROXY"] = proxy
+        env["HTTPS_PROXY"] = proxy
+        env["http_proxy"] = proxy
+        env["https_proxy"] = proxy
+
+
 def _hidden_subprocess_kwargs() -> Dict[str, Any]:
     """Windows 下同时启用 CREATE_NO_WINDOW 与 STARTF_USESHOWWINDOW(SW_HIDE)，彻底杜绝弹出终端黑框。"""
     kwargs: Dict[str, Any] = {}
@@ -1479,9 +1630,7 @@ class AgySessionPool:
             cmd[3:3] = ["--effort", effort]
 
         env = os.environ.copy()
-        if proxy:
-            env.setdefault("HTTP_PROXY", proxy)
-            env.setdefault("HTTPS_PROXY", proxy)
+        _apply_proxy_env(env, proxy)
 
         proc = subprocess.Popen(
             cmd,
@@ -1940,9 +2089,7 @@ class ModelStreamWorker(QThread):
     ) -> None:
         env = os.environ.copy()
         proxy = (pcfg.get("proxy") or "").strip()
-        if proxy:
-            env.setdefault("HTTP_PROXY", proxy)
-            env.setdefault("HTTPS_PROXY", proxy)
+        _apply_proxy_env(env, proxy)
 
         timeout_sec = max(5, int(pcfg.get("timeout_sec", 60)))
         self._proc = subprocess.Popen(
@@ -2122,6 +2269,8 @@ class ModelStreamWorker(QThread):
         opener = _build_url_opener(proxy_url, target_url=url)
         got_output = False
         stream_error = ""
+        non_sse_lines: List[str] = []
+        non_sse_chars = 0
         with opener.open(req, timeout=timeout) as resp:
             self._active_resp = resp
             for raw_line in resp:
@@ -2130,11 +2279,13 @@ class ModelStreamWorker(QThread):
                 line = raw_line.decode("utf-8", errors="ignore").strip()
                 if not line:
                     continue
-                # 兼容非 SSE 直出 JSON 错误体
-                if line.startswith("{") and '"error"' in line:
-                    stream_error = _extract_error_detail(line)
+                # 兼容非 SSE 直出 JSON 错误体（单行立即捕获，多行累积兜底解析）
+                single_err = _try_extract_single_line_json_error(line)
+                if single_err:
+                    stream_error = single_err
                     break
                 if not line.startswith("data:"):
+                    non_sse_chars = _append_non_sse_line(non_sse_lines, non_sse_chars, line)
                     continue
                 data_str = line[5:].strip()
                 if data_str == "[DONE]":
@@ -2147,17 +2298,20 @@ class ModelStreamWorker(QThread):
                     choices = chunk.get("choices") or []
                     if not choices:
                         continue
-                    choice = choices[0]
+                    choice = choices[0] if isinstance(choices[0], dict) else {}
                     if self.payload.get("compaction_request") and choice.get("finish_reason") in ("length", "content_filter"):
                         stream_error = str(choice["finish_reason"])
                         break
-                    delta = choice.get("delta") or {}
+                    delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
                     text = delta.get("content") or ""
                     if text:
                         got_output = True
                         self.delta_received.emit(self.request_id, text)
                 except Exception:
                     continue
+
+        if not stream_error and not got_output and non_sse_lines:
+            stream_error = _extract_non_sse_error(non_sse_lines)
 
         if not self._cancelled:
             if stream_error:
@@ -2220,6 +2374,8 @@ class ModelStreamWorker(QThread):
         got_output = False
         block_reason = ""
         stream_error = ""
+        non_sse_lines: List[str] = []
+        non_sse_chars = 0
         sources: List[Tuple[str, str]] = []
         seen_uris: set[str] = set()
         try:
@@ -2231,37 +2387,48 @@ class ModelStreamWorker(QThread):
                     line = raw_line.decode("utf-8", errors="ignore").strip()
                     if not line:
                         continue
-                    if line.startswith("{") and '"error"' in line:
-                        stream_error = _extract_error_detail(line)
+                    single_err = _try_extract_single_line_json_error(line)
+                    if single_err:
+                        stream_error = single_err
                         break
                     if not line.startswith("data:"):
+                        non_sse_chars = _append_non_sse_line(non_sse_lines, non_sse_chars, line)
                         continue
                     try:
                         chunk = json.loads(line[5:].strip())
-                        if isinstance(chunk, dict) and chunk.get("error"):
+                        if not isinstance(chunk, dict):
+                            continue
+                        if chunk.get("error"):
                             stream_error = _extract_error_detail(json.dumps(chunk))
                             break
-                        pf = chunk.get("promptFeedback") or {}
+                        pf = chunk.get("promptFeedback") if isinstance(chunk.get("promptFeedback"), dict) else {}
                         if pf.get("blockReason"):
                             block_reason = str(pf["blockReason"])
                         cands = chunk.get("candidates") or []
-                        if not cands:
+                        if not cands or not isinstance(cands[0], dict):
                             continue
-                        finish = cands[0].get("finishReason")
+                        cand0 = cands[0]
+                        finish = cand0.get("finishReason")
                         if finish and finish != "STOP" and self.payload.get("compaction_request"):
                             stream_error = str(finish)
                             break
                         if finish and finish not in ("STOP", "MAX_TOKENS"):
                             block_reason = str(finish)
-                        gm = cands[0].get("groundingMetadata") or {}
+                        gm = cand0.get("groundingMetadata") if isinstance(cand0.get("groundingMetadata"), dict) else {}
                         for gc in gm.get("groundingChunks") or []:
-                            web = (gc or {}).get("web") or {}
+                            web = (gc or {}).get("web") if isinstance(gc, dict) else None
+                            if not isinstance(web, dict):
+                                continue
                             uri = str(web.get("uri") or "").strip()
                             title = str(web.get("title") or uri).strip()
                             if uri.startswith(("http://", "https://")) and uri not in seen_uris:
                                 seen_uris.add(uri)
                                 sources.append((title, uri))
-                        for p in cands[0].get("content", {}).get("parts", []):
+                        content_obj = cand0.get("content") if isinstance(cand0.get("content"), dict) else {}
+                        parts_list = content_obj.get("parts") if isinstance(content_obj.get("parts"), list) else []
+                        for p in parts_list:
+                            if not isinstance(p, dict):
+                                continue
                             t = p.get("text")
                             if t:
                                 got_output = True
@@ -2281,6 +2448,9 @@ class ModelStreamWorker(QThread):
                 self.error_received.emit(self.request_id, msg)
                 return
             raise
+
+        if not stream_error and not got_output and non_sse_lines:
+            stream_error = _extract_non_sse_error(non_sse_lines)
 
         if not self._cancelled and got_output and sources:
             lang = self._get_lang()
@@ -2521,7 +2691,10 @@ class ModelStreamWorker(QThread):
             req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
             turn_text_chunks: List[str] = []
             tc_acc: Dict[int, Dict[str, Any]] = {}
+            last_tc_idx: Optional[int] = None
             stream_error = ""
+            non_sse_lines: List[str] = []
+            non_sse_chars = 0
 
             with opener.open(req, timeout=timeout) as resp:
                 self._active_resp = resp
@@ -2531,10 +2704,12 @@ class ModelStreamWorker(QThread):
                     line = raw_line.decode("utf-8", errors="ignore").strip()
                     if not line:
                         continue
-                    if line.startswith("{") and '"error"' in line:
-                        stream_error = _extract_error_detail(line)
+                    single_err = _try_extract_single_line_json_error(line)
+                    if single_err:
+                        stream_error = single_err
                         break
                     if not line.startswith("data:"):
+                        non_sse_chars = _append_non_sse_line(non_sse_lines, non_sse_chars, line)
                         continue
                     data_str = line[5:].strip()
                     if data_str == "[DONE]":
@@ -2543,32 +2718,71 @@ class ModelStreamWorker(QThread):
                         chunk = json.loads(data_str)
                     except Exception:
                         continue
-                    if isinstance(chunk, dict) and chunk.get("error"):
+                    if not isinstance(chunk, dict):
+                        continue
+                    if chunk.get("error"):
                         stream_error = _extract_error_detail(json.dumps(chunk))
                         break
                     choices = chunk.get("choices") or []
-                    if not choices:
+                    if not choices or not isinstance(choices[0], dict):
                         continue
-                    delta = choices[0].get("delta") or {}
+                    delta = choices[0].get("delta") if isinstance(choices[0].get("delta"), dict) else {}
                     text = delta.get("content") or ""
                     if text:
                         got_any_output = True
                         turn_text_chunks.append(text)
                         self.delta_received.emit(self.request_id, text)
-                    for tc in delta.get("tool_calls") or []:
-                        idx = int(tc.get("index", 0))
+                    raw_tcs = delta.get("tool_calls")
+                    if not isinstance(raw_tcs, list):
+                        raw_tcs = []
+                    for tc in raw_tcs:
+                        if not isinstance(tc, dict):
+                            continue
+                        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                        tc_id = str(tc.get("id") or "").strip()
+                        raw_idx = tc.get("index")
+                        idx: Optional[int] = None
+                        if raw_idx is not None and not isinstance(raw_idx, bool):
+                            try:
+                                idx = int(raw_idx)
+                            except (TypeError, ValueError):
+                                idx = None
+                        if idx is None:
+                            if tc_id:
+                                matched_idx = next(
+                                    (k for k, v in tc_acc.items() if v.get("id") == tc_id),
+                                    None,
+                                )
+                                if matched_idx is not None:
+                                    idx = matched_idx
+                            if idx is None:
+                                if not fn.get("name") and not tc_id and last_tc_idx is not None and last_tc_idx in tc_acc:
+                                    idx = last_tc_idx
+                                else:
+                                    idx = (max(tc_acc.keys()) + 1) if tc_acc else 0
+                        last_tc_idx = idx
                         entry = tc_acc.setdefault(idx, {
                             "id": "",
                             "type": "function",
                             "function": {"name": "", "arguments": ""},
                         })
-                        if tc.get("id"):
-                            entry["id"] = str(tc["id"])
-                        fn = tc.get("function") or {}
+                        if tc_id:
+                            entry["id"] = tc_id
                         if fn.get("name"):
                             entry["function"]["name"] += str(fn["name"])
-                        if fn.get("arguments"):
-                            entry["function"]["arguments"] += str(fn["arguments"])
+                        raw_arg = fn.get("arguments")
+                        if raw_arg is not None:
+                            if isinstance(raw_arg, (dict, list)):
+                                arg_str = json.dumps(raw_arg, ensure_ascii=False)
+                                if not entry["function"]["arguments"]:
+                                    entry["function"]["arguments"] = arg_str
+                                else:
+                                    entry["function"]["arguments"] += arg_str
+                            elif raw_arg != "":
+                                entry["function"]["arguments"] += str(raw_arg)
+
+            if not stream_error and not turn_text_chunks and not tc_acc and non_sse_lines:
+                stream_error = _extract_non_sse_error(non_sse_lines)
 
             if stream_error:
                 self.error_received.emit(self.request_id, f"接口返回错误：{stream_error}")
@@ -2708,6 +2922,8 @@ class ModelStreamWorker(QThread):
             turn_text_chunks: List[str] = []
             stream_error = ""
             block_reason = ""
+            non_sse_lines: List[str] = []
+            non_sse_chars = 0
 
             with opener.open(req, timeout=timeout) as resp:
                 self._active_resp = resp
@@ -2717,28 +2933,35 @@ class ModelStreamWorker(QThread):
                     line = raw_line.decode("utf-8", errors="ignore").strip()
                     if not line:
                         continue
-                    if line.startswith("{") and '"error"' in line:
-                        stream_error = _extract_error_detail(line)
+                    single_err = _try_extract_single_line_json_error(line)
+                    if single_err:
+                        stream_error = single_err
                         break
                     if not line.startswith("data:"):
+                        non_sse_chars = _append_non_sse_line(non_sse_lines, non_sse_chars, line)
                         continue
                     try:
                         chunk = json.loads(line[5:].strip())
                     except Exception:
                         continue
-                    if isinstance(chunk, dict) and chunk.get("error"):
+                    if not isinstance(chunk, dict):
+                        continue
+                    if chunk.get("error"):
                         stream_error = _extract_error_detail(json.dumps(chunk))
                         break
-                    pf = chunk.get("promptFeedback") or {}
+                    pf = chunk.get("promptFeedback") if isinstance(chunk.get("promptFeedback"), dict) else {}
                     if pf.get("blockReason"):
                         block_reason = str(pf["blockReason"])
                     cands = chunk.get("candidates") or []
-                    if not cands:
+                    if not cands or not isinstance(cands[0], dict):
                         continue
-                    finish = cands[0].get("finishReason")
+                    cand0 = cands[0]
+                    finish = cand0.get("finishReason")
                     if finish and finish not in ("STOP", "MAX_TOKENS"):
                         block_reason = str(finish)
-                    for part in cands[0].get("content", {}).get("parts", []):
+                    content_obj = cand0.get("content") if isinstance(cand0.get("content"), dict) else {}
+                    parts_list = content_obj.get("parts") if isinstance(content_obj.get("parts"), list) else []
+                    for part in parts_list:
                         if not isinstance(part, dict):
                             continue
                         if part.get("text"):
@@ -2747,7 +2970,7 @@ class ModelStreamWorker(QThread):
                             turn_text_chunks.append(txt)
                             self.delta_received.emit(self.request_id, txt)
                             model_parts.append(part)
-                        elif part.get("functionCall"):
+                        elif isinstance(part.get("functionCall"), dict):
                             fc = part["functionCall"]
                             fname = str(fc.get("name") or "").strip()
                             fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
@@ -2755,6 +2978,9 @@ class ModelStreamWorker(QThread):
                                 cid = f"gcall_{self.request_id}_{step}_{len(func_calls)}"
                                 func_calls.append((cid, fname, fargs))
                                 model_parts.append(part)
+
+            if not stream_error and not turn_text_chunks and not func_calls and non_sse_lines:
+                stream_error = _extract_non_sse_error(non_sse_lines)
 
             if stream_error:
                 self.error_received.emit(

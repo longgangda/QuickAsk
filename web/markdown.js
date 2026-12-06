@@ -6,11 +6,13 @@
     return String(s == null ? '' : s)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function escapeAttr(s) {
-    return escapeHtml(s).replace(/"/g, '&quot;');
+    return escapeHtml(s);
   }
 
   // 分离单双引号防 "it's" 错位；# 注释避开 #fff / #3B82F6 等十六进制颜色值
@@ -38,24 +40,25 @@
   }
 
   function formatInline(s) {
+    const raw = String(s == null ? '' : s).replace(/\u0000/g, '');
     // 1. 先提取行内代码占位，保护内部 `*` / `[` / 网址不被误解析
     const codes = [];
-    let safe = escapeHtml(s).replace(/`([^`]+)`/g, (_m, code) => {
+    let safe = raw.replace(/`([^`]+)`/g, (_m, code) => {
       const idx = codes.length;
-      codes.push(`<code class="inline">${code}</code>`);
+      codes.push(`<code class="inline">${escapeHtml(code)}</code>`);
       return `\u0000CODE${idx}\u0000`;
     });
 
-    // 2. 安全 Markdown 链接：仅放行 http:// 与 https:// 协议，并用占位符保护避免被裸网址正则重复包装
+    // 2. 安全 Markdown 链接：仅放行 http:// 与 https:// 协议，先提取再单次转义避免 URL 中 & 被双重转义
     const links = [];
-    safe = safe.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) => {
+    safe = safe.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)\u0000]+)\)/g, (_m, label, url) => {
       const idx = links.length;
-      links.push(`<a class="md-link" href="${escapeAttr(url)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+      links.push(`<a class="md-link" href="${escapeAttr(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}</a>`);
       return `\u0000LINK${idx}\u0000`;
     });
 
     // 3. 裸网址自动识别（http:// / https://）：自动上强调色并可点击，安全剥离末尾标点
-    safe = safe.replace(/(https?:\/\/[^\s<>"'\u3000\uFF00-\uFFEF\u4E00-\u9FFF]+)/g, (rawUrl) => {
+    safe = safe.replace(/(https?:\/\/[^\s<>"'\u0000\u3000\uFF00-\uFFEF\u4E00-\u9FFF]+)/g, (rawUrl) => {
       let url = rawUrl;
       let trail = '';
       while (url.length > 8 && /[.,;:!?)]$/.test(url)) {
@@ -67,11 +70,15 @@
         url = url.slice(0, -1);
       }
       const idx = links.length;
-      links.push(`<a class="md-link" href="${escapeAttr(url)}" target="_blank" rel="noopener noreferrer">${url}</a>`);
+      const safeUrl = escapeAttr(url);
+      links.push(`<a class="md-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${safeUrl}</a>`);
       return `\u0000LINK${idx}\u0000${trail}`;
     });
 
-    // 4. 加粗与斜体
+    // 4. 统一转义剩余普通文本（占位符不含 HTML 特殊字符，不受影响）
+    safe = escapeHtml(safe);
+
+    // 5. 加粗与斜体
     safe = safe.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     safe = safe.replace(/(^|[^\w*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
 
@@ -99,12 +106,47 @@
   }
 
   function parseTableCells(line) {
-    return line
-      .trim()
-      .replace(/^\|/, '')
-      .replace(/\|$/, '')
-      .split('|')
-      .map((c) => c.trim());
+    let s = String(line == null ? '' : line).trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|')) {
+      let bs = 0;
+      for (let k = s.length - 2; k >= 0 && s[k] === '\\'; k--) bs += 1;
+      if (bs % 2 === 0) s = s.slice(0, -1);
+    }
+    const cells = [];
+    let cur = '';
+    let codeTicks = 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (codeTicks === 0 && ch === '\\' && i + 1 < s.length && s[i + 1] === '|') {
+        cur += '|';
+        i += 1;
+        continue;
+      }
+      if (ch === '`') {
+        let n = 1;
+        while (i + n < s.length && s[i + n] === '`') n += 1;
+        const ticks = s.slice(i, i + n);
+        if (codeTicks === 0) {
+          if (s.indexOf(ticks, i + n) !== -1) {
+            codeTicks = n;
+          }
+        } else if (n === codeTicks) {
+          codeTicks = 0;
+        }
+        cur += ticks;
+        i += n - 1;
+        continue;
+      }
+      if (codeTicks === 0 && ch === '|') {
+        cells.push(cur.trim());
+        cur = '';
+        continue;
+      }
+      cur += ch;
+    }
+    cells.push(cur.trim());
+    return cells;
   }
 
   function isTableDivider(line) {
@@ -115,7 +157,7 @@
   }
 
   function renderTextLines(chunk) {
-    const lines = chunk.split('\n');
+    const lines = String(chunk == null ? '' : chunk).replace(/\r\n?/g, '\n').split('\n');
     let out = '';
     let listTag = '';
 
@@ -194,19 +236,20 @@
   }
 
   function renderMarkdown(md, msgIdx, codeOut, isStreaming = false) {
-    const fence = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
+    const text = String(md == null ? '' : md).replace(/\r\n?/g, '\n');
+    const fence = /```([a-zA-Z0-9_+#.-]*)[ \t]*\n([\s\S]*?)```/g;
     let html = '';
     let pos = 0;
     let m;
-    while ((m = fence.exec(md)) !== null) {
-      if (m.index > pos) html += renderTextLines(md.slice(pos, m.index));
+    while ((m = fence.exec(text)) !== null) {
+      if (m.index > pos) html += renderTextLines(text.slice(pos, m.index));
       const raw = m[2].replace(/\n$/, '');
       html += buildCodeCardHtml(m[1], raw, msgIdx, codeOut);
       pos = fence.lastIndex;
     }
-    if (pos < md.length) {
-      const tail = md.slice(pos);
-      const openFence = isStreaming ? tail.match(/```([a-zA-Z0-9_+-]*)\n([\s\S]*)$/) : null;
+    if (pos < text.length) {
+      const tail = text.slice(pos);
+      const openFence = isStreaming ? tail.match(/```([a-zA-Z0-9_+#.-]*)[ \t]*\n([\s\S]*)$/) : null;
       if (openFence) {
         const before = tail.slice(0, openFence.index);
         if (before) html += renderTextLines(before);

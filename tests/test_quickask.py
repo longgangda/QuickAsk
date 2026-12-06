@@ -1761,7 +1761,9 @@ class TestQuickAskSuite(unittest.TestCase):
 
         anchor = QPoint(200, 200)
         controller._on_region_action_captured("pin", "shot.png", anchor)
-        fake_pin_mgr.create_pin_from_path.assert_called_once_with("shot.png", anchor=anchor)
+        fake_pin_mgr.create_pin_from_path.assert_called_once()
+        self.assertEqual(fake_pin_mgr.create_pin_from_path.call_args.args, ("shot.png",))
+        self.assertEqual(fake_pin_mgr.create_pin_from_path.call_args.kwargs["anchor"], anchor)
 
         controller._on_region_action_captured("board", "shot2.png", anchor)
         fake_board.open_board.assert_called_once()
@@ -1770,6 +1772,563 @@ class TestQuickAskSuite(unittest.TestCase):
         controller._on_region_action_captured("ask", "shot3.png", anchor)
         controller.popup.open_with_context.assert_called_once()
         qt_app.processEvents()
+
+    def test_refboard_tight_pack_quarter_screen_dock_and_mouse_gestures(self):
+        from PyQt5.QtCore import QEvent, QPoint, Qt
+        from PyQt5.QtGui import QColor, QMouseEvent, QPixmap
+        from PyQt5.QtWidgets import QApplication, QGraphicsView
+        import refboard_store
+        import refboard_window
+
+        qt_app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg_path = root / "config.json"
+
+            # 1. 预写入一个带旧版 920x620 几何尺寸的自动存档，验证强制套用 1/4 屏大小
+            p1 = root / "a.png"
+            p2 = root / "b.png"
+            for fp, col, size in ((p1, "#2563EB", (300, 180)), (p2, "#10B981", (300, 180))):
+                pix = QPixmap(*size)
+                pix.fill(QColor(col))
+                self.assertTrue(pix.save(str(fp), "PNG"))
+
+            autosave = refboard_store.resolve_autosave_path(cfg_path)
+            legacy_doc = refboard_store.RefBoardDocument(
+                window_geometry=(50, 50, 920, 620),
+                items=[
+                    refboard_store.RefImageItem("i1", "images/i1.png", 0.0, 0.0, 1.0, 0.0, False, False, 1.0, 300, 180),
+                    refboard_store.RefImageItem("i2", "images/i2.png", 400.0, 0.0, 1.0, 0.0, False, False, 2.0, 300, 180),
+                ],
+            )
+            refboard_store.save_qref(autosave, legacy_doc, {"images/i1.png": p1.read_bytes(), "images/i2.png": p2.read_bytes()})
+
+            expected_q = refboard_window.compute_quarter_screen_rect()
+            board = refboard_window.RefBoardWindow(cfg_path, lang="zh", is_light=False)
+            self.assertEqual(board.size(), expected_q.size())
+            # FullViewportUpdate + NoDrag 彻底杜绝蓝灰条纹残影
+            self.assertEqual(board.view.viewportUpdateMode(), QGraphicsView.FullViewportUpdate)
+            self.assertEqual(board.view.dragMode(), QGraphicsView.NoDrag)
+
+            # 空画板时悬浮胶囊默认可见
+            board.show()
+            qt_app.processEvents()
+            self.assertTrue(board.dock_visible)
+
+            # 加载旧存档：强制保持 1/4 屏，不回退到旧版 920x620，且有图后悬浮胶囊自动隐藏
+            board.ensure_autosave_loaded()
+            qt_app.processEvents()
+            self.assertEqual(board.item_count, 2)
+            self.assertEqual(board.size(), expected_q.size())
+            self.assertFalse(board.dock_visible)
+
+            # Tab 固定悬浮胶囊 & 即时按钮提示瞬切
+            board.set_dock_pinned(True, show_toast=False)
+            qt_app.processEvents()
+            self.assertTrue(board.dock_visible)
+            board.dock.show_tooltip_for("pack", instant=True)
+            self.assertTrue(board.dock.tip_widget.isVisible())
+            self.assertEqual(board.dock.tip_widget.current_text, "智能排版")
+            self.assertEqual(board.dock.tip_widget.current_shortcut, "G")
+            board.dock.show_tooltip_for("fit", instant=True)
+            self.assertEqual(board.dock.tip_widget.current_text, "适应窗口")
+            self.assertEqual(board.dock.tip_widget.current_shortcut, "F")
+            board.dock.hide_tooltip()
+            board.set_dock_pinned(False, show_toast=False)
+            self.assertFalse(board.dock_visible)
+
+            # 2. 即使在缩小画布下，pack_grid 仍严格按图片真实边缘紧致 10px 排布（不含旋转柄 pad）
+            board.view.set_zoom(0.4)
+            board.pack_grid(show_toast=False)
+            r1, r2 = [it.image_scene_rect() for it in board.all_image_items()]
+            gap_x = max(r1.left() - r2.right(), r2.left() - r1.right())
+            gap_y = max(r1.top() - r2.bottom(), r2.top() - r1.bottom())
+            actual_gap = max(gap_x, gap_y)
+            self.assertAlmostEqual(actual_gap, refboard_window.DEFAULT_PACK_SPACING, delta=0.6)
+
+            # 3. 鼠标手势验证：左键拖空白平移画布、右键拖移窗、Shift+左键自绘框选多图
+            board.view.set_zoom(1.0)
+            board.view.centerOn(2000.0, 2000.0)  # 移到确定空白处
+            qt_app.processEvents()
+            sb_x0 = board.view.horizontalScrollBar().value()
+            p_start = QPoint(80, 80)
+            p_end = QPoint(140, 120)
+            board.view.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, p_start, board.view.mapToGlobal(p_start), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+            board.view.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, p_end, board.view.mapToGlobal(p_end), Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+            board.view.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, p_end, board.view.mapToGlobal(p_end), Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+            self.assertNotEqual(board.view.horizontalScrollBar().value(), sb_x0)
+
+            # 右键拖动移动整个画板窗口
+            win_pos0 = board.pos()
+            g0 = QPoint(300, 300)
+            g1 = QPoint(350, 330)
+            board.view.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, p_start, g0, Qt.RightButton, Qt.RightButton, Qt.NoModifier))
+            board.view.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, p_end, g1, Qt.NoButton, Qt.RightButton, Qt.NoModifier))
+            board.view.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, p_end, g1, Qt.RightButton, Qt.NoButton, Qt.NoModifier))
+            self.assertEqual(board.pos(), win_pos0 + QPoint(50, 30))
+
+            # Shift+左键框选选中两张图
+            board.fit_view()
+            board.scene.clearSelection()
+            qt_app.processEvents()
+            vp = board.view.viewport().rect()
+            b0 = QPoint(10, 10)
+            b1 = QPoint(vp.width() - 10, vp.height() - 10)
+            board.view.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, b0, board.view.mapToGlobal(b0), Qt.LeftButton, Qt.LeftButton, Qt.ShiftModifier))
+            self.assertTrue(board.view.is_box_selecting)
+            board.view.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, b1, board.view.mapToGlobal(b1), Qt.NoButton, Qt.LeftButton, Qt.ShiftModifier))
+            board.view.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, b1, board.view.mapToGlobal(b1), Qt.LeftButton, Qt.NoButton, Qt.ShiftModifier))
+            self.assertFalse(board.view.is_box_selecting)
+            self.assertEqual(len(board.selected_image_items()), 2)
+
+            board.close()
+            qt_app.processEvents()
+
+    def test_pin_smooth_scaling_hidpi_rotate_small_capsule_and_refboard_pro_ux(self):
+        from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+        from PyQt5.QtGui import QColor, QKeyEvent, QMouseEvent, QPixmap
+        from PyQt5.QtWidgets import QApplication
+        import capture
+        import pin_window
+        import refboard_window
+
+        qt_app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+
+            # 1. 单图贴屏：高 DPI 1:1 尺寸校准 + 光标原子缩放 + 双阶段缓存 + 旋转/镜像 + 小图降级 2 键浮岛
+            pix_hi = QPixmap(600, 450)
+            pix_hi.fill(QColor("#1D4ED8"))
+            pin = pin_window.PinnedImageWindow(pix_hi, source_dpr=1.5, lang="zh")
+            self.assertEqual(pin._image_rect().size().toSize().width(), 400)
+            self.assertEqual(pin._image_rect().size().toSize().height(), 300)
+
+            # 双阶段快速缩放 + 停稳高清缓存
+            pin.set_scale(1.25, show_hud=False, fast_preview=True)
+            self.assertTrue(pin._fast_scaling)
+            pin._settle_sharp_render()
+            self.assertFalse(pin._fast_scaling)
+            cached = pin._get_sharp_cached_pixmap(pin._image_rect())
+            self.assertFalse(cached.isNull())
+            self.assertIs(pin._get_sharp_cached_pixmap(pin._image_rect()), cached)
+
+            # 旋转 90° 宽高互换 + 镜像
+            w_before, h_before = pin._base_w, pin._base_h
+            pin.rotate_cw(90, show_hud=False)
+            self.assertEqual(pin.rotation_deg, 90)
+            self.assertAlmostEqual(pin._base_w, h_before, delta=1.0)
+            self.assertAlmostEqual(pin._base_h, w_before, delta=1.0)
+            pin.toggle_flip_h(show_hud=False)
+            pin.toggle_flip_v(show_hud=False)
+
+            # 缩到窄图（~90px）时右上角浮岛降级为 问AI + 关闭 2 键而不是消失
+            pin.set_scale(0.28, show_hud=False)
+            cap_rect, cap_btns = pin._overlay_capsule_and_buttons()
+            self.assertFalse(cap_rect.isNull())
+            self.assertEqual([k for k, _ in cap_btns], ["ask", "close"])
+            pin.close()
+
+            # 2. 画板增强：撤销/重做 + 双击聚焦/复原 + 方向键微调 + Ctrl+滚轮缩单图 + 旋转所见即所得导出
+            cfg = root / "config.json"
+            board = refboard_window.RefBoardWindow(cfg, lang="zh", is_light=False)
+            board.show()
+            p1 = QPixmap(240, 160)
+            p1.fill(QColor("#2563EB"))
+            p2 = QPixmap(200, 160)
+            p2.fill(QColor("#10B981"))
+
+            it1 = board.add_image_from_pixmap(p1, scene_pos=QPointF(0.0, 0.0))
+            it2 = board.add_image_from_pixmap(p2, scene_pos=QPointF(300.0, 0.0))
+            assert it1 is not None and it2 is not None
+            self.assertEqual(board.item_count, 2)
+
+            # 删图 -> Ctrl+Z 撤销恢复 -> Ctrl+Y 重做再删除 -> 再撤销保留 2 张
+            board.scene.clearSelection()
+            it2.setSelected(True)
+            self.assertEqual(board.delete_selected(), 1)
+            self.assertEqual(board.item_count, 1)
+            self.assertTrue(board.undo(show_toast=False))
+            self.assertEqual(board.item_count, 2)
+            self.assertTrue(board.redo(show_toast=False))
+            self.assertEqual(board.item_count, 1)
+            self.assertTrue(board.undo(show_toast=False))
+            self.assertEqual(board.item_count, 2)
+
+            # 方向键微调（4px 与 Shift 20px）与 Ctrl+滚轮缩放选中图
+            it_target = board.all_image_items()[0]
+            board.scene.clearSelection()
+            it_target.setSelected(True)
+            pos0 = QPointF(it_target.pos())
+            board.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Right, Qt.NoModifier))
+            self.assertAlmostEqual(it_target.pos().x(), pos0.x() + 4.0, places=2)
+            board.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Down, Qt.ShiftModifier))
+            self.assertAlmostEqual(it_target.pos().y(), pos0.y() + 20.0, places=2)
+
+            sc0 = it_target.scale_factor
+            board._on_ctrl_wheel_scale(1.2)
+            self.assertAlmostEqual(it_target.scale_factor, sc0 * 1.2, places=3)
+
+            # 双击单图聚焦放大，再双击恢复原视野
+            board.fit_view()
+            zoom_before = board.view.zoom_factor
+            board._on_canvas_double_clicked(it_target)
+            self.assertNotEqual(board._focused_item_id, "")
+            self.assertGreater(board.view.zoom_factor, zoom_before * 1.05)
+            board._on_canvas_double_clicked(it_target)
+            self.assertEqual(board._focused_item_id, "")
+            self.assertAlmostEqual(board.view.zoom_factor, zoom_before, delta=0.05)
+
+            # 旋转 90° 后 rendered_pixmap() 正确保留旋转后尺寸
+            it_target.rotate_by(90.0)
+            rendered = it_target.rendered_pixmap()
+            self.assertEqual(rendered.width(), it_target.natural_size[1])
+            self.assertEqual(rendered.height(), it_target.natural_size[0])
+            board.close()
+
+            # 3. 截屏框选器：8 方向拉边微调 + default_action="board" 回车直入画板
+            overlay = capture.RegionCaptureOverlay(root / "shots", lang="zh")
+            overlay._full_pixmap = QPixmap(800, 600)
+            overlay._full_pixmap.fill(QColor("#111827"))
+            overlay._screen_geo = QRect(0, 0, 800, 600)
+            overlay.resize(800, 600)
+            overlay._default_action = "board"
+            overlay._origin = QPoint(100, 100)
+            overlay._current = QPoint(300, 260)
+            overlay._selection_locked = True
+            overlay._layout_toolbar(overlay._selection_rect())
+
+            self.assertEqual(overlay._detect_selection_edge(QPoint(300, 180), overlay._selection_rect()), "r")
+            self.assertEqual(overlay._detect_selection_edge(QPoint(300, 260), overlay._selection_rect()), "br")
+            # 模拟拉右边向右扩 40px
+            overlay.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, QPoint(300, 180), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+            overlay.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, QPoint(340, 180), Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+            overlay.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, QPoint(340, 180), Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+            self.assertEqual(overlay._selection_rect().right(), 340)
+
+            got_actions = []
+            overlay.captured_action.connect(lambda act, p, _pt: got_actions.append((act, p)))
+            overlay.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Return, Qt.NoModifier))
+            self.assertEqual(len(got_actions), 1)
+            self.assertEqual(got_actions[0][0], "board")
+            qt_app.processEvents()
+
+    def test_refboard_arrow_key_nudge_with_focused_view_does_not_scroll_canvas(self):
+        from PyQt5.QtCore import QPointF, Qt
+        from PyQt5.QtGui import QColor, QPixmap
+        from PyQt5.QtTest import QTest
+        from PyQt5.QtWidgets import QApplication
+        import refboard_window
+
+        qt_app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            board = refboard_window.RefBoardWindow(Path(td) / "config.json", lang="zh", is_light=False)
+            board.open_board()
+            p1 = QPixmap(220, 140)
+            p1.fill(QColor("#2563EB"))
+            p2 = QPixmap(180, 140)
+            p2.fill(QColor("#10B981"))
+            it1 = board.add_image_from_pixmap(p1, scene_pos=QPointF(-120.0, 0.0))
+            it2 = board.add_image_from_pixmap(p2, scene_pos=QPointF(220.0, 0.0))
+            assert it1 is not None and it2 is not None
+            qt_app.processEvents()
+
+            # 真实鼠标点击选中 it1，使焦点落在 RefBoardView（QGraphicsView）上
+            it1_vp = board.view.mapFromScene(it1.image_scene_rect().center())
+            QTest.mouseClick(board.view.viewport(), Qt.LeftButton, Qt.NoModifier, it1_vp)
+            board.view.setFocus()
+            qt_app.processEvents()
+            self.assertTrue(it1.isSelected())
+            self.assertFalse(it2.isSelected())
+
+            p1_0 = QPointF(it1.pos())
+            p2_0 = QPointF(it2.pos())
+            sb0 = (board.view.horizontalScrollBar().value(), board.view.verticalScrollBar().value())
+            center0 = board.view.mapToScene(board.view.viewport().rect().center())
+
+            # 按左方向键：仅选中图向左移 4px，画布滚动条与未选中图绝对不动
+            QTest.keyClick(board.view, Qt.Key_Left)
+            qt_app.processEvents()
+            self.assertAlmostEqual(it1.pos().x(), p1_0.x() - 4.0, places=2)
+            self.assertAlmostEqual(it1.pos().y(), p1_0.y(), places=2)
+            self.assertEqual(it2.pos(), p2_0)
+            self.assertEqual((board.view.horizontalScrollBar().value(), board.view.verticalScrollBar().value()), sb0)
+            center1 = board.view.mapToScene(board.view.viewport().rect().center())
+            self.assertAlmostEqual(center1.x(), center0.x(), places=2)
+            self.assertAlmostEqual(center1.y(), center0.y(), places=2)
+
+            # 按右方向键：向右移 4px 回到原点；Shift+上/下：各移 20px
+            QTest.keyClick(board.view, Qt.Key_Right)
+            QTest.keyClick(board.view, Qt.Key_Up, Qt.ShiftModifier)
+            qt_app.processEvents()
+            self.assertAlmostEqual(it1.pos().x(), p1_0.x(), places=2)
+            self.assertAlmostEqual(it1.pos().y(), p1_0.y() - 20.0, places=2)
+            self.assertEqual((board.view.horizontalScrollBar().value(), board.view.verticalScrollBar().value()), sb0)
+
+            QTest.keyClick(board.view, Qt.Key_Down, Qt.ShiftModifier)
+            qt_app.processEvents()
+            self.assertAlmostEqual(it1.pos().y(), p1_0.y(), places=2)
+
+            # 旋转 90° 并镜像后按左方向键仍严格向左移（不受局部变换干扰）
+            it1.rotate_by(90.0)
+            it1.toggle_flip_x()
+            QTest.keyClick(board.view, Qt.Key_Left, Qt.ShiftModifier)
+            qt_app.processEvents()
+            self.assertAlmostEqual(it1.pos().x(), p1_0.x() - 20.0, places=2)
+            self.assertEqual((board.view.horizontalScrollBar().value(), board.view.verticalScrollBar().value()), sb0)
+
+            # 多选两张图同时微调
+            it2.setSelected(True)
+            p1_m = QPointF(it1.pos())
+            p2_m = QPointF(it2.pos())
+            QTest.keyClick(board.view, Qt.Key_Right)
+            qt_app.processEvents()
+            self.assertAlmostEqual(it1.pos().x(), p1_m.x() + 4.0, places=2)
+            self.assertAlmostEqual(it2.pos().x(), p2_m.x() + 4.0, places=2)
+            self.assertEqual((board.view.horizontalScrollBar().value(), board.view.verticalScrollBar().value()), sb0)
+
+            # 无选中图时按方向键/翻页键也不允许隐藏滚动条移动画布
+            board.scene.clearSelection()
+            p1_u = QPointF(it1.pos())
+            for k in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_PageUp, Qt.Key_PageDown):
+                QTest.keyClick(board.view, k)
+            qt_app.processEvents()
+            self.assertEqual(it1.pos(), p1_u)
+            self.assertEqual((board.view.horizontalScrollBar().value(), board.view.verticalScrollBar().value()), sb0)
+
+            # 长按方向键（35 次 AutoRepeat）合并为 1 步撤销历史，既不冲爆 30 步撤销栈也不丢失先前删除记录
+            from PyQt5.QtCore import QEvent
+            from PyQt5.QtGui import QKeyEvent
+
+            board.scene.clearSelection()
+            it2.setSelected(True)
+            self.assertEqual(board.delete_selected(), 1)
+            self.assertEqual(board.item_count, 1)
+            it_left = board.all_image_items()[0]
+            it_left.setSelected(True)
+            x_before_hold = it_left.pos().x()
+            undo_depth_before = len(board._undo_stack)
+            for idx in range(35):
+                ev = QKeyEvent(QEvent.KeyPress, Qt.Key_Right, Qt.NoModifier, "", idx > 0)
+                QApplication.sendEvent(board.view, ev)
+            qt_app.processEvents()
+            self.assertAlmostEqual(it_left.pos().x(), x_before_hold + 35 * 4.0, places=2)
+            self.assertEqual(len(board._undo_stack), undo_depth_before + 1)
+            self.assertEqual((board.view.horizontalScrollBar().value(), board.view.verticalScrollBar().value()), sb0)
+
+            # 1 次撤销回到长按起点，第 2 次撤销完整恢复之前删掉的 it2
+            self.assertTrue(board.undo(show_toast=False))
+            it_restored = board.all_image_items()[0]
+            self.assertAlmostEqual(it_restored.pos().x(), x_before_hold, places=2)
+            self.assertTrue(board.undo(show_toast=False))
+            self.assertEqual(board.item_count, 2)
+
+            board.close()
+            qt_app.processEvents()
+
+    def test_topmost_refboard_and_pin_ask_ai_raises_popup_above_both(self):
+        import ctypes
+        import os
+        from PyQt5.QtCore import QPoint, QPointF, Qt
+        from PyQt5.QtGui import QColor, QPixmap
+        from PyQt5.QtTest import QTest
+        from PyQt5.QtWidgets import QApplication
+        import pin_window
+        import refboard_window
+
+        qt_app = QApplication.instance() or QApplication([])
+
+        def _win_z_ranks(*hwnds: int):
+            u = ctypes.WinDLL("user32", use_last_error=True)
+            u.GetTopWindow.argtypes = [ctypes.c_void_p]
+            u.GetTopWindow.restype = ctypes.c_void_p
+            u.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            u.GetWindow.restype = ctypes.c_void_p
+            res = {h: -1 for h in hwnds}
+            cur = u.GetTopWindow(None)
+            idx = 0
+            while cur:
+                v = int(cur)
+                if v in res:
+                    res[v] = idx
+                cur = u.GetWindow(cur, 2)
+                idx += 1
+            return [res[h] for h in hwnds]
+
+        def _win_is_topmost(hwnd: int) -> bool:
+            u = ctypes.WinDLL("user32", use_last_error=True)
+            getter = getattr(u, "GetWindowLongPtrW", u.GetWindowLongW)
+            getter.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            getter.restype = ctypes.c_ssize_t
+            return bool(getter(ctypes.c_void_p(hwnd), -20) & 0x00000008)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg_path = root / "config.json"
+            cfg = {
+                "ui": {"theme": "dark", "pinned": False, "lang": "zh", "width_ratio": 0.4, "height_ratio": 0.4},
+                "capture": {"screenshot_dir": str(root)},
+                "hotkeys": {},
+            }
+            popup = ui_popup.QuickAskPopup(cfg, config_path=cfg_path)
+            board = refboard_window.RefBoardWindow(cfg_path, lang="zh", is_light=False)
+            board.open_board()
+            p1 = QPixmap(220, 140)
+            p1.fill(QColor("#2563EB"))
+            p2 = QPixmap(200, 140)
+            p2.fill(QColor("#10B981"))
+            it1 = board.add_image_from_pixmap(p1, scene_pos=QPointF(0.0, 0.0))
+            assert it1 is not None
+
+            mgr = pin_window.PinManager(lang="zh", is_light=False)
+            pin_win = mgr.create_pin_from_pixmap(p2, anchor=QPoint(320, 240), show=True)
+            assert pin_win is not None
+            qt_app.processEvents()
+
+            ctrl = qa_app.QuickAskApp.__new__(qa_app.QuickAskApp)
+            ctrl._lang = "zh"
+            ctrl.popup = popup
+            ctrl._refboard = board
+            ctrl._pin_manager = mgr
+            ctrl._last_source_label = "桌面"
+            ctrl._capture_return_to_popup = False
+            ctrl._capture_append_mode = False
+            ctrl._capture_return_to_board = False
+            popup.set_topmost_ref_checker(ctrl._has_visible_topmost_ref_window)
+            board.ask_ai_requested.connect(ctrl._on_ref_ask_ai)
+            mgr.ask_ai_requested.connect(ctrl._on_ref_ask_ai)
+
+            try:
+                # 1. 从置顶画板右键菜单点击“发给 QuickAsk 提问”，默认非置顶聊天窗也必须压过置顶画板和置顶贴屏
+                menu = board.build_context_menu(it1)
+                menu.popup_at(board.mapToGlobal(QPoint(180, 180)))
+                qt_app.processEvents()
+                ask_row_pt = menu._row_rects[0].center().toPoint()
+                QTest.mouseClick(menu, Qt.LeftButton, Qt.NoModifier, ask_row_pt)
+                qt_app.processEvents()
+                QTest.qWait(40)
+
+                self.assertTrue(popup.isVisible())
+                self.assertFalse(popup._pinned)
+                self.assertTrue(popup.is_temporarily_topmost)
+                hp, hb, hpin = int(popup.winId()), int(board.winId()), int(pin_win.winId())
+                if os.name == "nt":
+                    rp, rb, rpin = _win_z_ranks(hp, hb, hpin)
+                    self.assertGreaterEqual(rp, 0)
+                    self.assertLess(rp, rb)
+                    self.assertLess(rp, rpin)
+                    self.assertTrue(_win_is_topmost(hp))
+
+                # 2. 隐藏聊天窗后自动清除临时置顶，不残留 WS_EX_TOPMOST
+                popup.hide()
+                qt_app.processEvents()
+                self.assertFalse(popup.is_temporarily_topmost)
+                if os.name == "nt":
+                    self.assertFalse(_win_is_topmost(hp))
+
+                # 3. 单图贴屏悬停浮岛“问 AI”按钮：拖出按钮松手不误触发；按钮内点击触发且聊天窗置前
+                pin_win._hovered = True
+                _cap, btns = pin_win._overlay_capsule_and_buttons()
+                ask_rect = dict(btns)["ask"]
+                QTest.mousePress(pin_win, Qt.LeftButton, Qt.NoModifier, ask_rect.center().toPoint())
+                QTest.mouseRelease(pin_win, Qt.LeftButton, Qt.NoModifier, QPoint(2, 2))
+                qt_app.processEvents()
+                self.assertFalse(popup.isVisible())
+
+                QTest.mouseClick(pin_win, Qt.LeftButton, Qt.NoModifier, ask_rect.center().toPoint())
+                qt_app.processEvents()
+                QTest.qWait(40)
+                self.assertTrue(popup.isVisible())
+                self.assertTrue(popup.is_temporarily_topmost)
+                if os.name == "nt":
+                    rp, rb, rpin = _win_z_ranks(hp, hb, hpin)
+                    self.assertLess(rp, rpin)
+                    self.assertLess(rp, rb)
+
+                # 4. 保护期结束后主动切回画板激活，聊天窗自动解除临时置顶不霸占顶层
+                popup._temp_topmost_guard_until = 0.0
+                board.raise_()
+                board.activateWindow()
+                qt_app.processEvents()
+                QTest.qWait(40)
+                self.assertFalse(popup.is_temporarily_topmost)
+                if os.name == "nt":
+                    self.assertFalse(_win_is_topmost(hp))
+
+                # 5. 护航期内（80ms）快速切回画板，护航期满后自动复核并解除临时置顶，不永久粘死顶层
+                popup.hide()
+                qt_app.processEvents()
+                board.send_selected_to_ai()
+                QTest.qWait(70)
+                board.raise_()
+                board.activateWindow()
+                qt_app.processEvents()
+                QTest.qWait(430)
+                self.assertFalse(popup.is_temporarily_topmost)
+                if os.name == "nt":
+                    self.assertFalse(_win_is_topmost(hp))
+
+                # 6. 临时置顶态下打开大图预览弹窗（非模态/模态）不会误清临时置顶，且预览窗压在置顶画板之上
+                shot_fp = root / "preview_shot.png"
+                self.assertTrue(p1.save(str(shot_fp), "PNG"))
+                board.send_selected_to_ai()
+                QTest.qWait(400)
+                dlg = ui_popup.ImagePreviewDialog(str(shot_fp), popup)
+                dlg.show()
+                dlg.activateWindow()
+                qt_app.processEvents()
+                QTest.qWait(80)
+                self.assertTrue(popup.is_temporarily_topmost)
+                if os.name == "nt":
+                    hd = int(dlg.winId())
+                    self.assertTrue(_win_is_topmost(hp))
+                    self.assertTrue(_win_is_topmost(hd))
+                    rd, rp, rb = _win_z_ranks(hd, hp, hb)
+                    self.assertLess(rd, rb)
+                    self.assertLess(rp, rb)
+                dlg.close()
+                qt_app.processEvents()
+                QTest.qWait(60)
+                self.assertTrue(popup.is_temporarily_topmost)
+
+                # 7. 存在置顶画板/贴屏时，截屏问 AI、取消截屏恢复、打开设置、托盘呼出也自动压过置顶窗口
+                popup.hide()
+                qt_app.processEvents()
+                ctrl._on_region_captured(str(shot_fp), QPoint(300, 300))
+                QTest.qWait(60)
+                self.assertTrue(popup.is_temporarily_topmost)
+                if os.name == "nt":
+                    rp, rb, rpin = _win_z_ranks(hp, hb, hpin)
+                    self.assertLess(rp, rb)
+                    self.assertLess(rp, rpin)
+
+                popup.hide()
+                qt_app.processEvents()
+                popup.open_settings("general")
+                QTest.qWait(60)
+                self.assertTrue(popup.is_temporarily_topmost)
+                if os.name == "nt":
+                    rp, rb, rpin = _win_z_ranks(hp, hb, hpin)
+                    self.assertLess(rp, rb)
+                    self.assertLess(rp, rpin)
+
+                # 8. 已手动置顶的聊天窗被置顶画板盖住后，再从画板发图也能抬到画板最前（验证 64 位 SetWindowPos 修复）
+                popup.set_pinned(True)
+                qt_app.processEvents()
+                board.raise_()
+                board.activateWindow()
+                qt_app.processEvents()
+                QTest.qWait(30)
+                board.send_selected_to_ai()
+                qt_app.processEvents()
+                QTest.qWait(40)
+                if os.name == "nt":
+                    rp, rb = _win_z_ranks(hp, hb)
+                    self.assertLess(rp, rb)
+            finally:
+                mgr.close_all()
+                board.close()
+                popup.close()
+                qt_app.processEvents()
 
 
 if __name__ == "__main__":
