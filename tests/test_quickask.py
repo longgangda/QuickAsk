@@ -1471,6 +1471,306 @@ class TestQuickAskSuite(unittest.TestCase):
             self.assertTrue(controller.popup.emit_tool_undo_result.call_args.args[0]["ok"])
             self.assertFalse((first / "notes.txt").exists())
 
+    def test_refboard_store_roundtrip_security_and_pack_grid(self):
+        import zipfile
+        import refboard_store as rstore
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            auto_path = rstore.resolve_autosave_path(root / "config.json")
+            self.assertEqual(auto_path, root / "refboard" / "autosave.qref")
+
+            # 非法路径必须被拦截
+            for bad in ("../evil.png", "images/../evil.png", "/abs/a.png", "a.png", "images/sub/a.png"):
+                with self.assertRaises(ValueError):
+                    rstore.normalize_asset_name(bad)
+
+            png_bytes = b"\x89PNG\r\n\x1a\n" + b"fake-png-body"
+            jpg_bytes = b"\xff\xd8\xff" + b"fake-jpg-body"
+            self.assertEqual(rstore.detect_image_extension(png_bytes), ".png")
+            self.assertEqual(rstore.detect_image_extension(jpg_bytes), ".jpg")
+
+            doc = rstore.RefBoardDocument(
+                view_center_x=120.5,
+                view_center_y=-40.0,
+                view_zoom=1.25,
+                window_geometry=(100, 120, 960, 640),
+                window_opacity=0.88,
+                always_on_top=True,
+                items=[
+                    rstore.RefImageItem(
+                        item_id="i1",
+                        asset_name="images/i1.png",
+                        x=10,
+                        y=20,
+                        scale=0.75,
+                        rotation=90,
+                        flip_x=True,
+                        z=1.0,
+                        natural_width=400,
+                        natural_height=300,
+                    ),
+                    rstore.RefImageItem(
+                        item_id="i2",
+                        asset_name="images/i2.jpg",
+                        x=350,
+                        y=40,
+                        scale=1.2,
+                        z=2.0,
+                        natural_width=200,
+                        natural_height=200,
+                    ),
+                ],
+            )
+            qref_path = root / "boards" / "demo.qref"
+            rstore.save_qref(
+                qref_path,
+                doc,
+                {"images/i1.png": png_bytes, "images/i2.jpg": jpg_bytes},
+            )
+            loaded, blobs, warnings = rstore.load_qref(qref_path)
+            self.assertEqual(warnings, [])
+            self.assertEqual(len(loaded.items), 2)
+            self.assertEqual(loaded.items[0].rotation, 90.0)
+            self.assertTrue(loaded.items[0].flip_x)
+            self.assertEqual(blobs["images/i1.png"], png_bytes)
+            self.assertEqual(blobs["images/i2.jpg"], jpg_bytes)
+            self.assertAlmostEqual(loaded.view_zoom, 1.25, places=3)
+
+            # 缺失资源项应跳过并给出警告，不崩溃
+            broken_qref = root / "boards" / "partial.qref"
+            with zipfile.ZipFile(broken_qref, "w") as zf:
+                zf.writestr("board.json", json.dumps(doc.to_dict()))
+                zf.writestr("images/i1.png", png_bytes)
+            partial_doc, partial_blobs, partial_warnings = rstore.load_qref(broken_qref)
+            self.assertEqual(len(partial_doc.items), 1)
+            self.assertIn("images/i1.png", partial_blobs)
+            self.assertTrue(any("i2.jpg" in w for w in partial_warnings))
+
+            # 自动网格排版：无重叠且数量对齐
+            sizes = [(300, 200), (180, 260), (240, 180), (420, 220), (160, 160)]
+            coords = rstore.compute_pack_grid_layout(sizes, spacing=20.0, origin=(0.0, 0.0))
+            self.assertEqual(len(coords), len(sizes))
+            rects = [(x, y, x + w, y + h) for (x, y), (w, h) in zip(coords, sizes)]
+            for i in range(len(rects)):
+                for j in range(i + 1, len(rects)):
+                    ax1, ay1, ax2, ay2 = rects[i]
+                    bx1, by1, bx2, by2 = rects[j]
+                    overlap_x = min(ax2, bx2) - max(ax1, bx1)
+                    overlap_y = min(ay2, by2) - max(ay1, by1)
+                    self.assertFalse(overlap_x > 0 and overlap_y > 0)
+
+    def test_capture_toolbar_placement_and_action_dispatch(self):
+        from PyQt5.QtCore import QPoint, QRect
+        from PyQt5.QtGui import QColor, QPixmap
+        from PyQt5.QtWidgets import QApplication
+        import capture
+
+        qt_app = QApplication.instance() or QApplication([])
+        screen = QRect(0, 0, 1280, 720)
+        bar_size = (340, 40)
+
+        # 居中选区：停靠在选区下方
+        bar_mid = capture.compute_capture_toolbar_rect(QRect(300, 200, 400, 220), screen, bar_size)
+        self.assertGreaterEqual(bar_mid.top(), 420)
+        self.assertTrue(screen.contains(bar_mid))
+
+        # 贴底选区：自动翻转到选区上方
+        bar_bot = capture.compute_capture_toolbar_rect(QRect(300, 520, 400, 190), screen, bar_size)
+        self.assertLess(bar_bot.bottom(), 520)
+        self.assertTrue(screen.contains(bar_bot))
+
+        # 全屏选区：内嵌到屏幕安全区内
+        bar_full = capture.compute_capture_toolbar_rect(QRect(0, 0, 1280, 720), screen, bar_size)
+        self.assertTrue(screen.contains(bar_full))
+
+        with tempfile.TemporaryDirectory() as td:
+            overlay = capture.RegionCaptureOverlay(Path(td), lang="zh")
+            overlay.resize(800, 600)
+            pix = QPixmap(800, 600)
+            pix.fill(QColor("#1E293B"))
+            overlay._full_pixmap = pix
+            overlay._screen_geo = QRect(0, 0, 800, 600)
+            overlay._origin = QPoint(100, 100)
+            overlay._current = QPoint(360, 280)
+            overlay._selection_locked = True
+            overlay._layout_toolbar(overlay._selection_rect())
+            self.assertEqual(len(overlay._toolbar_buttons), 5)
+
+            actions = []
+            legacy = []
+            overlay.captured_action.connect(lambda act, p, _pt: actions.append((act, p)))
+            overlay.captured.connect(lambda p, _pt: legacy.append(p))
+
+            overlay._commit_action("pin")
+            self.assertEqual(len(actions), 1)
+            self.assertEqual(actions[0][0], "pin")
+            self.assertTrue(Path(actions[0][1]).is_file())
+            self.assertEqual(legacy, [])
+
+            # ask 动作同时触发新旧信号
+            overlay._origin = QPoint(120, 120)
+            overlay._current = QPoint(360, 280)
+            overlay._selection_locked = True
+            overlay._commit_action("ask")
+            self.assertEqual(actions[-1][0], "ask")
+            self.assertEqual(len(legacy), 1)
+            qt_app.processEvents()
+
+    def test_pin_window_scale_opacity_and_signals(self):
+        from PyQt5.QtGui import QColor, QPixmap
+        from PyQt5.QtWidgets import QApplication
+        import pin_window
+
+        qt_app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            img_path = Path(td) / "sample.png"
+            pix = QPixmap(320, 200)
+            pix.fill(QColor("#2563EB"))
+            self.assertTrue(pix.save(str(img_path), "PNG"))
+
+            mgr = pin_window.PinManager(lang="zh", is_light=False)
+            ask_events = []
+            board_events = []
+            mgr.ask_ai_requested.connect(ask_events.append)
+            mgr.send_to_board_requested.connect(board_events.append)
+
+            win = mgr.create_pin_from_path(img_path, show=False)
+            self.assertIsNotNone(win)
+            assert win is not None
+            self.assertEqual(len(mgr.active_windows), 1)
+
+            win.set_scale(1.5, show_hud=False)
+            self.assertAlmostEqual(win.scale_factor, 1.5, places=3)
+            win.set_scale(99.0, show_hud=False)
+            self.assertAlmostEqual(win.scale_factor, pin_window.MAX_SCALE, places=3)
+
+            win.set_pin_opacity(0.6, show_hud=False)
+            self.assertAlmostEqual(win.pin_opacity, 0.6, places=3)
+            win.set_pin_opacity(0.01, show_hud=False)
+            self.assertAlmostEqual(win.pin_opacity, pin_window.MIN_OPACITY, places=3)
+
+            menu = win.build_context_menu()
+            labels = menu.action_labels()
+            self.assertIn("发给 QuickAsk 提问", labels)
+            self.assertIn("收入参考图画板", labels)
+            self.assertIn("透明度", labels)
+
+            win.trigger_ask_ai()
+            self.assertEqual(ask_events, [[str(img_path)]])
+
+            win.trigger_send_to_board()
+            self.assertEqual(board_events, [str(img_path)])
+            qt_app.processEvents()
+            self.assertEqual(len(mgr.active_windows), 0)
+            mgr.close_all()
+
+    def test_refboard_window_operations_qref_autosave_and_ai_bridge(self):
+        from PyQt5.QtGui import QColor, QPixmap
+        from PyQt5.QtWidgets import QApplication
+        import refboard_window
+
+        qt_app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg_path = root / "config.json"
+            p1 = root / "src1.png"
+            p2 = root / "src2.png"
+            for fp, col, size in ((p1, "#1D4ED8", (300, 200)), (p2, "#059669", (220, 260))):
+                pix = QPixmap(*size)
+                pix.fill(QColor(col))
+                self.assertTrue(pix.save(str(fp), "PNG"))
+
+            board = refboard_window.RefBoardWindow(cfg_path, lang="zh", is_light=False)
+            it1 = board.add_image_from_path(p1)
+            it2 = board.add_image_from_path(p2)
+            self.assertIsNotNone(it1)
+            self.assertIsNotNone(it2)
+            assert it1 is not None and it2 is not None
+            self.assertEqual(board.item_count, 2)
+
+            it1.rotate_by(90.0)
+            it1.toggle_flip_x()
+            board.pack_grid(show_toast=False)
+            self.assertAlmostEqual(it1.rotation_deg, 90.0, places=2)
+            self.assertTrue(it1.flip_x)
+
+            # 右键菜单：画布菜单与图元菜单均可构建
+            canvas_menu = board.build_context_menu(None)
+            self.assertIn("置顶画板", canvas_menu.action_labels())
+            item_menu = board.build_context_menu(it1)
+            self.assertIn("发给 QuickAsk 提问", item_menu.action_labels())
+            self.assertIn("弹出为独立贴屏", item_menu.action_labels())
+
+            # 多选发给 AI 提问
+            it1.setSelected(True)
+            it2.setSelected(True)
+            ai_batches = []
+            board.ask_ai_requested.connect(ai_batches.append)
+            exported = board.send_selected_to_ai()
+            self.assertEqual(len(exported), 2)
+            self.assertEqual(len(ai_batches), 1)
+            self.assertTrue(all(Path(p).is_file() for p in exported))
+
+            # 自包含保存 .qref 并删除原始图片后仍能完整恢复
+            qref_file = root / "study.qref"
+            board.save_to_qref(qref_file, show_toast=False)
+            board.flush_autosave()
+            p1.unlink()
+            p2.unlink()
+
+            board2 = refboard_window.RefBoardWindow(cfg_path, lang="zh", is_light=False)
+            board2.ensure_autosave_loaded()
+            self.assertEqual(board2.item_count, 2)
+
+            board3 = refboard_window.RefBoardWindow(root / "other" / "config.json", lang="zh", is_light=False)
+            board3.open_qref_file(qref_file)
+            self.assertEqual(board3.item_count, 2)
+            restored = board3.all_image_items()
+            self.assertTrue(any(abs(it.rotation_deg - 90.0) < 0.1 and it.flip_x for it in restored))
+
+            board.close()
+            board2.close()
+            board3.close()
+            qt_app.processEvents()
+
+    def test_tray_menu_refboard_entry_and_app_capture_dispatch(self):
+        from unittest.mock import Mock
+        from PyQt5.QtCore import QPoint
+        from PyQt5.QtWidgets import QApplication
+        import tray_menu
+
+        qt_app = QApplication.instance() or QApplication([])
+        menu = tray_menu.FluentTrayMenu(lang="zh")
+        self.assertEqual(menu.item_refboard.title, "参考图画板")
+        menu.set_language("en")
+        self.assertEqual(menu.item_refboard.title, "Reference Board")
+        menu.close()
+
+        controller = qa_app.QuickAskApp.__new__(qa_app.QuickAskApp)
+        controller._lang = "zh"
+        controller._last_source_label = "桌面"
+        controller._capture_return_to_popup = False
+        controller._capture_append_mode = False
+        controller._capture_return_to_board = False
+        controller.popup = Mock()
+        fake_pin_mgr = Mock()
+        fake_board = Mock()
+        controller._ensure_pin_manager = Mock(return_value=fake_pin_mgr)
+        controller._ensure_refboard = Mock(return_value=fake_board)
+
+        anchor = QPoint(200, 200)
+        controller._on_region_action_captured("pin", "shot.png", anchor)
+        fake_pin_mgr.create_pin_from_path.assert_called_once_with("shot.png", anchor=anchor)
+
+        controller._on_region_action_captured("board", "shot2.png", anchor)
+        fake_board.open_board.assert_called_once()
+        fake_board.add_image_from_path.assert_called_once_with("shot2.png")
+
+        controller._on_region_action_captured("ask", "shot3.png", anchor)
+        controller.popup.open_with_context.assert_called_once()
+        qt_app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

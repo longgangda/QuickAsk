@@ -368,14 +368,18 @@ class QuickAskApp:
         self._capturing_smart: bool = False
         self._capture_return_to_popup: bool = False
         self._capture_append_mode: bool = False
+        self._capture_return_to_board: bool = False
         self._last_tray_toggle_at: float = 0.0
+        self._pin_manager = None
+        self._refboard = None
 
         raw_shot_dir = str((cfg.get("capture") or {}).get("screenshot_dir") or "~/Pictures/QuickAsk")
         self.screenshot_dir = Path(raw_shot_dir).expanduser()
         self.popup = QuickAskPopup(cfg, config_path=self.config_path)
         self.overlay = RegionCaptureOverlay(self.screenshot_dir, lang=self._lang)
 
-        self.overlay.captured.connect(self._on_region_captured)
+        self.overlay.captured_action.connect(self._on_region_action_captured)
+        self.overlay.copied.connect(self._on_region_copied)
         self.overlay.cancelled.connect(self._on_region_cancelled)
         self.overlay.capture_warning.connect(self.popup.set_status)
         self.popup.recapture_requested.connect(self.trigger_region_capture)
@@ -442,6 +446,7 @@ class QuickAskApp:
             lambda: self.popup.open_settings(pane="general")
         )
         self.tray_menu.region_capture_requested.connect(self.trigger_region_capture)
+        self.tray_menu.open_refboard_requested.connect(self._open_refboard)
         self.tray_menu.open_screenshot_dir_requested.connect(self._open_screenshot_dir)
         self.tray_menu.quit_requested.connect(self.quit)
 
@@ -602,6 +607,103 @@ class QuickAskApp:
             self.qt_app.processEvents()
         self.overlay.start_capture()
 
+    def _is_light_theme(self) -> bool:
+        return (self.cfg.get("ui") or {}).get("theme") == "light"
+
+    def _ensure_pin_manager(self):
+        if self._pin_manager is None:
+            from pin_window import PinManager
+
+            self._pin_manager = PinManager(lang=self._lang, is_light=self._is_light_theme(), parent=self.qt_app)
+            self._pin_manager.ask_ai_requested.connect(self._on_ref_ask_ai)
+            self._pin_manager.send_to_board_requested.connect(self._on_pin_send_to_board)
+        return self._pin_manager
+
+    def _ensure_refboard(self):
+        if self._refboard is None:
+            from refboard_window import RefBoardWindow
+
+            self._refboard = RefBoardWindow(
+                self.config_path,
+                lang=self._lang,
+                is_light=self._is_light_theme(),
+            )
+            self._refboard.setWindowIcon(build_tray_icon())
+            self._refboard.ask_ai_requested.connect(self._on_ref_ask_ai)
+            self._refboard.pop_pin_requested.connect(self._on_board_pop_pin)
+            self._refboard.capture_to_board_requested.connect(self._on_board_capture_requested)
+        return self._refboard
+
+    def _open_refboard(self) -> None:
+        board = self._ensure_refboard()
+        board.open_board()
+
+    def _on_board_capture_requested(self) -> None:
+        board = self._ensure_refboard()
+        self._capture_return_to_board = board.isVisible()
+        if board.isVisible():
+            board.hide()
+            self.qt_app.processEvents()
+        self.trigger_region_capture()
+
+    def _on_pin_send_to_board(self, img_path: str) -> None:
+        board = self._ensure_refboard()
+        board.open_board()
+        board.add_image_from_path(img_path)
+
+    def _on_board_pop_pin(self, img_path: str) -> None:
+        mgr = self._ensure_pin_manager()
+        mgr.create_pin_from_path(img_path, anchor=QCursor.pos())
+
+    def _on_ref_ask_ai(self, image_paths: list) -> None:
+        valid = [str(p) for p in image_paths if p and Path(str(p)).is_file()]
+        if not valid:
+            return
+        from i18n import t
+
+        source = t("board_title", self._lang)
+        self.popup.open_with_context(
+            source_label=source,
+            image_path=valid[0],
+            reset_chat=not self.popup.isVisible(),
+            append_image=self.popup.isVisible(),
+            center_screen=not self.popup.isVisible(),
+        )
+        for extra in valid[1:]:
+            self.popup.open_with_context(
+                source_label=source,
+                image_path=extra,
+                reset_chat=False,
+                append_image=True,
+            )
+
+    def _on_region_action_captured(self, action: str, img_path: str, anchor: QPoint) -> None:
+        restore_board = self._capture_return_to_board
+        self._capture_return_to_board = False
+        if action == "pin":
+            self._capture_return_to_popup = False
+            self._capture_append_mode = False
+            self._ensure_pin_manager().create_pin_from_path(img_path, anchor=anchor)
+            if restore_board and self._refboard is not None:
+                self._refboard.open_board()
+            return
+        if action == "board":
+            self._capture_return_to_popup = False
+            self._capture_append_mode = False
+            board = self._ensure_refboard()
+            board.open_board()
+            board.add_image_from_path(img_path)
+            return
+        self._on_region_captured(img_path, anchor)
+
+    def _on_region_copied(self) -> None:
+        restore_board = self._capture_return_to_board
+        self._capture_return_to_board = False
+        self._capture_return_to_popup = False
+        self._capture_append_mode = False
+        if restore_board and self._refboard is not None:
+            self._refboard.open_board()
+
     def _on_region_captured(self, img_path: str, anchor: QPoint) -> None:
         append_mode = self._capture_append_mode
         self._capture_return_to_popup = False
@@ -616,10 +718,14 @@ class QuickAskApp:
 
     def _on_region_cancelled(self) -> None:
         should_restore = self._capture_return_to_popup
+        restore_board = self._capture_return_to_board
         self._capture_return_to_popup = False
         self._capture_append_mode = False
+        self._capture_return_to_board = False
         if should_restore and not self.popup.isVisible():
             self.popup.bring_to_front_native()
+        if restore_board and self._refboard is not None and not self._refboard.isVisible():
+            self._refboard.open_board()
 
     def _on_send_requested(self, payload: Dict[str, Any]) -> None:
         from i18n import t
@@ -830,6 +936,11 @@ class QuickAskApp:
     def _on_theme_changed(self, theme: str) -> None:
         mode = "light" if theme == "light" else "dark"
         self.cfg.setdefault("ui", {})["theme"] = mode
+        is_light = mode == "light"
+        if self._pin_manager is not None:
+            self._pin_manager.set_theme(is_light)
+        if self._refboard is not None:
+            self._refboard.set_theme(is_light)
         try:
             save_config_atomic(self.config_path, self.cfg)
         except OSError as exc:
@@ -1150,6 +1261,12 @@ class QuickAskApp:
         if hasattr(self, "tray_menu"):
             self.tray_menu.update_hotkeys(norm_s, norm_r)
             self.tray_menu.set_language(self._lang)
+        if self._pin_manager is not None:
+            self._pin_manager.set_language(self._lang)
+            self._pin_manager.set_theme(self._is_light_theme())
+        if self._refboard is not None:
+            self._refboard.set_language(self._lang)
+            self._refboard.set_theme(self._is_light_theme())
         if hasattr(self, "tray"):
             self._update_tray_tooltip()
 
@@ -1351,6 +1468,17 @@ class QuickAskApp:
                 pass
             QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
             self.ipc_server = None
+        if getattr(self, "_refboard", None) is not None:
+            try:
+                self._refboard.flush_autosave()
+                self._refboard.close()
+            except Exception:
+                pass
+        if getattr(self, "_pin_manager", None) is not None:
+            try:
+                self._pin_manager.close_all()
+            except Exception:
+                pass
         if hasattr(self, "tray_menu"):
             self.tray_menu.hide()
         self.tray.hide()

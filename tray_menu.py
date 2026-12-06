@@ -185,6 +185,13 @@ def _draw_linear_icon(painter: QPainter, kind: str, rect: QRectF, color: QColor)
         painter.drawLine(p(8.0, 5.6), p(8.0, 10.4))
         painter.drawLine(p(5.6, 8.0), p(10.4, 8.0))
 
+    elif kind == "board":
+        # 参考图画板：四格拼贴参考图轮廓
+        painter.drawRoundedRect(QRectF(rect.left() + 2.0 * s, rect.top() + 2.3 * s, 5.1 * s, 6.0 * s), 1.3 * s, 1.3 * s)
+        painter.drawRoundedRect(QRectF(rect.left() + 8.9 * s, rect.top() + 2.3 * s, 5.1 * s, 3.9 * s), 1.3 * s, 1.3 * s)
+        painter.drawRoundedRect(QRectF(rect.left() + 2.0 * s, rect.top() + 10.1 * s, 5.1 * s, 3.6 * s), 1.2 * s, 1.2 * s)
+        painter.drawRoundedRect(QRectF(rect.left() + 8.9 * s, rect.top() + 8.0 * s, 5.1 * s, 5.7 * s), 1.3 * s, 1.3 * s)
+
     elif kind == "folder":
         # 打开截图目录：现代圆润线性文件夹轮廓
         path = QPainterPath()
@@ -541,6 +548,7 @@ class FluentTrayMenu(QWidget):
     open_popup_requested = pyqtSignal()
     open_settings_requested = pyqtSignal()
     region_capture_requested = pyqtSignal()
+    open_refboard_requested = pyqtSignal()
     open_screenshot_dir_requested = pyqtSignal()
     quit_requested = pyqtSignal()
 
@@ -609,6 +617,12 @@ class FluentTrayMenu(QWidget):
             shortcut=region_hotkey,
             parent=self,
         )
+        self.item_refboard = _FluentMenuItem(
+            icon_kind="board",
+            title="参考图画板",
+            shortcut="",
+            parent=self,
+        )
         self.item_dir = _FluentMenuItem(
             icon_kind="folder",
             title="打开截图目录",
@@ -626,12 +640,14 @@ class FluentTrayMenu(QWidget):
         self._items: List[_FluentMenuItem] = [
             self.item_open,
             self.item_capture,
+            self.item_refboard,
             self.item_dir,
             self.item_quit,
         ]
 
         self.item_open.clicked.connect(lambda: self._trigger_and_close(self.open_popup_requested))
         self.item_capture.clicked.connect(lambda: self._trigger_and_close(self.region_capture_requested))
+        self.item_refboard.clicked.connect(lambda: self._trigger_and_close(self.open_refboard_requested))
         self.item_dir.clicked.connect(lambda: self._trigger_and_close(self.open_screenshot_dir_requested))
         self.item_quit.clicked.connect(lambda: self._trigger_and_close(self.quit_requested))
 
@@ -640,6 +656,7 @@ class FluentTrayMenu(QWidget):
 
         root.addWidget(self.item_open)
         root.addWidget(self.item_capture)
+        root.addWidget(self.item_refboard)
         root.addWidget(self.item_dir)
         root.addWidget(_HairlineDivider(self))
         root.addWidget(self.item_quit)
@@ -659,6 +676,7 @@ class FluentTrayMenu(QWidget):
         self.header.set_settings_tooltip(t("tray_settings", self._lang))
         self.item_open.set_title(t("tray_open_popup", self._lang))
         self.item_capture.set_title(t("tray_region_capture", self._lang))
+        self.item_refboard.set_title(t("tray_open_refboard", self._lang))
         self.item_dir.set_title(t("tray_open_dir", self._lang))
         self.item_quit.set_title(t("tray_quit", self._lang))
 
