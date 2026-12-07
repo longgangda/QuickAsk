@@ -679,8 +679,9 @@ class TestQuickAskSuite(unittest.TestCase):
 
         # 1. 默认统一落到系统标准用户配置目录；显式 portable.flag 才走程序目录
         with tempfile.TemporaryDirectory() as td:
-            base = Path(td) / "appdir"
-            user_cfg_dir = Path(td) / "appdata" / "QuickAsk"
+            td_root = Path(td).resolve()
+            base = td_root / "appdir"
+            user_cfg_dir = td_root / "appdata" / "QuickAsk"
             base.mkdir(parents=True)
             with patch.object(platform_utils, "get_user_config_dir", return_value=user_cfg_dir):
                 resolved = platform_utils.resolve_default_config_path(base)
@@ -762,7 +763,7 @@ class TestQuickAskSuite(unittest.TestCase):
         if sys.platform != "win32":
             self.skipTest("Windows autostart registry")
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             default_config = root / "default" / "config.json"
             custom_config = root / "project profile" / "custom.json"
             old_default_command = f'"{root / "old" / "QuickAsk.exe"}" --silent'
