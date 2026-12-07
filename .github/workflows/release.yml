@@ -42,7 +42,7 @@ jobs:
           path: dist/QuickAsk-Windows-x64.zip
 
   build-macos:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 

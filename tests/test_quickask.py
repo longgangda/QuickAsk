@@ -327,12 +327,14 @@ class TestQuickAskSuite(unittest.TestCase):
         self.assertNotIn("&key={api_key}", prov_src)
 
     def test_load_or_recover_config_missing_and_corrupt(self):
+        import i18n
+
         with tempfile.TemporaryDirectory() as td:
             missing_path = Path(td) / "config.json"
             cfg, notice = qa_app.load_or_recover_config(missing_path, interactive=False)
             self.assertIsNotNone(cfg)
             self.assertTrue(missing_path.exists())
-            self.assertIn("默认配置文件", notice)
+            self.assertEqual(notice, i18n.t("cfg_created_notice", i18n.detect_system_lang()))
             self.assertEqual(cfg["hotkeys"]["smart_ask"], "Alt+Q")
 
             # 模拟 JSON 语法损坏：自动备份为 .broken 并以默认配置恢复
@@ -393,7 +395,7 @@ class TestQuickAskSuite(unittest.TestCase):
     def test_direct_network_health_score_for_global_users(self):
         from unittest.mock import patch
 
-        with patch.object(providers, "_read_windows_system_proxy", return_value=(False, "")), patch.dict(
+        with patch.object(providers, "_read_system_proxy", return_value=(False, "")), patch.dict(
             "os.environ", {"HTTP_PROXY": "", "HTTPS_PROXY": ""}, clear=False
         ):
             net = providers.evaluate_network_health()
