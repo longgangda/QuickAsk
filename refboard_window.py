@@ -25,8 +25,8 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-from PyQt5.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QPoint, QPointF, QRect, QRectF, Qt, QThread, QTimer, pyqtSignal
-from PyQt5.QtGui import (
+from PyQt6.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QPoint, QPointF, QRect, QRectF, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import (
     QColor,
     QCursor,
     QDragEnterEvent,
@@ -45,9 +45,10 @@ from PyQt5.QtGui import (
     QTransform,
     QWheelEvent,
 )
-from PyQt5.QtWidgets import (
+from PyQt6.QtWidgets import (
     QApplication,
     QFileDialog,
+    QFrame,
     QGraphicsObject,
     QGraphicsScene,
     QGraphicsView,
@@ -213,7 +214,7 @@ def _is_valid_image_bytes(raw: bytes) -> bool:
         return False
     buf = QBuffer()
     buf.setData(QByteArray(raw))
-    buf.open(QIODevice.ReadOnly)
+    buf.open(QIODevice.OpenModeFlag.ReadOnly)
     reader = QImageReader(buf)
     reader.setDecideFormatFromContent(True)
     reader.setAutoTransform(True)
@@ -350,7 +351,7 @@ def compute_quarter_screen_rect(cursor_pos: Optional[QPoint] = None) -> QRect:
 
 def _pixmap_to_png_bytes(pixmap: QPixmap) -> bytes:
     buf = QBuffer()
-    buf.open(QIODevice.WriteOnly)
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
     pixmap.save(buf, "PNG")
     return bytes(buf.data())
 
@@ -361,7 +362,7 @@ def _load_pixmap_with_exif(raw_bytes: bytes) -> QPixmap:
         return QPixmap()
     ba = QByteArray(raw_bytes)
     buf = QBuffer(ba)
-    if buf.open(QIODevice.ReadOnly):
+    if buf.open(QIODevice.OpenModeFlag.ReadOnly):
         try:
             reader = QImageReader(buf)
             reader.setAutoTransform(True)
@@ -382,9 +383,9 @@ def _draw_board_dock_icon(painter: QPainter, kind: str, rect: QRectF, color: QCo
         draw_compact_icon(painter, kind, rect, color)
         return
     painter.save()
-    painter.setRenderHint(QPainter.Antialiasing, True)
-    painter.setPen(QPen(color, 1.35, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    painter.setBrush(Qt.NoBrush)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(QPen(color, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
     s = min(rect.width(), rect.height()) / 13.0
 
     def p(x: float, y: float) -> QPointF:
@@ -455,9 +456,9 @@ class RefPixmapItem(QGraphicsObject):
         self._move_origin = QPointF()
 
         self.setFlags(
-            QGraphicsObject.ItemIsSelectable
-            | QGraphicsObject.ItemIsMovable
-            | QGraphicsObject.ItemSendsGeometryChanges
+            QGraphicsObject.GraphicsItemFlag.ItemIsSelectable
+            | QGraphicsObject.GraphicsItemFlag.ItemIsMovable
+            | QGraphicsObject.GraphicsItemFlag.ItemSendsGeometryChanges
         )
         self.setAcceptHoverEvents(True)
         self._apply_transform()
@@ -481,7 +482,7 @@ class RefPixmapItem(QGraphicsObject):
         sy = -1.0 if self._flip_y else 1.0
         if sx < 0 or sy < 0:
             tr.scale(sx, sy)
-        return self._pixmap.transformed(tr, Qt.SmoothTransformation)
+        return self._pixmap.transformed(tr, Qt.TransformationMode.SmoothTransformation)
 
     @property
     def scale_factor(self) -> float:
@@ -531,7 +532,7 @@ class RefPixmapItem(QGraphicsObject):
         """在切窗、失焦、隐藏或按 Esc 时重置未完成的手柄/移动交互状态。"""
         if self._handle_mode:
             self._handle_mode = ""
-        self.setCursor(Qt.OpenHandCursor)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
 
     def set_item_rotation(self, degrees: float) -> None:
         self._rot = float(degrees) % 360.0
@@ -614,20 +615,20 @@ class RefPixmapItem(QGraphicsObject):
         return path
 
     def paint(self, painter: QPainter, _option: QStyleOptionGraphicsItem, _widget: Optional[QWidget] = None) -> None:
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         img_rect = QRectF(0.0, 0.0, self._w, self._h)
         painter.drawPixmap(img_rect, self._pixmap, QRectF(0.0, 0.0, self._w, self._h))
 
         u = self._inv_local_px()
         if not self.isSelected():
-            painter.setBrush(Qt.NoBrush)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor(255, 255, 255, 22), 1.0 * u))
             painter.drawRect(img_rect)
             return
 
-        painter.setBrush(Qt.NoBrush)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor(0, 0, 0, 120), 2.2 * u))
         painter.drawRect(img_rect)
         painter.setPen(QPen(QColor("#F8FAFC"), 1.3 * u))
@@ -664,15 +665,15 @@ class RefPixmapItem(QGraphicsObject):
             rot_odd = (int(round(self._rot / 90.0)) % 2) == 1
             flipped = self._flip_x ^ self._flip_y
             use_fdiag = base_fdiag ^ rot_odd ^ flipped
-            self.setCursor(Qt.SizeFDiagCursor if use_fdiag else Qt.SizeBDiagCursor)
+            self.setCursor(Qt.CursorShape.SizeFDiagCursor if use_fdiag else Qt.CursorShape.SizeBDiagCursor)
         elif hit == "rotate":
-            self.setCursor(Qt.PointingHandCursor)
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
         else:
-            self.setCursor(Qt.OpenHandCursor)
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
         super().hoverMoveEvent(event)
 
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton:
             hit = self._hit_handle(event.pos())
             if hit:
                 self._handle_mode = hit
@@ -687,14 +688,14 @@ class RefPixmapItem(QGraphicsObject):
                 event.accept()
                 return
             self._move_origin = self.pos()
-            self.setCursor(Qt.ClosedHandCursor)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
         if self._handle_mode:
-            if not (event.buttons() & Qt.LeftButton):
+            if not (event.buttons() & Qt.MouseButton.LeftButton):
                 self._handle_mode = ""
-                self.setCursor(Qt.OpenHandCursor)
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
                 event.accept()
                 return
             cur = event.scenePos()
@@ -710,7 +711,7 @@ class RefPixmapItem(QGraphicsObject):
             elif self._handle_mode == "rotate":
                 angle = math.degrees(math.atan2(dy, dx))
                 new_rot = (self._drag_start_rot + (angle - self._drag_start_angle)) % 360.0
-                if event.modifiers() & Qt.ShiftModifier:
+                if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
                     new_rot = round(new_rot / 15.0) * 15.0
                 self.prepareGeometryChange()
                 self._rot = new_rot % 360.0
@@ -721,14 +722,14 @@ class RefPixmapItem(QGraphicsObject):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton and self._handle_mode:
+        if event.button() == Qt.MouseButton.LeftButton and self._handle_mode:
             self._handle_mode = ""
             self.changed.emit()
             event.accept()
             return
         super().mouseReleaseEvent(event)
-        if event.button() == Qt.LeftButton:
-            self.setCursor(Qt.OpenHandCursor)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
             if (self.pos() - self._move_origin).manhattanLength() > 0.5:
                 self.changed.emit()
 
@@ -756,7 +757,7 @@ class RefBoardView(QGraphicsView):
 
         # 左键/中键/空格平移画布状态
         self._panning = False
-        self._pan_btn = Qt.NoButton
+        self._pan_btn = Qt.MouseButton.NoButton
         self._pan_start = QPoint()
         self._pan_moved = False
         self._space_held = False
@@ -773,16 +774,16 @@ class RefBoardView(QGraphicsView):
         self._box_cur_vp = QPoint()
         self._box_press_item: Optional[object] = None
 
-        self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
         # 整页重绘彻底杜绝 Windows Qt5 局部脏区残留条纹与手柄残线
-        self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
-        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
-        self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         # 禁用 Qt 原生 RubberBandDrag（其在透明/点阵背景上会产生严重蓝灰条纹 Bug）
-        self.setDragMode(QGraphicsView.NoDrag)
-        self.setFrameShape(QGraphicsView.NoFrame)
+        self.setDragMode(QGraphicsView.DragMode.NoDrag)
+        self.setFrameShape(QFrame.Shape.NoFrame)
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
@@ -803,7 +804,7 @@ class RefBoardView(QGraphicsView):
     def selection_box_viewport_rect(self) -> QRectF:
         if not self._box_selecting:
             return QRectF()
-        return QRectF(self._box_start_vp, self._box_cur_vp).normalized()
+        return QRectF(QPointF(self._box_start_vp), QPointF(self._box_cur_vp)).normalized()
 
     def set_theme(self, is_light: bool) -> None:
         self._is_light = bool(is_light)
@@ -834,7 +835,7 @@ class RefBoardView(QGraphicsView):
         need_redraw = self._box_selecting
         self._space_held = False
         self._panning = False
-        self._pan_btn = Qt.NoButton
+        self._pan_btn = Qt.MouseButton.NoButton
         self._pan_moved = False
         self._win_dragging = False
         self._win_drag_moved = False
@@ -844,7 +845,7 @@ class RefBoardView(QGraphicsView):
             for it in self.scene().items():
                 if isinstance(it, RefPixmapItem):
                     it.cancel_interaction()
-        self.viewport().setCursor(Qt.ArrowCursor)
+        self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
         if need_redraw:
             self.viewport().update()
 
@@ -890,7 +891,7 @@ class RefBoardView(QGraphicsView):
             return
         steps = float(delta) / 120.0
         factor = 1.12 ** steps
-        if (event.modifiers() & Qt.ControlModifier) and any(
+        if (event.modifiers() & Qt.KeyboardModifier.ControlModifier) and any(
             isinstance(it, RefPixmapItem) for it in self.scene().selectedItems()
         ):
             self.ctrl_wheel_scale.emit(factor)
@@ -906,26 +907,26 @@ class RefBoardView(QGraphicsView):
         event.accept()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.LeftButton:
-            hit_item = self.itemAt(event.pos())
+        if event.button() == Qt.MouseButton.LeftButton:
+            hit_item = self.itemAt(event.position().toPoint())
             self.double_clicked.emit(hit_item)
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key_Space and not event.isAutoRepeat():
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
             self._space_held = True
-            self.viewport().setCursor(Qt.OpenHandCursor)
+            self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
             event.accept()
             return
         if event.key() in (
-            Qt.Key_Left,
-            Qt.Key_Right,
-            Qt.Key_Up,
-            Qt.Key_Down,
-            Qt.Key_PageUp,
-            Qt.Key_PageDown,
+            Qt.Key.Key_Left,
+            Qt.Key.Key_Right,
+            Qt.Key.Key_Up,
+            Qt.Key.Key_Down,
+            Qt.Key.Key_PageUp,
+            Qt.Key.Key_PageDown,
         ):
             # 阻止 QAbstractScrollArea 消费方向键/翻页键滚动隐藏滚动条，冒泡交由 RefBoardWindow 处理
             event.ignore()
@@ -933,10 +934,10 @@ class RefBoardView(QGraphicsView):
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key_Space and not event.isAutoRepeat():
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
             self._space_held = False
             if not self._panning:
-                self.viewport().setCursor(Qt.ArrowCursor)
+                self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
             event.accept()
             return
         super().keyReleaseEvent(event)
@@ -951,42 +952,44 @@ class RefBoardView(QGraphicsView):
                 it.setSelected(True)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        pos = event.position().toPoint()
         # 1. 中键或空格+左键：直接平移画布
-        if event.button() == Qt.MiddleButton or (event.button() == Qt.LeftButton and self._space_held):
+        if event.button() == Qt.MouseButton.MiddleButton or (event.button() == Qt.MouseButton.LeftButton and self._space_held):
             self._panning = True
             self._pan_btn = event.button()
-            self._pan_start = event.pos()
+            self._pan_start = pos
             self._pan_moved = True
-            self.viewport().setCursor(Qt.ClosedHandCursor)
+            self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
 
         # 2. 右键：拖动移整个画板窗口；原地轻点弹紧凑菜单
-        if event.button() == Qt.RightButton:
+        if event.button() == Qt.MouseButton.RightButton:
+            gpos = event.globalPosition().toPoint()
             self._win_dragging = True
-            self._win_drag_start_global = event.globalPos()
-            self._win_drag_last_global = event.globalPos()
+            self._win_drag_start_global = gpos
+            self._win_drag_last_global = gpos
             self._win_drag_moved = False
             event.accept()
             return
 
         # 3. 左键：Shift+左键自绘框选多图（轻点图片则加选/减选）；点在空白处拖动画布（轻点取消选中）；点在图片上照常移图/缩放/旋转
-        if event.button() == Qt.LeftButton:
-            if event.modifiers() & Qt.ShiftModifier:
+        if event.button() == Qt.MouseButton.LeftButton:
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
                 self._box_selecting = True
-                self._box_start_vp = event.pos()
-                self._box_cur_vp = event.pos()
-                self._box_press_item = self.itemAt(event.pos())
-                self.viewport().setCursor(Qt.CrossCursor)
+                self._box_start_vp = pos
+                self._box_cur_vp = pos
+                self._box_press_item = self.itemAt(pos)
+                self.viewport().setCursor(Qt.CursorShape.CrossCursor)
                 self.viewport().update()
                 event.accept()
                 return
 
-            hit_item = self.itemAt(event.pos())
+            hit_item = self.itemAt(pos)
             if hit_item is None:
                 self._panning = True
-                self._pan_btn = Qt.LeftButton
-                self._pan_start = event.pos()
+                self._pan_btn = Qt.MouseButton.LeftButton
+                self._pan_start = pos
                 self._pan_moved = False
                 event.accept()
                 return
@@ -994,33 +997,34 @@ class RefBoardView(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        pos = event.position().toPoint()
         if self._box_selecting:
-            if not (event.buttons() & Qt.LeftButton):
+            if not (event.buttons() & Qt.MouseButton.LeftButton):
                 self._box_selecting = False
                 self._box_press_item = None
-                self.viewport().setCursor(Qt.OpenHandCursor if self._space_held else Qt.ArrowCursor)
+                self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._space_held else Qt.CursorShape.ArrowCursor)
                 self.viewport().update()
                 event.accept()
                 return
-            self._box_cur_vp = event.pos()
+            self._box_cur_vp = pos
             self.viewport().update()
             event.accept()
             return
 
         if self._win_dragging:
-            if not (event.buttons() & Qt.RightButton):
+            if not (event.buttons() & Qt.MouseButton.RightButton):
                 moved = self._win_drag_moved
                 self._win_dragging = False
                 self._win_drag_moved = False
-                self.viewport().setCursor(Qt.OpenHandCursor if self._space_held else Qt.ArrowCursor)
+                self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._space_held else Qt.CursorShape.ArrowCursor)
                 if moved:
                     self.window_drag_finished.emit()
                 event.accept()
                 return
-            now = event.globalPos()
+            now = event.globalPosition().toPoint()
             if not self._win_drag_moved and (now - self._win_drag_start_global).manhattanLength() > 4:
                 self._win_drag_moved = True
-                self.viewport().setCursor(Qt.ClosedHandCursor)
+                self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
             if self._win_drag_moved:
                 delta = now - self._win_drag_last_global
                 self._win_drag_last_global = now
@@ -1033,19 +1037,19 @@ class RefBoardView(QGraphicsView):
             if not (event.buttons() & self._pan_btn):
                 moved = self._pan_moved
                 self._panning = False
-                self._pan_btn = Qt.NoButton
+                self._pan_btn = Qt.MouseButton.NoButton
                 self._pan_moved = False
-                self.viewport().setCursor(Qt.OpenHandCursor if self._space_held else Qt.ArrowCursor)
+                self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._space_held else Qt.CursorShape.ArrowCursor)
                 if moved:
                     self.view_changed.emit()
                 event.accept()
                 return
-            delta = event.pos() - self._pan_start
+            delta = pos - self._pan_start
             if not self._pan_moved and delta.manhattanLength() > 3:
                 self._pan_moved = True
-                self.viewport().setCursor(Qt.ClosedHandCursor)
+                self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
             if self._pan_moved:
-                self._pan_start = event.pos()
+                self._pan_start = pos
                 self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
                 self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
             event.accept()
@@ -1054,15 +1058,16 @@ class RefBoardView(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if self._box_selecting and event.button() == Qt.LeftButton:
-            self._box_cur_vp = event.pos()
+        pos = event.position().toPoint()
+        if self._box_selecting and event.button() == Qt.MouseButton.LeftButton:
+            self._box_cur_vp = pos
             box = self.selection_box_viewport_rect()
             press_item = self._box_press_item
             self._box_selecting = False
             self._box_press_item = None
-            self.viewport().setCursor(Qt.OpenHandCursor if self._space_held else Qt.ArrowCursor)
+            self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._space_held else Qt.CursorShape.ArrowCursor)
             if box.width() < 3.0 and box.height() < 3.0:
-                hit_item = self.itemAt(event.pos())
+                hit_item = self.itemAt(pos)
                 target = hit_item if isinstance(hit_item, RefPixmapItem) else (
                     press_item if isinstance(press_item, RefPixmapItem) else None
                 )
@@ -1074,26 +1079,26 @@ class RefBoardView(QGraphicsView):
             event.accept()
             return
 
-        if self._win_dragging and event.button() == Qt.RightButton:
+        if self._win_dragging and event.button() == Qt.MouseButton.RightButton:
             moved = self._win_drag_moved
             self._win_dragging = False
             self._win_drag_moved = False
-            self.viewport().setCursor(Qt.OpenHandCursor if self._space_held else Qt.ArrowCursor)
+            self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._space_held else Qt.CursorShape.ArrowCursor)
             if moved:
                 self.window_drag_finished.emit()
             else:
-                hit_item = self.itemAt(event.pos())
-                self.context_requested.emit(event.globalPos(), hit_item)
+                hit_item = self.itemAt(pos)
+                self.context_requested.emit(event.globalPosition().toPoint(), hit_item)
             event.accept()
             return
 
         if self._panning and event.button() == self._pan_btn:
-            was_left = self._pan_btn == Qt.LeftButton
+            was_left = self._pan_btn == Qt.MouseButton.LeftButton
             moved = self._pan_moved
             self._panning = False
-            self._pan_btn = Qt.NoButton
+            self._pan_btn = Qt.MouseButton.NoButton
             self._pan_moved = False
-            self.viewport().setCursor(Qt.OpenHandCursor if self._space_held else Qt.ArrowCursor)
+            self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._space_held else Qt.CursorShape.ArrowCursor)
             if was_left and not moved:
                 self.scene().clearSelection()
             elif moved:
@@ -1120,7 +1125,7 @@ class RefBoardView(QGraphicsView):
         md = event.mimeData()
         if md is None:
             return
-        scene_pos = self.mapToScene(event.pos())
+        scene_pos = self.mapToScene(event.position().toPoint())
         if md.hasUrls():
             img_paths: List[str] = []
             for url in md.urls():
@@ -1217,7 +1222,7 @@ class _FloatingBoardDock(QWidget):
         self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._step_anim)
 
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setMouseTracking(True)
         self._ensure_tip()
         self._recompute_layout()
@@ -1321,7 +1326,7 @@ class _FloatingBoardDock(QWidget):
         if self._dragging:
             self._dragging = False
         self._hover_key = ""
-        self.setCursor(Qt.ArrowCursor)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
         self.hide_tooltip()
 
     def button_rect_for(self, key: str) -> Optional[QRectF]:
@@ -1387,7 +1392,7 @@ class _FloatingBoardDock(QWidget):
         grip_w = 12.0
 
         bf = QFont("Microsoft YaHei UI", 8)
-        bf.setWeight(QFont.Medium)
+        bf.setWeight(QFont.Weight.Medium)
         fm_b = QFontMetrics(bf)
         badge_w = float(fm_b.horizontalAdvance(self._badge_text())) + 12.0
 
@@ -1438,7 +1443,7 @@ class _FloatingBoardDock(QWidget):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if self._reveal_alpha < 0.995:
             p.setOpacity(max(0.0, min(1.0, self._reveal_alpha)))
             p.translate(0.0, (1.0 - self._reveal_alpha) * -4.5)
@@ -1474,7 +1479,7 @@ class _FloatingBoardDock(QWidget):
             top_hi = QColor(255, 255, 255, 30)
 
         # 轻微悬浮投影 + 精密同心液态玻璃胶囊本体（外 r=12，内按钮 r=8）
-        p.setPen(Qt.NoPen)
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(shadow)
         p.drawRoundedRect(body.adjusted(0.0, 1.2, 0.0, 2.0), 12.5, 12.5)
 
@@ -1489,7 +1494,7 @@ class _FloatingBoardDock(QWidget):
         # 左侧 3×2 精致微点拖拽把手
         gx0 = body.left() + 11.5
         gy_mid = body.center().y()
-        p.setPen(Qt.NoPen)
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(grip_col)
         for col in range(2):
             for row in (-1, 0, 1):
@@ -1498,7 +1503,7 @@ class _FloatingBoardDock(QWidget):
         # 紧凑张数微胶囊（高对比易读 + 同心圆角 r=6）
         badge_text = self._badge_text()
         bf = QFont("Microsoft YaHei UI", 8)
-        bf.setWeight(QFont.Medium)
+        bf.setWeight(QFont.Weight.Medium)
         p.setFont(bf)
         fm_b = QFontMetrics(bf)
         bw = float(fm_b.horizontalAdvance(badge_text)) + 12.0
@@ -1507,7 +1512,7 @@ class _FloatingBoardDock(QWidget):
         p.setBrush(pill_bg)
         p.drawRoundedRect(badge_r, 6.0, 6.0)
         p.setPen(fg_muted)
-        p.drawText(badge_r, Qt.AlignCenter, badge_text)
+        p.drawText(badge_r, Qt.AlignmentFlag.AlignCenter, badge_text)
 
         # 张数与第一组按钮间分隔线
         if self._btn_rects:
@@ -1560,7 +1565,7 @@ class _FloatingBoardDock(QWidget):
                 bd_a = round((34 if self._is_light else 42) * eff_pill_op * (1.0 - d))
                 p.setPen(QPen(QColor(15, 23, 42, bd_a) if self._is_light else QColor(255, 255, 255, bd_a), 0.85))
             else:
-                p.setPen(Qt.NoPen)
+                p.setPen(Qt.PenStyle.NoPen)
             p.drawRoundedRect(eff_pill_rect.adjusted(0.3, 0.3, -0.3, -0.3), btn_r, btn_r)
 
         for key, rect in self._btn_rects:
@@ -1596,7 +1601,7 @@ class _FloatingBoardDock(QWidget):
         self._hover_key = ""
         self._pressed_key = ""
         self.hide_tooltip()
-        self.setCursor(Qt.ArrowCursor)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
         self._start_anim()
         self.hover_state_changed.emit(False)
         super().leaveEvent(event)
@@ -1607,13 +1612,13 @@ class _FloatingBoardDock(QWidget):
         self._pressed_key = ""
         self._pill_opacity = 0.0
         self._anim_timer.stop()
-        self.setCursor(Qt.ArrowCursor)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
         self.hide_tooltip()
         super().hideEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.LeftButton:
-            hit = self._hit_btn(event.pos())
+        if event.button() == Qt.MouseButton.LeftButton:
+            hit = self._hit_btn(event.position().toPoint())
             if hit:
                 self._pressed_key = hit
                 self._btn_scales[hit] = 0.92
@@ -1623,22 +1628,22 @@ class _FloatingBoardDock(QWidget):
                 event.accept()
                 return
             self._dragging = True
-            self._drag_last_global = event.globalPos()
+            self._drag_last_global = event.globalPosition().toPoint()
             self.hide_tooltip()
-            self.setCursor(Qt.ClosedHandCursor)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._dragging:
-            if not (event.buttons() & Qt.LeftButton):
+            if not (event.buttons() & Qt.MouseButton.LeftButton):
                 self._dragging = False
-                self.setCursor(Qt.ArrowCursor)
+                self.setCursor(Qt.CursorShape.ArrowCursor)
                 self.drag_finished.emit()
                 event.accept()
                 return
-            now = event.globalPos()
+            now = event.globalPosition().toPoint()
             delta = now - self._drag_last_global
             self._drag_last_global = now
             if not delta.isNull():
@@ -1646,13 +1651,13 @@ class _FloatingBoardDock(QWidget):
             event.accept()
             return
 
-        hit = self._hit_btn(event.pos())
+        hit = self._hit_btn(event.position().toPoint())
         changed = hit != self._hover_key
         if changed:
             self._hover_key = hit
             self._start_anim()
         if hit:
-            self.setCursor(Qt.PointingHandCursor)
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
             if changed:
                 rect = self.button_rect_for(hit)
                 label, shortcut = self._tip_info_for(hit)
@@ -1660,16 +1665,16 @@ class _FloatingBoardDock(QWidget):
                     tl = self.mapToGlobal(rect.topLeft().toPoint())
                     self._ensure_tip().request_show(QRect(tl, rect.size().toSize()), label, shortcut, instant=False)
         else:
-            self.setCursor(Qt.OpenHandCursor)
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
             self.hide_tooltip()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.LeftButton and self._pressed_key:
+        if event.button() == Qt.MouseButton.LeftButton and self._pressed_key:
             self._pressed_key = ""
             self._start_anim()
-        if event.button() == Qt.LeftButton and self._dragging:
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
             self._dragging = False
-            self.setCursor(Qt.OpenHandCursor)
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
             self.drag_finished.emit()
             event.accept()
             return
@@ -1749,9 +1754,9 @@ class RefBoardWindow(QWidget):
         self._autosave_timer.timeout.connect(self.flush_autosave)
 
         self.setWindowFlags(
-            Qt.Window
-            | Qt.FramelessWindowHint
-            | Qt.WindowStaysOnTopHint
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
         )
         self.setMinimumSize(MIN_BOARD_W, MIN_BOARD_H)
         self.setGeometry(compute_quarter_screen_rect())
@@ -2154,7 +2159,7 @@ class RefBoardWindow(QWidget):
             self._focused_item_id = hit_item.item_id
             rect = hit_item.image_scene_rect()
             pad = max(24.0, min(rect.width(), rect.height()) * 0.08)
-            self.view.fitInView(rect.adjusted(-pad, -pad, pad, pad), Qt.KeepAspectRatio)
+            self.view.fitInView(rect.adjusted(-pad, -pad, pad, pad), Qt.AspectRatioMode.KeepAspectRatio)
             self.view.clamp_view_zoom()
             self._mark_view_dirty()
             return
@@ -2214,9 +2219,9 @@ class RefBoardWindow(QWidget):
         self._always_on_top = target
         was_visible = self.isVisible()
         prev_geo = QRect(self.geometry())
-        flags = Qt.Window | Qt.FramelessWindowHint
+        flags = Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
         if self._always_on_top:
-            flags |= Qt.WindowStaysOnTopHint
+            flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
         if preserve_geometry:
             self.setGeometry(prev_geo)
@@ -2229,9 +2234,9 @@ class RefBoardWindow(QWidget):
     def set_always_on_top(self, enabled: bool, *, show_toast: bool = True) -> None:
         self._always_on_top = bool(enabled)
         was_visible = self.isVisible()
-        flags = Qt.Window | Qt.FramelessWindowHint
+        flags = Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
         if self._always_on_top:
-            flags |= Qt.WindowStaysOnTopHint
+            flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
         if was_visible:
             self.show()
@@ -2455,7 +2460,7 @@ class RefBoardWindow(QWidget):
         for it in targets[1:]:
             union = union.united(it.image_scene_rect())
         margin = max(28.0, min(union.width(), union.height()) * 0.08)
-        self.view.fitInView(union.adjusted(-margin, -margin, margin, margin), Qt.KeepAspectRatio)
+        self.view.fitInView(union.adjusted(-margin, -margin, margin, margin), Qt.AspectRatioMode.KeepAspectRatio)
         self.view.clamp_view_zoom()
         self._mark_view_dirty()
 
@@ -2910,44 +2915,44 @@ class RefBoardWindow(QWidget):
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
         mods = event.modifiers()
-        eff_mods = mods & ~Qt.KeypadModifier
-        if eff_mods & Qt.ControlModifier:
-            if eff_mods == (Qt.ControlModifier | Qt.ShiftModifier):
-                if key == Qt.Key_Z:
+        eff_mods = mods & ~Qt.KeyboardModifier.KeypadModifier
+        if eff_mods & Qt.KeyboardModifier.ControlModifier:
+            if eff_mods == (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier):
+                if key == Qt.Key.Key_Z:
                     self.redo()
                     event.accept()
                     return
-                if key == Qt.Key_S:
+                if key == Qt.Key.Key_S:
                     self.save_qref_dialog(force_prompt=True)
                     event.accept()
                     return
-            elif eff_mods == Qt.ControlModifier:
-                if key == Qt.Key_Z:
+            elif eff_mods == Qt.KeyboardModifier.ControlModifier:
+                if key == Qt.Key.Key_Z:
                     self.undo()
                     event.accept()
                     return
-                if key == Qt.Key_Y:
+                if key == Qt.Key.Key_Y:
                     self.redo()
                     event.accept()
                     return
-                if key == Qt.Key_V:
+                if key == Qt.Key.Key_V:
                     self.paste_from_clipboard()
                     event.accept()
                     return
-                if key == Qt.Key_A:
+                if key == Qt.Key.Key_A:
                     for it in self.all_image_items():
                         it.setSelected(True)
                     event.accept()
                     return
-                if key == Qt.Key_C:
+                if key == Qt.Key.Key_C:
                     self.copy_selected_image()
                     event.accept()
                     return
-                if key == Qt.Key_S:
+                if key == Qt.Key.Key_S:
                     self.save_qref_dialog(force_prompt=False)
                     event.accept()
                     return
-                if key == Qt.Key_O:
+                if key == Qt.Key.Key_O:
                     self.open_qref_dialog()
                     event.accept()
                     return
@@ -2956,54 +2961,54 @@ class RefBoardWindow(QWidget):
             return
 
         # 方向键像素级微调选中图片（常规 4px，按住 Shift 20px）；拦截翻页键防止隐藏滚动条滚动画布
-        if key in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down):
-            non_shift_mods = eff_mods & ~Qt.ShiftModifier
-            if non_shift_mods == Qt.NoModifier:
-                step = 20.0 if (eff_mods & Qt.ShiftModifier) else 4.0
-                dx = -step if key == Qt.Key_Left else (step if key == Qt.Key_Right else 0.0)
-                dy = -step if key == Qt.Key_Up else (step if key == Qt.Key_Down else 0.0)
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
+            non_shift_mods = eff_mods & ~Qt.KeyboardModifier.ShiftModifier
+            if non_shift_mods == Qt.KeyboardModifier.NoModifier:
+                step = 20.0 if (eff_mods & Qt.KeyboardModifier.ShiftModifier) else 4.0
+                dx = -step if key == Qt.Key.Key_Left else (step if key == Qt.Key.Key_Right else 0.0)
+                dy = -step if key == Qt.Key.Key_Up else (step if key == Qt.Key.Key_Down else 0.0)
                 self._nudge_selected(dx, dy, auto_repeat=event.isAutoRepeat())
             event.accept()
             return
-        if key in (Qt.Key_PageUp, Qt.Key_PageDown):
+        if key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
             event.accept()
             return
 
         # 所有单键快捷键严格要求无修饰键（忽略小键盘修饰），防止 Alt+P / Shift+Tab 等误触发
-        if eff_mods != Qt.NoModifier:
+        if eff_mods != Qt.KeyboardModifier.NoModifier:
             super().keyPressEvent(event)
             return
 
-        if key == Qt.Key_Tab:
+        if key == Qt.Key.Key_Tab:
             self.set_dock_pinned(not self._dock_pinned)
             event.accept()
             return
-        if key in (Qt.Key_Delete, Qt.Key_Backspace):
+        if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             self.delete_selected()
             return
-        if key == Qt.Key_R:
+        if key == Qt.Key.Key_R:
             self._transform_selected("rotate")
             return
-        if key == Qt.Key_H:
+        if key == Qt.Key.Key_H:
             self._transform_selected("flip_h")
             return
-        if key == Qt.Key_V:
+        if key == Qt.Key.Key_V:
             self._transform_selected("flip_v")
             return
-        if key == Qt.Key_G:
+        if key == Qt.Key.Key_G:
             self.pack_grid()
             return
-        if key == Qt.Key_F:
+        if key == Qt.Key.Key_F:
             self.fit_view()
             return
-        if key == Qt.Key_P:
+        if key == Qt.Key.Key_P:
             self.set_always_on_top(not self._always_on_top)
             return
-        if key in (Qt.Key_Return, Qt.Key_Enter):
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if self.selected_image_items():
                 self.send_selected_to_ai()
                 return
-        if key == Qt.Key_Escape:
+        if key == Qt.Key.Key_Escape:
             if self.view.is_box_selecting or self._resize_edge or self.dock._dragging:
                 self.cancel_active_interactions()
                 event.accept()
@@ -3044,16 +3049,16 @@ class RefBoardWindow(QWidget):
 
     def _edge_cursor(self, edge: str):
         cursors = {
-            "tl": Qt.SizeFDiagCursor,
-            "br": Qt.SizeFDiagCursor,
-            "tr": Qt.SizeBDiagCursor,
-            "bl": Qt.SizeBDiagCursor,
-            "l": Qt.SizeHorCursor,
-            "r": Qt.SizeHorCursor,
-            "t": Qt.SizeVerCursor,
-            "b": Qt.SizeVerCursor,
+            "tl": Qt.CursorShape.SizeFDiagCursor,
+            "br": Qt.CursorShape.SizeFDiagCursor,
+            "tr": Qt.CursorShape.SizeBDiagCursor,
+            "bl": Qt.CursorShape.SizeBDiagCursor,
+            "l": Qt.CursorShape.SizeHorCursor,
+            "r": Qt.CursorShape.SizeHorCursor,
+            "t": Qt.CursorShape.SizeVerCursor,
+            "b": Qt.CursorShape.SizeVerCursor,
         }
-        return cursors.get(edge, Qt.ArrowCursor)
+        return cursors.get(edge, Qt.CursorShape.ArrowCursor)
 
     def _apply_resize_drag(self, global_pos: QPoint) -> None:
         delta = global_pos - self._resize_start_global
@@ -3071,15 +3076,16 @@ class RefBoardWindow(QWidget):
     def eventFilter(self, watched, event) -> bool:
         if watched is self.view.viewport():
             et = event.type()
-            if et == QEvent.MouseMove:
-                win_pos = self.mapFromGlobal(event.globalPos())
+            if et == QEvent.Type.MouseMove:
+                gpos = event.globalPosition().toPoint()
+                win_pos = self.mapFromGlobal(gpos)
                 if self._resize_edge:
-                    if not (event.buttons() & Qt.LeftButton):
+                    if not (event.buttons() & Qt.MouseButton.LeftButton):
                         self._resize_edge = ""
-                        self.view.viewport().setCursor(Qt.ArrowCursor)
+                        self.view.viewport().setCursor(Qt.CursorShape.ArrowCursor)
                         self._mark_view_dirty()
                         return True
-                    self._apply_resize_drag(event.globalPos())
+                    self._apply_resize_drag(gpos)
                     return True
 
                 in_hotzone = (0 <= win_pos.y() <= DOCK_HOTZONE_Y) and (0 <= win_pos.x() <= self.width())
@@ -3087,26 +3093,27 @@ class RefBoardWindow(QWidget):
                     self._top_hotzone_active = in_hotzone
                     self._update_dock_visibility(immediate=False)
 
-                if not (event.buttons() & (Qt.LeftButton | Qt.RightButton | Qt.MiddleButton)):
+                if not (event.buttons() & (Qt.MouseButton.LeftButton | Qt.MouseButton.RightButton | Qt.MouseButton.MiddleButton)):
                     edge = self._detect_resize_edge(win_pos)
                     if edge:
                         self.view.viewport().setCursor(self._edge_cursor(edge))
                     elif not self.view._space_held:
-                        self.view.viewport().setCursor(Qt.ArrowCursor)
-            elif et == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
-                win_pos = self.mapFromGlobal(event.globalPos())
+                        self.view.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+            elif et == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                gpos = event.globalPosition().toPoint()
+                win_pos = self.mapFromGlobal(gpos)
                 edge = self._detect_resize_edge(win_pos)
                 if edge:
                     self._resize_edge = edge
-                    self._resize_start_global = event.globalPos()
+                    self._resize_start_global = gpos
                     self._resize_start_geo = self.geometry()
                     return True
-            elif et == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+            elif et == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
                 if self._resize_edge:
                     self._resize_edge = ""
                     self._mark_dirty()
                     return True
-            elif et == QEvent.Leave:
+            elif et == QEvent.Type.Leave:
                 self._top_hotzone_active = False
                 self._update_dock_visibility(immediate=False)
         return super().eventFilter(watched, event)
@@ -3122,7 +3129,7 @@ class RefBoardWindow(QWidget):
 
     def changeEvent(self, event) -> None:
         et = event.type()
-        if et == QEvent.WindowDeactivate or (et == QEvent.ActivationChange and not self.isActiveWindow()):
+        if et == QEvent.Type.WindowDeactivate or (et == QEvent.Type.ActivationChange and not self.isActiveWindow()):
             self.cancel_active_interactions()
             self.dock.hide_tooltip()
         super().changeEvent(event)
@@ -3141,10 +3148,10 @@ class RefBoardWindow(QWidget):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         border = QColor(15, 23, 42, 34) if self._is_light else QColor(255, 255, 255, 30)
         p.setPen(QPen(border, 1.0))
-        p.setBrush(Qt.NoBrush)
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(0, 0, self.width() - 1, self.height() - 1)
 
     def closeEvent(self, event) -> None:
@@ -3178,7 +3185,7 @@ def _view_draw_foreground(self: RefBoardView, painter: QPainter, _rect: QRectF) 
 
     painter.save()
     painter.resetTransform()
-    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     vw, vh = float(self.viewport().width()), float(self.viewport().height())
 
     # 1. Shift+左键自定义极简半透明框选矩形（零条纹残影）
@@ -3200,7 +3207,7 @@ def _view_draw_foreground(self: RefBoardView, painter: QPainter, _rect: QRectF) 
         bar_w, bar_h = 30.0, 2.6
         bar_r = QRectF((vw - bar_w) * 0.5, 5.0, bar_w, bar_h)
         bar_col = QColor(15, 23, 42, 42) if parent._is_light else QColor(255, 255, 255, 42)
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(bar_col)
         painter.drawRoundedRect(bar_r, 1.3, 1.3)
 
@@ -3209,20 +3216,20 @@ def _view_draw_foreground(self: RefBoardView, painter: QPainter, _rect: QRectF) 
         title_col = QColor(15, 23, 42, 165) if parent._is_light else QColor(241, 244, 249, 178)
         sub_col = QColor(51, 65, 85, 136) if parent._is_light else QColor(154, 164, 184, 152)
         ft = QFont("Microsoft YaHei UI", 10)
-        ft.setWeight(QFont.Medium)
+        ft.setWeight(QFont.Weight.Medium)
         painter.setFont(ft)
         painter.setPen(title_col)
-        painter.drawText(QRectF(20.0, vh * 0.5 - 24.0, vw - 40.0, 24.0), Qt.AlignCenter, t("board_empty_hint", parent._lang))
+        painter.drawText(QRectF(20.0, vh * 0.5 - 24.0, vw - 40.0, 24.0), Qt.AlignmentFlag.AlignCenter, t("board_empty_hint", parent._lang))
 
         fs = QFont("Microsoft YaHei UI", 8)
         painter.setFont(fs)
         painter.setPen(sub_col)
-        painter.drawText(QRectF(20.0, vh * 0.5 + 3.0, vw - 40.0, 20.0), Qt.AlignCenter, t("board_empty_sub", parent._lang))
+        painter.drawText(QRectF(20.0, vh * 0.5 + 3.0, vw - 40.0, 20.0), Qt.AlignmentFlag.AlignCenter, t("board_empty_sub", parent._lang))
 
     # 4. 底部 2:1 留白状态 Toast 胶囊
     if parent._toast_text:
         ftoast = QFont("Microsoft YaHei UI", 9)
-        ftoast.setWeight(QFont.Medium)
+        ftoast.setWeight(QFont.Weight.Medium)
         painter.setFont(ftoast)
         fm = QFontMetrics(ftoast)
         tw = fm.horizontalAdvance(parent._toast_text) + 22.0
@@ -3233,7 +3240,7 @@ def _view_draw_foreground(self: RefBoardView, painter: QPainter, _rect: QRectF) 
             bd = QColor(15, 23, 42, 32)
             fg = QColor("#111827")
             hi = QColor(255, 255, 255, 224)
-            painter.setPen(Qt.NoPen)
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(15, 23, 42, 24))
             painter.drawRoundedRect(pill.adjusted(0.0, 1.5, 0.0, 2.5), 9.0, 9.0)
         else:
@@ -3247,7 +3254,7 @@ def _view_draw_foreground(self: RefBoardView, painter: QPainter, _rect: QRectF) 
         painter.setPen(QPen(hi, 1.0))
         painter.drawLine(QPointF(pill.left() + 8.5, pill.top() + 1.0), QPointF(pill.right() - 8.5, pill.top() + 1.0))
         painter.setPen(fg)
-        painter.drawText(pill, Qt.AlignCenter, parent._toast_text)
+        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, parent._toast_text)
 
     painter.restore()
 

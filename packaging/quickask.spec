@@ -1,11 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for QuickAsk Windows portable package."""
+"""PyInstaller cross-platform spec for QuickAsk (Windows / macOS / Linux, PyQt6)."""
 
 import importlib.util
 from pathlib import Path
+import sys
 from PyInstaller.utils.hooks import collect_submodules, copy_metadata
 
 ROOT = Path(SPECPATH).resolve().parent
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
 
 datas = [
     (str(ROOT / "web"), "web"),
@@ -15,11 +18,12 @@ datas = [
 ]
 
 hiddenimports = [
-    "PyQt5.QtWebChannel",
-    "PyQt5.QtWebEngineWidgets",
-    "PyQt5.QtNetwork",
+    "PyQt6.QtWebChannel",
+    "PyQt6.QtWebEngineCore",
+    "PyQt6.QtWebEngineWidgets",
+    "PyQt6.QtNetwork",
+    "PyQt6.sip",
     "sqlite3",
-    "winreg",
     "i18n",
     "platform_utils",
     "providers",
@@ -33,7 +37,22 @@ hiddenimports = [
     "refboard_window",
 ]
 
-# 条件收集 keyring 及其 Windows 凭据后端与 dist-info metadata（Release 环境含 keyring；本地未装时优雅跳过）
+if IS_WIN:
+    hiddenimports.append("winreg")
+    if importlib.util.find_spec("win32ctypes") is not None:
+        hiddenimports += collect_submodules(
+            "win32ctypes",
+            filter=lambda name: ".tests" not in name,
+        )
+        hiddenimports.append("win32ctypes.pywin32")
+else:
+    if importlib.util.find_spec("pynput") is not None:
+        hiddenimports += collect_submodules(
+            "pynput",
+            filter=lambda name: ".tests" not in name,
+        )
+
+# 条件收集 keyring 及其各平台凭据后端与 dist-info metadata（未装时优雅跳过）
 if importlib.util.find_spec("keyring") is not None:
     hiddenimports += collect_submodules(
         "keyring",
@@ -44,16 +63,14 @@ if importlib.util.find_spec("keyring") is not None:
     except Exception:
         pass
 
-if importlib.util.find_spec("win32ctypes") is not None:
-    hiddenimports += collect_submodules(
-        "win32ctypes",
-        filter=lambda name: ".tests" not in name,
-    )
-    hiddenimports.append("win32ctypes.pywin32")
-
 hiddenimports = list(dict.fromkeys(hiddenimports))
 
-icon_file = ROOT / "assets" / "quickask.ico"
+if IS_WIN:
+    icon_file = ROOT / "assets" / "quickask.ico"
+elif IS_MAC:
+    icon_file = ROOT / "assets" / "quickask.icns"
+else:
+    icon_file = ROOT / "assets" / "quickask.png"
 
 a = Analysis(
     [str(ROOT / "quickask.pyw")],
@@ -64,7 +81,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinter", "unittest", "pytest"],
+    excludes=["tkinter", "unittest", "pytest", "PyQt5"],
     noarchive=False,
 )
 
@@ -94,3 +111,20 @@ coll = COLLECT(
     upx=False,
     name="QuickAsk",
 )
+
+if IS_MAC:
+    app = BUNDLE(
+        coll,
+        name="QuickAsk.app",
+        icon=str(icon_file) if icon_file.exists() else None,
+        bundle_identifier="io.quickask.app",
+        info_plist={
+            "CFBundleName": "QuickAsk",
+            "CFBundleDisplayName": "QuickAsk",
+            "CFBundleShortVersionString": "1.1.0",
+            "NSHighResolutionCapable": True,
+            "LSUIElement": True,
+            "NSScreenCaptureUsageDescription": "QuickAsk needs Screen Recording permission to capture screen regions and pin screenshots.",
+            "NSAppleEventsUsageDescription": "QuickAsk uses Apple Events to detect the active application and copy highlighted text on hotkey.",
+        },
+    )

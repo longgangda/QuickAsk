@@ -18,11 +18,12 @@ import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from PyQt5.QtCore import QBuffer, QEvent, QIODevice, QObject, QPoint, QRectF, Qt, QThread, QTimer, QUrl, pyqtSignal, pyqtSlot
-from PyQt5.QtGui import QColor, QCursor, QFont, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap
-from PyQt5.QtWebChannel import QWebChannel
-from PyQt5.QtWebEngineWidgets import QWebEnginePage, QWebEngineSettings, QWebEngineView
-from PyQt5.QtWidgets import QApplication, QDialog, QLabel, QMenu, QVBoxLayout, QWidget
+from PyQt6.QtCore import QBuffer, QEvent, QIODevice, QObject, QPoint, QRectF, Qt, QThread, QTimer, QUrl, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QColor, QCursor, QFont, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtWebChannel import QWebChannel
+from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
+from PyQt6.QtWebEngineWidgets import QWebEngineView
+from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QMenu, QVBoxLayout, QWidget
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -59,13 +60,13 @@ class _ResizePreviewOverlay(QWidget):
         self._accent = QColor("#38BDF8")
         self._is_light = False
         self.setWindowFlags(
-            Qt.FramelessWindowHint
-            | Qt.Tool
-            | Qt.WindowStaysOnTopHint
-            | Qt.WindowTransparentForInput
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowTransparentForInput
         )
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
     def configure_style(self, accent_hex: str, is_light: bool) -> None:
         col = QColor(accent_hex or "#38BDF8")
@@ -74,7 +75,7 @@ class _ResizePreviewOverlay(QWidget):
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         pad = float(DEFAULT_SHADOW_PAD)
         rect = QRectF(pad, pad, max(20.0, self.width() - pad * 2), max(20.0, self.height() - pad * 2))
         radius = 16.0
@@ -92,7 +93,7 @@ class _ResizePreviewOverlay(QWidget):
 
         # 2. 右下角圆角高亮引导弧线（与 16px 窗口圆角数学同心：r = 16 - 3 = 13px）
         arc_pen = QPen(self._accent, 2.2)
-        arc_pen.setCapStyle(Qt.RoundCap)
+        arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         p.setPen(arc_pen)
         arc_box = QRectF(rect.right() - 29.0, rect.bottom() - 29.0, 26.0, 26.0)
         p.drawArc(arc_box, 270 * 16, 90 * 16)
@@ -102,7 +103,7 @@ class _ResizePreviewOverlay(QWidget):
         card_h = max(0, int(round(rect.height())))
         label = f"{card_w} × {card_h}"
         font = QFont("Consolas", 9)
-        font.setStyleHint(QFont.Monospace)
+        font.setStyleHint(QFont.StyleHint.Monospace)
         p.setFont(font)
         fm = p.fontMetrics()
         tw = fm.horizontalAdvance(label)
@@ -120,7 +121,7 @@ class _ResizePreviewOverlay(QWidget):
             p.setPen(QPen(pill_bd, 1.0))
             p.drawPath(pill_path)
             p.setPen(pill_fg)
-            p.drawText(pill_rect, Qt.AlignCenter, label)
+            p.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, label)
 
 
 class _AsyncCallWorker(QThread):
@@ -176,10 +177,10 @@ class _QuickAskWebView(QWebEngineView):
         page = self.page()
         menu = self.create_popup_menu()
         actions_spec = (
-            (QWebEnginePage.Cut, "Cut" if en else "剪切"),
-            (QWebEnginePage.Copy, "Copy" if en else "复制"),
-            (QWebEnginePage.Paste, "Paste" if en else "粘贴"),
-            (QWebEnginePage.SelectAll, "Select All" if en else "全选"),
+            (QWebEnginePage.WebAction.Cut, "Cut" if en else "剪切"),
+            (QWebEnginePage.WebAction.Copy, "Copy" if en else "复制"),
+            (QWebEnginePage.WebAction.Paste, "Paste" if en else "粘贴"),
+            (QWebEnginePage.WebAction.SelectAll, "Select All" if en else "全选"),
         )
         added = 0
         for web_act, label in actions_spec:
@@ -189,7 +190,7 @@ class _QuickAskWebView(QWebEngineView):
                 item.triggered.connect(act.trigger)
                 added += 1
         if added > 0:
-            menu.exec_(event.globalPos())
+            menu.exec(event.globalPos())
 
 
 def is_left_mouse_button_down() -> bool:
@@ -258,9 +259,9 @@ def encode_thumbnail_data_url(image_path: str, max_w: int = 260, max_h: int = 16
     if pix.isNull():
         return "", ""
     dim = f"{pix.width()} × {pix.height()}"
-    thumb = pix.scaled(max_w, max_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    thumb = pix.scaled(max_w, max_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
     buf = QBuffer()
-    buf.open(QIODevice.WriteOnly)
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
     thumb.save(buf, "PNG")
     b64 = base64.b64encode(bytes(buf.data())).decode("ascii")
     return f"data:image/png;base64,{b64}", dim
@@ -276,7 +277,7 @@ class ImagePreviewDialog(QDialog):
             getattr(parent, "_pinned", False)
             or getattr(parent, "is_temporarily_topmost", False)
         ):
-            self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.setWindowTitle(Path(image_path).name)
         parent_cfg = getattr(parent, "cfg", None) if parent is not None else None
         is_light = isinstance(parent_cfg, dict) and (parent_cfg.get("ui") or {}).get("theme") == "light"
@@ -287,7 +288,7 @@ class ImagePreviewDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 14, 14, 14)
         lbl = QLabel()
-        lbl.setAlignment(Qt.AlignCenter)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         anchor_pt = parent.frameGeometry().center() if parent is not None else QCursor.pos()
         screen = QGuiApplication.screenAt(anchor_pt) or QGuiApplication.primaryScreen()
@@ -301,7 +302,7 @@ class ImagePreviewDialog(QDialog):
         pix = QPixmap(image_path)
         if not pix.isNull():
             if pix.width() > max_w or pix.height() > max_h:
-                pix = pix.scaled(max_w, max_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                pix = pix.scaled(max_w, max_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             lbl.setPixmap(pix)
         layout.addWidget(lbl)
         dlg_w = min(max_w + 28, max(320, pix.width() + 28))
@@ -381,7 +382,7 @@ class _PopupBridge(QObject):
     def openImagePreview(self, image_path: str) -> None:
         if image_path and Path(image_path).exists():
             dlg = ImagePreviewDialog(image_path, self._popup)
-            dlg.exec_()
+            dlg.exec()
 
     @pyqtSlot()
     def startWindowDrag(self) -> None:
@@ -500,7 +501,7 @@ class _PopupBridge(QObject):
 
     @pyqtSlot()
     def pickScreenshotDir(self) -> None:
-        from PyQt5.QtWidgets import QFileDialog
+        from PyQt6.QtWidgets import QFileDialog
         from i18n import resolve_lang, t
         lang = resolve_lang(self._popup.cfg)
         cur = str(Path(self._popup.cfg.get("capture", {}).get("screenshot_dir", "")).expanduser())
@@ -518,7 +519,7 @@ class _PopupBridge(QObject):
 
     @pyqtSlot()
     def pickLocalFiles(self) -> None:
-        from PyQt5.QtWidgets import QFileDialog
+        from PyQt6.QtWidgets import QFileDialog
         from i18n import resolve_lang, t
         lang = resolve_lang(self._popup.cfg)
         paths, _ = QFileDialog.getOpenFileNames(
@@ -549,7 +550,7 @@ class _PopupBridge(QObject):
 
     @pyqtSlot()
     def pickWorkspaceDir(self) -> None:
-        from PyQt5.QtWidgets import QFileDialog
+        from PyQt6.QtWidgets import QFileDialog
         from i18n import resolve_lang, t
 
         lang = resolve_lang(self._popup.cfg)
@@ -785,7 +786,7 @@ class QuickAskPopup(QWidget):
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
-        if event.type() != QEvent.ActivationChange:
+        if event.type() != QEvent.Type.ActivationChange:
             return
         if self.isActiveWindow():
             self._temp_topmost_recheck_timer.stop()
@@ -810,11 +811,11 @@ class QuickAskPopup(QWidget):
         self._temp_topmost_recheck_timer.start(delay_ms)
 
     def _init_window(self) -> None:
-        flags = Qt.FramelessWindowHint | Qt.Tool
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
         if self._pinned:
-            flags |= Qt.WindowStaysOnTopHint
+            flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAcceptDrops(True)
         self.setMinimumSize(340, 210)
         win_w, win_h = self._calc_target_size(QGuiApplication.primaryScreen())
@@ -862,9 +863,9 @@ class QuickAskPopup(QWidget):
         from platform_utils import set_window_topmost_native
 
         if not set_window_topmost_native(self, False, allow_hidden=True):
-            if bool(self.windowFlags() & Qt.WindowStaysOnTopHint):
+            if bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint):
                 was_visible = self.isVisible()
-                self.setWindowFlag(Qt.WindowStaysOnTopHint, False)
+                self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
                 if was_visible:
                     self.show()
 
@@ -879,7 +880,7 @@ class QuickAskPopup(QWidget):
             self._clear_temp_topmost()
         effective_topmost = bool(self._pinned or self._temp_topmost)
         if self.isMinimized():
-            self.setWindowState((self.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
+            self.setWindowState((self.windowState() & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive)
         self.show()
         from platform_utils import bring_window_to_front_native
 
@@ -896,7 +897,7 @@ class QuickAskPopup(QWidget):
         if set_window_topmost_native(self, pinned):
             return
         was_visible = self.isVisible()
-        self.setWindowFlag(Qt.WindowStaysOnTopHint, bool(pinned))
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, bool(pinned))
         if was_visible:
             self.show()
             self.raise_()
@@ -917,18 +918,24 @@ class QuickAskPopup(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
 
         self.web = _QuickAskWebView(self)
-        self.web.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.web.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.web.setStyleSheet("background: transparent;")
-        self.web.page().setBackgroundColor(Qt.transparent)
+        self.web.page().setBackgroundColor(Qt.GlobalColor.transparent)
         self.web.setAcceptDrops(False)
         self.web.installEventFilter(self)
 
         settings = self.web.settings()
-        settings.setAttribute(QWebEngineSettings.LocalContentCanAccessFileUrls, True)
-        settings.setAttribute(QWebEngineSettings.ScrollAnimatorEnabled, True)
-        settings.setFontFamily(QWebEngineSettings.StandardFont, "Segoe UI")
-        settings.setFontFamily(QWebEngineSettings.SansSerifFont, "Segoe UI")
-        settings.setFontFamily(QWebEngineSettings.FixedFont, "Cascadia Code")
+        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.ScrollAnimatorEnabled, True)
+        if sys.platform == "darwin":
+            ui_font, mono_font = "SF Pro Text", "Menlo"
+        elif os.name != "nt":
+            ui_font, mono_font = "DejaVu Sans", "DejaVu Sans Mono"
+        else:
+            ui_font, mono_font = "Segoe UI", "Cascadia Code"
+        settings.setFontFamily(QWebEngineSettings.FontFamily.StandardFont, ui_font)
+        settings.setFontFamily(QWebEngineSettings.FontFamily.SansSerifFont, ui_font)
+        settings.setFontFamily(QWebEngineSettings.FontFamily.FixedFont, mono_font)
 
         self._bridge = _PopupBridge(self)
         self._channel = QWebChannel(self.web.page())
@@ -984,14 +991,14 @@ class QuickAskPopup(QWidget):
 
     def eventFilter(self, obj, event) -> bool:
         etype = event.type()
-        if etype == QEvent.DragEnter:
+        if etype == QEvent.Type.DragEnter:
             if self._extract_dropped_local_paths(event.mimeData()):
                 event.acceptProposedAction()
                 self._run_js("setFileDropActive", True)
                 return True
-        elif etype == QEvent.DragLeave:
+        elif etype == QEvent.Type.DragLeave:
             self._run_js("setFileDropActive", False)
-        elif etype == QEvent.Drop:
+        elif etype == QEvent.Type.Drop:
             self._run_js("setFileDropActive", False)
             paths = self._extract_dropped_local_paths(event.mimeData())
             if paths:
@@ -1165,7 +1172,7 @@ class QuickAskPopup(QWidget):
         menu.setToolTipsVisible(True)
         menu.addSection(t("workspace_recent", lang))
         for path in paths:
-            label = menu.fontMetrics().elidedText(path, Qt.ElideMiddle, 440)
+            label = menu.fontMetrics().elidedText(path, Qt.TextElideMode.ElideMiddle, 440)
             action = menu.addAction(label.replace("&", "&&"))
             action.setToolTip(path)
             action.setCheckable(True)
@@ -1396,7 +1403,7 @@ class QuickAskPopup(QWidget):
             return ""
 
         if pix.width() > 1600:
-            pix = pix.scaledToWidth(1600, Qt.SmoothTransformation)
+            pix = pix.scaledToWidth(1600, Qt.TransformationMode.SmoothTransformation)
 
         fname = f"live_screen_{time.strftime('%Y%m%d_%H%M%S')}_{int(time.time() * 1000) % 1000:03d}.jpg"
         for target_dir in (save_dir, Path(tempfile.gettempdir()) / "QuickAsk"):

@@ -7,17 +7,18 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-from ctypes import wintypes
 import json
 import os
+if os.name == "nt":
+    from ctypes import wintypes
 from pathlib import Path
 import sys
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
-from PyQt5.QtCore import QAbstractNativeEventFilter, QPoint, Qt, QTimer
-from PyQt5.QtGui import QColor, QCursor, QFont, QGuiApplication, QIcon, QPainter, QPen, QPixmap
-from PyQt5.QtNetwork import QLocalServer, QLocalSocket
-from PyQt5.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
+from PyQt6.QtCore import QAbstractNativeEventFilter, QObject, QPoint, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QCursor, QFont, QGuiApplication, QIcon, QPainter, QPen, QPixmap
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+from PyQt6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
 BASE_DIR = (
     Path(sys.executable).resolve().parent
@@ -221,13 +222,13 @@ def load_or_recover_config(
     except (json.JSONDecodeError, ValueError, TypeError, AttributeError, OSError) as exc:
         if interactive:
             box = QMessageBox()
-            box.setIcon(QMessageBox.Warning)
+            box.setIcon(QMessageBox.Icon.Warning)
             box.setWindowTitle(t("cfg_broken_title", sys_lang))
             box.setText(t("cfg_broken_text", sys_lang, path=target, err=exc))
-            btn_reset = box.addButton(t("cfg_broken_btn_reset", sys_lang), QMessageBox.AcceptRole)
-            btn_open = box.addButton(t("cfg_broken_btn_open", sys_lang), QMessageBox.ActionRole)
-            box.addButton(t("cfg_broken_btn_exit", sys_lang), QMessageBox.RejectRole)
-            box.exec_()
+            btn_reset = box.addButton(t("cfg_broken_btn_reset", sys_lang), QMessageBox.ButtonRole.AcceptRole)
+            btn_open = box.addButton(t("cfg_broken_btn_open", sys_lang), QMessageBox.ButtonRole.ActionRole)
+            box.addButton(t("cfg_broken_btn_exit", sys_lang), QMessageBox.ButtonRole.RejectRole)
+            box.exec()
             clicked = box.clickedButton()
             if clicked is btn_open:
                 if os.name == "nt":
@@ -311,13 +312,13 @@ def parse_hotkey(spec: str) -> Tuple[int, int]:
     mods = MOD_NOREPEAT
     vk = 0
     for tok in tokens:
-        if tok == "ALT":
+        if tok in ("ALT", "OPTION", "OPT"):
             mods |= MOD_ALT
         elif tok in ("CTRL", "CONTROL"):
             mods |= MOD_CONTROL
         elif tok == "SHIFT":
             mods |= MOD_SHIFT
-        elif tok in ("WIN", "META"):
+        elif tok in ("WIN", "META", "CMD", "COMMAND", "SUPER"):
             mods |= MOD_WIN
         elif len(tok) == 1 and ("A" <= tok <= "Z" or "0" <= tok <= "9"):
             vk = ord(tok)
@@ -349,9 +350,9 @@ def build_tray_icon() -> QIcon:
                 return icon
 
     pix = QPixmap(64, 64)
-    pix.fill(Qt.transparent)
+    pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
-    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     p.setPen(QPen(QColor("#38BDF8"), 3))
     p.setBrush(QColor("#111726"))
     p.drawRoundedRect(6, 6, 52, 52, 14, 14)
@@ -360,9 +361,87 @@ def build_tray_icon() -> QIcon:
     font.setBold(True)
     p.setFont(font)
     p.setPen(QColor("#EDF0F7"))
-    p.drawText(pix.rect(), Qt.AlignCenter, "Q")
+    p.drawText(pix.rect(), Qt.AlignmentFlag.AlignCenter, "Q")
     p.end()
     return QIcon(pix)
+
+
+def hotkey_spec_to_pynput(spec: str) -> str:
+    """将标准热键字符串（如 'Alt+Shift+Q' / 'Cmd+F1'）转换为 pynput GlobalHotKeys 语法。"""
+    mods, vk = parse_hotkey(spec)
+    mod_only = mods & ~MOD_NOREPEAT
+    if mod_only == 0:
+        raise ValueError("快捷键必须包含至少一个修饰键")
+    parts: list[str] = []
+    if mod_only & MOD_CONTROL:
+        parts.append("<ctrl>")
+    if mod_only & MOD_ALT:
+        parts.append("<alt>")
+    if mod_only & MOD_SHIFT:
+        parts.append("<shift>")
+    if mod_only & MOD_WIN:
+        parts.append("<cmd>")
+    if 0x70 <= vk <= 0x7B:
+        parts.append(f"<f{vk - 0x70 + 1}>")
+    else:
+        parts.append(chr(vk).lower())
+    return "+".join(parts)
+
+
+class _HotkeySignalBridge(QObject):
+    """把后台监听线程（pynput）触发的热键安全投递回 Qt 主线程。"""
+
+    triggered = pyqtSignal(int)
+
+
+class PynputHotkeyManager:
+    """macOS / Linux 跨平台全局热键管理器（基于 pynput.keyboard.GlobalHotKeys）。"""
+
+    def __init__(self, on_hotkey: Callable[[int], None]) -> None:
+        self._on_hotkey = on_hotkey
+        self._listener: Any = None
+        self._active_specs: Dict[int, str] = {}
+
+    @property
+    def active_specs(self) -> Dict[int, str]:
+        return dict(self._active_specs)
+
+    def start(self, mapping: Dict[int, str]) -> Tuple[bool, str]:
+        self.stop()
+        if not mapping:
+            return True, ""
+        try:
+            from pynput import keyboard as _pynput_kb
+        except Exception as exc:
+            return False, f"pynput 不可用（{exc}）"
+
+        hotkeys: Dict[str, Callable[[], None]] = {}
+        valid_specs: Dict[int, str] = {}
+        for hk_id, spec in mapping.items():
+            pynput_combo = hotkey_spec_to_pynput(spec)
+            hotkeys[pynput_combo] = (lambda _id=hk_id: self._on_hotkey(_id))
+            valid_specs[hk_id] = normalize_hotkey_spec(spec)
+        try:
+            listener = _pynput_kb.GlobalHotKeys(hotkeys)
+            listener.daemon = True
+            listener.start()
+            self._listener = listener
+            self._active_specs = valid_specs
+            return True, ""
+        except Exception as exc:
+            self._listener = None
+            self._active_specs.clear()
+            return False, str(exc)
+
+    def stop(self) -> None:
+        listener = self._listener
+        self._listener = None
+        self._active_specs.clear()
+        if listener is not None:
+            try:
+                listener.stop()
+            except Exception:
+                pass
 
 
 class Win32HotkeyFilter(QAbstractNativeEventFilter):
@@ -418,6 +497,9 @@ class QuickAskApp:
         self._pin_manager = None
         self._refboard = None
         self._hk_filter = None
+        self._pynput_hk_bridge: Optional[_HotkeySignalBridge] = None
+        self._pynput_hk_manager: Optional[PynputHotkeyManager] = None
+        self._paused_posix_specs: Optional[Dict[int, str]] = None
 
         raw_shot_dir = str((cfg.get("capture") or {}).get("screenshot_dir") or "~/Pictures/QuickAsk")
         self.screenshot_dir = Path(raw_shot_dir).expanduser()
@@ -515,6 +597,35 @@ class QuickAskApp:
 
     def _setup_hotkeys(self) -> None:
         if os.name != "nt":
+            self._pynput_hk_bridge = _HotkeySignalBridge()
+            self._pynput_hk_bridge.triggered.connect(self._handle_hotkey)
+            self._pynput_hk_manager = PynputHotkeyManager(self._pynput_hk_bridge.triggered.emit)
+            mapping: Dict[int, str] = {}
+            for hk_id, key_name in (
+                (HOTKEY_ID_SMART, "smart_ask"),
+                (HOTKEY_ID_REGION, "region_capture"),
+            ):
+                spec = str((self.cfg.get("hotkeys") or {}).get(key_name) or "").strip()
+                if not spec:
+                    continue
+                try:
+                    mods, vk = parse_hotkey(spec)
+                    mapping[hk_id] = normalize_hotkey_spec(spec)
+                    self._registered_combos[hk_id] = (mods, vk)
+                except ValueError as exc:
+                    self._hotkey_conflicts.append(f"{spec}（{exc}）")
+            if mapping:
+                ok, err = self._pynput_hk_manager.start(mapping)
+                if ok:
+                    self._registered_ids = list(mapping.keys())
+                else:
+                    self._registered_combos.clear()
+                    hint = (
+                        "macOS 请在 系统设置 → 隐私与安全性 → 辅助功能 中授权 QuickAsk"
+                        if sys.platform == "darwin"
+                        else f"全局快捷键暂不可用（{err}）"
+                    )
+                    self._hotkey_conflicts.append(hint)
             return
         self._hk_filter = Win32HotkeyFilter(self._handle_hotkey)
         self.qt_app.installNativeEventFilter(self._hk_filter)
@@ -539,7 +650,7 @@ class QuickAskApp:
                 self.tray.showMessage(
                     t("tray_hk_conflict_title", self._lang),
                     t("tray_hk_conflict_body", self._lang, spec=spec),
-                    QSystemTrayIcon.Warning,
+                    QSystemTrayIcon.MessageIcon.Warning,
                     4000,
                 )
 
@@ -563,6 +674,29 @@ class QuickAskApp:
     def _on_hotkey_recording_changed(self, active: bool) -> None:
         """录制快捷键期间临时反注册当前全局热键，避免按到原快捷键误触截屏/划词；结束立刻恢复并检查抢注。"""
         if os.name != "nt":
+            mgr = getattr(self, "_pynput_hk_manager", None)
+            if mgr is None:
+                return
+            if active:
+                if self._paused_posix_specs is not None:
+                    return
+                self._paused_posix_specs = mgr.active_specs
+                self._paused_hotkey_combos = dict(self._registered_combos)
+                mgr.stop()
+                self._registered_ids.clear()
+                self._registered_combos.clear()
+            else:
+                if self._paused_posix_specs is None:
+                    return
+                to_restore = dict(self._paused_posix_specs)
+                combos_restore = dict(self._paused_hotkey_combos or {})
+                self._paused_posix_specs = None
+                self._paused_hotkey_combos = None
+                if to_restore:
+                    ok, _ = mgr.start(to_restore)
+                    if ok:
+                        self._registered_ids = list(to_restore.keys())
+                        self._registered_combos = combos_restore
             return
         user32 = ctypes.windll.user32
         if active:
@@ -1171,6 +1305,31 @@ class QuickAskApp:
     ) -> Tuple[bool, str, str]:
         """实时重新注册全局热键；支持对未变更的已有冲突热键宽容放行，不阻断保存主题等其他无关设置。"""
         if os.name != "nt":
+            mgr = getattr(self, "_pynput_hk_manager", None)
+            if mgr is None:
+                return True, "", ""
+            mapping: Dict[int, str] = {}
+            new_combos: Dict[int, Tuple[int, int]] = {}
+            for hk_id, raw_spec, field_name, strict in (
+                (HOTKEY_ID_SMART, new_smart, "hotkey_smart", strict_smart),
+                (HOTKEY_ID_REGION, new_region, "hotkey_region", strict_region),
+            ):
+                try:
+                    norm = normalize_hotkey_spec(raw_spec)
+                    mapping[hk_id] = norm
+                    new_combos[hk_id] = parse_hotkey(norm)
+                except ValueError as exc:
+                    if strict:
+                        return False, field_name, str(exc)
+            ok, err = mgr.start(mapping)
+            if ok:
+                self._registered_ids = list(mapping.keys())
+                self._registered_combos = new_combos
+                self._hotkey_conflicts = []
+                self.popup.set_hotkey_conflicts([])
+            else:
+                self._hotkey_conflicts = [err] if err else []
+                self.popup.set_hotkey_conflicts(self._hotkey_conflicts)
             return True, "", ""
 
         try:
@@ -1726,6 +1885,15 @@ class QuickAskApp:
             self._registered_ids.clear()
             self._registered_combos.clear()
             self._paused_hotkey_combos = None
+        else:
+            mgr = getattr(self, "_pynput_hk_manager", None)
+            if mgr is not None:
+                mgr.stop()
+                self._pynput_hk_manager = None
+            self._registered_ids.clear()
+            self._registered_combos.clear()
+            self._paused_hotkey_combos = None
+            self._paused_posix_specs = None
         if self.ipc_server is not None:
             try:
                 self.ipc_server.close()
@@ -1789,7 +1957,7 @@ class QuickAskApp:
     def _on_tray_activated(self, reason) -> None:
         import time
 
-        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
             now = time.monotonic()
             # 240ms 防抖：兼容手快双击触发，同时避免连续两次切换把刚弹出的窗口又藏掉
             if now - self._last_tray_toggle_at < 0.24:
@@ -1815,7 +1983,7 @@ class QuickAskApp:
                     reset_chat=False,
                     center_screen=True,
                 )
-        elif reason == QSystemTrayIcon.Context:
+        elif reason == QSystemTrayIcon.ActivationReason.Context:
             if hasattr(self, "tray_menu"):
                 self.tray_menu.popup_at(QCursor.pos())
 
@@ -1848,9 +2016,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
         )
-    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
-    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
 
     qt_app = QApplication(sys.argv)
     qt_app.setQuitOnLastWindowClosed(False)
@@ -1943,7 +2109,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 smart=cfg["hotkeys"]["smart_ask"],
                 region=cfg["hotkeys"]["region_capture"],
             ),
-            QSystemTrayIcon.Information,
+            QSystemTrayIcon.MessageIcon.Information,
             2800,
         )
     else:
@@ -1957,7 +2123,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             ),
         )
 
-    return qt_app.exec_()
+    return qt_app.exec()
 
 
 if __name__ == "__main__":

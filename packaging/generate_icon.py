@@ -16,8 +16,8 @@ import struct
 import sys
 from typing import List, Tuple
 
-from PyQt5.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt
-from PyQt5.QtGui import (
+from PyQt6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt
+from PyQt6.QtGui import (
     QBrush,
     QColor,
     QImage,
@@ -27,7 +27,7 @@ from PyQt5.QtGui import (
     QPen,
     QRadialGradient,
 )
-from PyQt5.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS_DIR = ROOT / "assets"
@@ -62,12 +62,12 @@ def render_icon_image(size: int = 256) -> QImage:
     """以 4 倍超采样渲染指定像素尺寸的透明底高定应用图标。"""
     scale = 4 if size <= 256 else 2
     canvas_size = size * scale
-    img = QImage(canvas_size, canvas_size, QImage.Format_ARGB32_Premultiplied)
-    img.fill(Qt.transparent)
+    img = QImage(canvas_size, canvas_size, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
 
     p = QPainter(img)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
     s = float(canvas_size)
     pad = s * 0.055
@@ -79,7 +79,7 @@ def render_icon_image(size: int = 256) -> QImage:
         for step, alpha in ((0.016, 22), (0.010, 32)):
             shadow_rect = QRectF(card.left(), card.top() + s * step, card.width(), card.height())
             shadow_path = _squircle_path(shadow_rect, 0.245)
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(2, 6, 16, alpha))
             p.drawPath(shadow_path)
 
@@ -131,13 +131,13 @@ def render_icon_image(size: int = 256) -> QImage:
     halo = QRadialGradient(QPointF(cx, cy), ring_r * 1.65)
     halo.setColorAt(0.0, QColor(56, 189, 248, 30))
     halo.setColorAt(1.0, QColor(56, 189, 248, 0))
-    p.setPen(Qt.NoPen)
+    p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(halo)
     p.drawEllipse(QPointF(cx, cy), ring_r * 1.65, ring_r * 1.65)
 
     # Q 环主体投影（增强浮雕层次）
-    p.setBrush(Qt.NoBrush)
-    ring_shadow_pen = QPen(QColor(0, 0, 0, 90), stroke_w, Qt.SolidLine, Qt.RoundCap)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    ring_shadow_pen = QPen(QColor(0, 0, 0, 90), stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
     p.setPen(ring_shadow_pen)
     p.drawEllipse(QPointF(cx, cy + s * 0.018), ring_r, ring_r)
 
@@ -146,7 +146,7 @@ def render_icon_image(size: int = 256) -> QImage:
     ring_grad.setColorAt(0.0, QColor("#FFFFFF"))
     ring_grad.setColorAt(0.55, QColor("#E2E8F0"))
     ring_grad.setColorAt(1.0, QColor("#CBD5E1"))
-    ring_pen = QPen(QBrush(ring_grad), stroke_w, Qt.SolidLine, Qt.RoundCap)
+    ring_pen = QPen(QBrush(ring_grad), stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
     p.setPen(ring_pen)
     # 留出以 -45° 为中心严格对称的微缺口，让青绿斜切尾标精准居中穿出
     arc_rect = QRectF(cx - ring_r, cy - ring_r, ring_r * 2, ring_r * 2)
@@ -160,11 +160,11 @@ def render_icon_image(size: int = 256) -> QImage:
     tail_grad.setColorAt(0.0, QColor("#38BDF8"))
     tail_grad.setColorAt(1.0, QColor("#34D399"))
 
-    tail_shadow = QPen(QColor(0, 0, 0, 85), stroke_w * 0.94, Qt.SolidLine, Qt.RoundCap)
+    tail_shadow = QPen(QColor(0, 0, 0, 85), stroke_w * 0.94, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
     p.setPen(tail_shadow)
     p.drawLine(QPointF(tail_p1.x(), tail_p1.y() + s * 0.016), QPointF(tail_p2.x(), tail_p2.y() + s * 0.016))
 
-    tail_pen = QPen(QBrush(tail_grad), stroke_w * 0.94, Qt.SolidLine, Qt.RoundCap)
+    tail_pen = QPen(QBrush(tail_grad), stroke_w * 0.94, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
     p.setPen(tail_pen)
     p.drawLine(tail_p1, tail_p2)
 
@@ -178,7 +178,7 @@ def render_icon_image(size: int = 256) -> QImage:
         sp_grad.setColorAt(0.0, QColor("#E0F2FE"))
         sp_grad.setColorAt(0.55, QColor("#38BDF8"))
         sp_grad.setColorAt(1.0, QColor("#34D399"))
-        p.setPen(Qt.NoPen)
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(sp_grad)
         p.drawPath(sp_path)
 
@@ -192,18 +192,18 @@ def render_icon_image(size: int = 256) -> QImage:
     border_grad.setColorAt(0.0, QColor(255, 255, 255, 76))
     border_grad.setColorAt(0.38, QColor(148, 163, 184, 34))
     border_grad.setColorAt(1.0, QColor(56, 189, 248, 36))
-    p.setBrush(Qt.NoBrush)
+    p.setBrush(Qt.BrushStyle.NoBrush)
     p.setPen(QPen(QBrush(border_grad), border_w))
     p.drawPath(inset_path)
 
     p.end()
 
-    return img.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    return img.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
 
 
 def _image_to_png_bytes(img: QImage) -> bytes:
     buf = QBuffer()
-    buf.open(QIODevice.WriteOnly)
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
     img.save(buf, "PNG")
     return bytes(buf.data())
 

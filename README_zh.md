@@ -10,9 +10,16 @@ QuickAsk 是电脑桌面的悬浮 AI 助手。随时按快捷键，就能直接�
 
 ## 一、打开软件
 
-1. 打开解压后的文件夹。
-2. 双击 **QuickAsk.exe**。
-3. 桌面弹出聊天小窗，电脑右下角托盘出现图标，就可以开始用了。
+- **Windows**：解压 `QuickAsk-Windows-x64.zip`，双击 **`QuickAsk.exe`**。
+- **macOS（M 系列芯片）**：解压 `QuickAsk-macOS-arm64.zip` 后把 **`QuickAsk.app`** 拖进“应用程序”文件夹。
+  - 开源免费版无苹果付费签名，首次打开若提示“无法验证/已损坏”，在终端运行一行命令放行即可：
+    ```bash
+    xattr -cr /Applications/QuickAsk.app
+    ```
+  - 首次使用全局快捷键与截屏时，请在 **系统设置 → 隐私与安全性** 中勾选允许 **辅助功能** 与 **录屏与系统录音**。
+- **Linux（x64）**：解压 `QuickAsk-Linux-x64.tar.gz`，运行 `./QuickAsk/QuickAsk`（X11 环境下可选安装 `xdotool` 以支持快捷键自动划词复制）。
+
+桌面弹出聊天小窗、状态栏/系统托盘出现图标后，就可以开始使用了。
 
 ---
 

@@ -1,18 +1,21 @@
-﻿# Build portable Windows package for QuickAsk (requires: pip install pyinstaller)
+﻿# Build portable Windows package for QuickAsk (PyQt6; auto-uses .venv if present)
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Push-Location $Root
 try {
-    $HasPyInstaller = python -c "import importlib.util; print('1' if importlib.util.find_spec('PyInstaller') else '0')"
+    $VenvPy = Join-Path $Root ".venv\Scripts\python.exe"
+    $PyExe = if (Test-Path $VenvPy) { $VenvPy } else { "python" }
+
+    $HasPyInstaller = & $PyExe -c "import importlib.util; print('1' if importlib.util.find_spec('PyInstaller') else '0')"
     if ($HasPyInstaller.Trim() -ne "1") {
         Write-Host "Installing PyInstaller..." -ForegroundColor Cyan
-        python -m pip install --upgrade pyinstaller
+        & $PyExe -m pip install --upgrade pyinstaller
     }
     if (-not (Test-Path (Join-Path $Root "assets\quickask.ico"))) {
         Write-Host "Generating QuickAsk icon..." -ForegroundColor Cyan
-        python "packaging\generate_icon.py"
+        & $PyExe "packaging\generate_icon.py"
     }
-    python -m PyInstaller --noconfirm --clean "packaging\quickask.spec"
+    & $PyExe -m PyInstaller --noconfirm --clean "packaging\quickask.spec"
 
     $DistDir = Join-Path $Root "dist\QuickAsk"
     $ShortcutHelper = Join-Path $Root "packaging\create_desktop_shortcut.bat"

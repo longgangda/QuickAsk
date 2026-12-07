@@ -17,6 +17,12 @@ from capture import ForegroundWindowInfo
 import providers
 import ui_popup
 
+from PyQt6.QtCore import Qt as _QtCoreQt
+from PyQt6.QtWidgets import QApplication as _QAppInit
+
+if _QAppInit.instance() is None:
+    _QAppInit.setAttribute(_QtCoreQt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
+
 
 class TestQuickAskSuite(unittest.TestCase):
     def test_load_config_valid_and_zero_models_allowed(self):
@@ -243,9 +249,9 @@ class TestQuickAskSuite(unittest.TestCase):
         self.assertLessEqual(wy3 + pad + card[1], 1040 - 8)
 
         # 4. 真实组件实例化检查：顶栏设置 Tooltip、菜单主文案不含括号、快捷键独立微胶囊、退出项警示标记
-        from PyQt5.QtWidgets import QApplication
+        from PyQt6.QtWidgets import QApplication
 
-        qt_app = QApplication.instance() or QApplication([])
+        qt_app = QApplication.instance() or QApplication(sys.argv)
         menu = tray_menu.FluentTrayMenu(smart_hotkey="Alt+Q", region_hotkey="Alt+Shift+Q")
         try:
             self.assertEqual(menu.header.btn_settings.toolTip(), "设置")
@@ -339,11 +345,11 @@ class TestQuickAskSuite(unittest.TestCase):
             self.assertEqual(reloaded["ui"]["theme"], "dark")
 
     def test_large_file_stream_cap_image_compress_and_capture_fallback(self):
-        from PyQt5.QtGui import QColor, QImage, QPixmap
-        from PyQt5.QtWidgets import QApplication
+        from PyQt6.QtGui import QColor, QImage, QPixmap
+        from PyQt6.QtWidgets import QApplication
         from capture import RegionCaptureOverlay
 
-        qt_app = QApplication.instance() or QApplication([])
+        qt_app = QApplication.instance() or QApplication(sys.argv)
         with tempfile.TemporaryDirectory() as td:
             # 1. 大文本文件仅流式读取上限字节并标记 truncated
             big_txt = Path(td) / "huge.log"
@@ -355,7 +361,7 @@ class TestQuickAskSuite(unittest.TestCase):
 
             # 2. 超高分辨率图片自动缩放压缩为 JPEG
             big_img_path = Path(td) / "huge.png"
-            qimg = QImage(2400, 1400, QImage.Format_RGB32)
+            qimg = QImage(2400, 1400, QImage.Format.Format_RGB32)
             qimg.fill(QColor("#336699"))
             self.assertTrue(qimg.save(str(big_img_path), "PNG"))
             res = providers._read_image_b64(str(big_img_path))
@@ -398,7 +404,7 @@ class TestQuickAskSuite(unittest.TestCase):
     def test_i18n_and_tray_menu_english_switch(self):
         import i18n
         import tray_menu
-        from PyQt5.QtWidgets import QApplication
+        from PyQt6.QtWidgets import QApplication
 
         self.assertIn(i18n.detect_system_lang(), ("zh", "en"))
         self.assertEqual(i18n.resolve_lang({"ui": {"lang": "en"}}), "en")
@@ -406,7 +412,7 @@ class TestQuickAskSuite(unittest.TestCase):
         self.assertEqual(i18n.t("tray_quit", "en"), "Quit QuickAsk")
         self.assertEqual(i18n.t("tray_quit", "zh"), "退出 QuickAsk")
 
-        qt_app = QApplication.instance() or QApplication([])
+        qt_app = QApplication.instance() or QApplication(sys.argv)
         menu = tray_menu.FluentTrayMenu(smart_hotkey="Alt+Q", region_hotkey="Alt+Shift+Q", lang="en")
         try:
             self.assertEqual(menu.header.btn_settings.toolTip(), "Settings")
@@ -671,7 +677,7 @@ class TestQuickAskSuite(unittest.TestCase):
 
     def test_standard_config_path_migration_autostart_and_dpi_guards(self):
         from unittest.mock import patch
-        from PyQt5.QtCore import QRect
+        from PyQt6.QtCore import QRect
         import capture
         import platform_utils
 
@@ -1562,12 +1568,12 @@ class TestQuickAskSuite(unittest.TestCase):
                     self.assertFalse(overlap_x > 0 and overlap_y > 0)
 
     def test_capture_toolbar_placement_and_action_dispatch(self):
-        from PyQt5.QtCore import QPoint, QRect
-        from PyQt5.QtGui import QColor, QPixmap
-        from PyQt5.QtWidgets import QApplication
+        from PyQt6.QtCore import QPoint, QRect
+        from PyQt6.QtGui import QColor, QPixmap
+        from PyQt6.QtWidgets import QApplication
         import capture
 
-        qt_app = QApplication.instance() or QApplication([])
+        qt_app = QApplication.instance() or QApplication(sys.argv)
         screen = QRect(0, 0, 1280, 720)
         bar_size = (340, 40)
 
@@ -1619,11 +1625,11 @@ class TestQuickAskSuite(unittest.TestCase):
             qt_app.processEvents()
 
     def test_pin_window_scale_opacity_and_signals(self):
-        from PyQt5.QtGui import QColor, QPixmap
-        from PyQt5.QtWidgets import QApplication
+        from PyQt6.QtGui import QColor, QPixmap
+        from PyQt6.QtWidgets import QApplication
         import pin_window
 
-        qt_app = QApplication.instance() or QApplication([])
+        qt_app = QApplication.instance() or QApplication(sys.argv)
         with tempfile.TemporaryDirectory() as td:
             img_path = Path(td) / "sample.png"
             pix = QPixmap(320, 200)
@@ -1667,11 +1673,11 @@ class TestQuickAskSuite(unittest.TestCase):
             mgr.close_all()
 
     def test_refboard_window_operations_qref_autosave_and_ai_bridge(self):
-        from PyQt5.QtGui import QColor, QPixmap
-        from PyQt5.QtWidgets import QApplication
+        from PyQt6.QtGui import QColor, QPixmap
+        from PyQt6.QtWidgets import QApplication
         import refboard_window
 
-        qt_app = QApplication.instance() or QApplication([])
+        qt_app = QApplication.instance() or QApplication(sys.argv)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             cfg_path = root / "config.json"
@@ -1737,11 +1743,11 @@ class TestQuickAskSuite(unittest.TestCase):
 
     def test_tray_menu_refboard_entry_and_app_capture_dispatch(self):
         from unittest.mock import Mock
-        from PyQt5.QtCore import QPoint
-        from PyQt5.QtWidgets import QApplication
+        from PyQt6.QtCore import QPoint
+        from PyQt6.QtWidgets import QApplication
         import tray_menu
 
-        qt_app = QApplication.instance() or QApplication([])
+        qt_app = QApplication.instance() or QApplication(sys.argv)
         menu = tray_menu.FluentTrayMenu(lang="zh")
         self.assertEqual(menu.item_refboard.title, "参考图画板")
         menu.set_language("en")
@@ -1775,13 +1781,13 @@ class TestQuickAskSuite(unittest.TestCase):
         qt_app.processEvents()
 
     def test_refboard_tight_pack_quarter_screen_dock_and_mouse_gestures(self):
-        from PyQt5.QtCore import QEvent, QPoint, Qt
-        from PyQt5.QtGui import QColor, QMouseEvent, QPixmap
-        from PyQt5.QtWidgets import QApplication, QGraphicsView
+        from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
+        from PyQt6.QtGui import QColor, QMouseEvent, QPixmap
+        from PyQt6.QtWidgets import QApplication, QGraphicsView
         import refboard_store
         import refboard_window
 
-        qt_app = QApplication.instance() or QApplication([])
+        qt_app = QApplication.instance() or QApplication(sys.argv)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             cfg_path = root / "config.json"
@@ -1808,8 +1814,8 @@ class TestQuickAskSuite(unittest.TestCase):
             board = refboard_window.RefBoardWindow(cfg_path, lang="zh", is_light=False)
             self.assertEqual(board.size(), expected_q.size())
             # FullViewportUpdate + NoDrag 彻底杜绝蓝灰条纹残影
-            self.assertEqual(board.view.viewportUpdateMode(), QGraphicsView.FullViewportUpdate)
-            self.assertEqual(board.view.dragMode(), QGraphicsView.NoDrag)
+            self.assertEqual(board.view.viewportUpdateMode(), QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
+            self.assertEqual(board.view.dragMode(), QGraphicsView.DragMode.NoDrag)
 
             # 空画板时悬浮胶囊默认可见
             board.show()
@@ -1854,18 +1860,18 @@ class TestQuickAskSuite(unittest.TestCase):
             sb_x0 = board.view.horizontalScrollBar().value()
             p_start = QPoint(80, 80)
             p_end = QPoint(140, 120)
-            board.view.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, p_start, board.view.mapToGlobal(p_start), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
-            board.view.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, p_end, board.view.mapToGlobal(p_end), Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
-            board.view.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, p_end, board.view.mapToGlobal(p_end), Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+            board.view.mousePressEvent(QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(p_start), QPointF(board.view.mapToGlobal(p_start)), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+            board.view.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, QPointF(p_end), QPointF(board.view.mapToGlobal(p_end)), Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+            board.view.mouseReleaseEvent(QMouseEvent(QEvent.Type.MouseButtonRelease, QPointF(p_end), QPointF(board.view.mapToGlobal(p_end)), Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
             self.assertNotEqual(board.view.horizontalScrollBar().value(), sb_x0)
 
             # 右键拖动移动整个画板窗口
             win_pos0 = board.pos()
             g0 = QPoint(300, 300)
             g1 = QPoint(350, 330)
-            board.view.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, p_start, g0, Qt.RightButton, Qt.RightButton, Qt.NoModifier))
-            board.view.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, p_end, g1, Qt.NoButton, Qt.RightButton, Qt.NoModifier))
-            board.view.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, p_end, g1, Qt.RightButton, Qt.NoButton, Qt.NoModifier))
+            board.view.mousePressEvent(QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(p_start), QPointF(g0), Qt.MouseButton.RightButton, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier))
+            board.view.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, QPointF(p_end), QPointF(g1), Qt.MouseButton.NoButton, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier))
+            board.view.mouseReleaseEvent(QMouseEvent(QEvent.Type.MouseButtonRelease, QPointF(p_end), QPointF(g1), Qt.MouseButton.RightButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
             self.assertEqual(board.pos(), win_pos0 + QPoint(50, 30))
 
             # Shift+左键框选选中两张图
@@ -1875,10 +1881,10 @@ class TestQuickAskSuite(unittest.TestCase):
             vp = board.view.viewport().rect()
             b0 = QPoint(10, 10)
             b1 = QPoint(vp.width() - 10, vp.height() - 10)
-            board.view.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, b0, board.view.mapToGlobal(b0), Qt.LeftButton, Qt.LeftButton, Qt.ShiftModifier))
+            board.view.mousePressEvent(QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(b0), QPointF(board.view.mapToGlobal(b0)), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier))
             self.assertTrue(board.view.is_box_selecting)
-            board.view.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, b1, board.view.mapToGlobal(b1), Qt.NoButton, Qt.LeftButton, Qt.ShiftModifier))
-            board.view.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, b1, board.view.mapToGlobal(b1), Qt.LeftButton, Qt.NoButton, Qt.ShiftModifier))
+            board.view.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, QPointF(b1), QPointF(board.view.mapToGlobal(b1)), Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier))
+            board.view.mouseReleaseEvent(QMouseEvent(QEvent.Type.MouseButtonRelease, QPointF(b1), QPointF(board.view.mapToGlobal(b1)), Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.ShiftModifier))
             self.assertFalse(board.view.is_box_selecting)
             self.assertEqual(len(board.selected_image_items()), 2)
 
@@ -1886,14 +1892,14 @@ class TestQuickAskSuite(unittest.TestCase):
             qt_app.processEvents()
 
     def test_pin_smooth_scaling_hidpi_rotate_small_capsule_and_refboard_pro_ux(self):
-        from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, Qt
-        from PyQt5.QtGui import QColor, QKeyEvent, QMouseEvent, QPixmap
-        from PyQt5.QtWidgets import QApplication
+        from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+        from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPixmap
+        from PyQt6.QtWidgets import QApplication
         import capture
         import pin_window
         import refboard_window
 
-        qt_app = QApplication.instance() or QApplication([])
+        qt_app = QApplication.instance() or QApplication(sys.argv)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
 
@@ -1960,9 +1966,9 @@ class TestQuickAskSuite(unittest.TestCase):
             board.scene.clearSelection()
             it_target.setSelected(True)
             pos0 = QPointF(it_target.pos())
-            board.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Right, Qt.NoModifier))
+            board.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier))
             self.assertAlmostEqual(it_target.pos().x(), pos0.x() + 4.0, places=2)
-            board.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Down, Qt.ShiftModifier))
+            board.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Down, Qt.KeyboardModifier.ShiftModifier))
             self.assertAlmostEqual(it_target.pos().y(), pos0.y() + 20.0, places=2)
 
             sc0 = it_target.scale_factor
@@ -2001,26 +2007,26 @@ class TestQuickAskSuite(unittest.TestCase):
             self.assertEqual(overlay._detect_selection_edge(QPoint(300, 180), overlay._selection_rect()), "r")
             self.assertEqual(overlay._detect_selection_edge(QPoint(300, 260), overlay._selection_rect()), "br")
             # 模拟拉右边向右扩 40px
-            overlay.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, QPoint(300, 180), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
-            overlay.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, QPoint(340, 180), Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
-            overlay.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, QPoint(340, 180), Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+            overlay.mousePressEvent(QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(300, 180), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+            overlay.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, QPointF(340, 180), Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+            overlay.mouseReleaseEvent(QMouseEvent(QEvent.Type.MouseButtonRelease, QPointF(340, 180), Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
             self.assertEqual(overlay._selection_rect().right(), 340)
 
             got_actions = []
             overlay.captured_action.connect(lambda act, p, _pt: got_actions.append((act, p)))
-            overlay.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Return, Qt.NoModifier))
+            overlay.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier))
             self.assertEqual(len(got_actions), 1)
             self.assertEqual(got_actions[0][0], "board")
             qt_app.processEvents()
 
     def test_refboard_arrow_key_nudge_with_focused_view_does_not_scroll_canvas(self):
-        from PyQt5.QtCore import QPointF, Qt
-        from PyQt5.QtGui import QColor, QPixmap
-        from PyQt5.QtTest import QTest
-        from PyQt5.QtWidgets import QApplication
+        from PyQt6.QtCore import QPointF, Qt
+        from PyQt6.QtGui import QColor, QPixmap
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QApplication
         import refboard_window
 
-        qt_app = QApplication.instance() or QApplication([])
+        qt_app = QApplication.instance() or QApplication(sys.argv)
         with tempfile.TemporaryDirectory() as td:
             board = refboard_window.RefBoardWindow(Path(td) / "config.json", lang="zh", is_light=False)
             board.open_board()
@@ -2035,7 +2041,7 @@ class TestQuickAskSuite(unittest.TestCase):
 
             # 真实鼠标点击选中 it1，使焦点落在 RefBoardView（QGraphicsView）上
             it1_vp = board.view.mapFromScene(it1.image_scene_rect().center())
-            QTest.mouseClick(board.view.viewport(), Qt.LeftButton, Qt.NoModifier, it1_vp)
+            QTest.mouseClick(board.view.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, it1_vp)
             board.view.setFocus()
             qt_app.processEvents()
             self.assertTrue(it1.isSelected())
@@ -2047,7 +2053,7 @@ class TestQuickAskSuite(unittest.TestCase):
             center0 = board.view.mapToScene(board.view.viewport().rect().center())
 
             # 按左方向键：仅选中图向左移 4px，画布滚动条与未选中图绝对不动
-            QTest.keyClick(board.view, Qt.Key_Left)
+            QTest.keyClick(board.view, Qt.Key.Key_Left)
             qt_app.processEvents()
             self.assertAlmostEqual(it1.pos().x(), p1_0.x() - 4.0, places=2)
             self.assertAlmostEqual(it1.pos().y(), p1_0.y(), places=2)
@@ -2058,21 +2064,21 @@ class TestQuickAskSuite(unittest.TestCase):
             self.assertAlmostEqual(center1.y(), center0.y(), places=2)
 
             # 按右方向键：向右移 4px 回到原点；Shift+上/下：各移 20px
-            QTest.keyClick(board.view, Qt.Key_Right)
-            QTest.keyClick(board.view, Qt.Key_Up, Qt.ShiftModifier)
+            QTest.keyClick(board.view, Qt.Key.Key_Right)
+            QTest.keyClick(board.view, Qt.Key.Key_Up, Qt.KeyboardModifier.ShiftModifier)
             qt_app.processEvents()
             self.assertAlmostEqual(it1.pos().x(), p1_0.x(), places=2)
             self.assertAlmostEqual(it1.pos().y(), p1_0.y() - 20.0, places=2)
             self.assertEqual((board.view.horizontalScrollBar().value(), board.view.verticalScrollBar().value()), sb0)
 
-            QTest.keyClick(board.view, Qt.Key_Down, Qt.ShiftModifier)
+            QTest.keyClick(board.view, Qt.Key.Key_Down, Qt.KeyboardModifier.ShiftModifier)
             qt_app.processEvents()
             self.assertAlmostEqual(it1.pos().y(), p1_0.y(), places=2)
 
             # 旋转 90° 并镜像后按左方向键仍严格向左移（不受局部变换干扰）
             it1.rotate_by(90.0)
             it1.toggle_flip_x()
-            QTest.keyClick(board.view, Qt.Key_Left, Qt.ShiftModifier)
+            QTest.keyClick(board.view, Qt.Key.Key_Left, Qt.KeyboardModifier.ShiftModifier)
             qt_app.processEvents()
             self.assertAlmostEqual(it1.pos().x(), p1_0.x() - 20.0, places=2)
             self.assertEqual((board.view.horizontalScrollBar().value(), board.view.verticalScrollBar().value()), sb0)
@@ -2081,7 +2087,7 @@ class TestQuickAskSuite(unittest.TestCase):
             it2.setSelected(True)
             p1_m = QPointF(it1.pos())
             p2_m = QPointF(it2.pos())
-            QTest.keyClick(board.view, Qt.Key_Right)
+            QTest.keyClick(board.view, Qt.Key.Key_Right)
             qt_app.processEvents()
             self.assertAlmostEqual(it1.pos().x(), p1_m.x() + 4.0, places=2)
             self.assertAlmostEqual(it2.pos().x(), p2_m.x() + 4.0, places=2)
@@ -2090,15 +2096,15 @@ class TestQuickAskSuite(unittest.TestCase):
             # 无选中图时按方向键/翻页键也不允许隐藏滚动条移动画布
             board.scene.clearSelection()
             p1_u = QPointF(it1.pos())
-            for k in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_PageUp, Qt.Key_PageDown):
+            for k in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
                 QTest.keyClick(board.view, k)
             qt_app.processEvents()
             self.assertEqual(it1.pos(), p1_u)
             self.assertEqual((board.view.horizontalScrollBar().value(), board.view.verticalScrollBar().value()), sb0)
 
             # 长按方向键（35 次 AutoRepeat）合并为 1 步撤销历史，既不冲爆 30 步撤销栈也不丢失先前删除记录
-            from PyQt5.QtCore import QEvent
-            from PyQt5.QtGui import QKeyEvent
+            from PyQt6.QtCore import QEvent
+            from PyQt6.QtGui import QKeyEvent
 
             board.scene.clearSelection()
             it2.setSelected(True)
@@ -2109,7 +2115,7 @@ class TestQuickAskSuite(unittest.TestCase):
             x_before_hold = it_left.pos().x()
             undo_depth_before = len(board._undo_stack)
             for idx in range(35):
-                ev = QKeyEvent(QEvent.KeyPress, Qt.Key_Right, Qt.NoModifier, "", idx > 0)
+                ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier, "", idx > 0)
                 QApplication.sendEvent(board.view, ev)
             qt_app.processEvents()
             self.assertAlmostEqual(it_left.pos().x(), x_before_hold + 35 * 4.0, places=2)
@@ -2127,20 +2133,20 @@ class TestQuickAskSuite(unittest.TestCase):
             qt_app.processEvents()
 
     @unittest.skipIf(
-        os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen",
-        "QWebEngineView + Win32 Z-order test requires a real desktop display",
+        os.name != "nt" or os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen",
+        "QWebEngineView + Win32 Z-order test requires a real Windows desktop display",
     )
     def test_topmost_refboard_and_pin_ask_ai_raises_popup_above_both(self):
         import ctypes
         import os
-        from PyQt5.QtCore import QPoint, QPointF, Qt
-        from PyQt5.QtGui import QColor, QPixmap
-        from PyQt5.QtTest import QTest
-        from PyQt5.QtWidgets import QApplication
+        from PyQt6.QtCore import QPoint, QPointF, Qt
+        from PyQt6.QtGui import QColor, QPixmap
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QApplication
         import pin_window
         import refboard_window
 
-        qt_app = QApplication.instance() or QApplication([])
+        qt_app = QApplication.instance() or QApplication(sys.argv)
 
         def _win_z_ranks(*hwnds: int):
             u = ctypes.WinDLL("user32", use_last_error=True)
@@ -2208,7 +2214,7 @@ class TestQuickAskSuite(unittest.TestCase):
                 menu.popup_at(board.mapToGlobal(QPoint(180, 180)))
                 qt_app.processEvents()
                 ask_row_pt = menu._row_rects[0].center().toPoint()
-                QTest.mouseClick(menu, Qt.LeftButton, Qt.NoModifier, ask_row_pt)
+                QTest.mouseClick(menu, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, ask_row_pt)
                 qt_app.processEvents()
                 QTest.qWait(40)
 
@@ -2234,12 +2240,12 @@ class TestQuickAskSuite(unittest.TestCase):
                 pin_win._hovered = True
                 _cap, btns = pin_win._overlay_capsule_and_buttons()
                 ask_rect = dict(btns)["ask"]
-                QTest.mousePress(pin_win, Qt.LeftButton, Qt.NoModifier, ask_rect.center().toPoint())
-                QTest.mouseRelease(pin_win, Qt.LeftButton, Qt.NoModifier, QPoint(2, 2))
+                QTest.mousePress(pin_win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, ask_rect.center().toPoint())
+                QTest.mouseRelease(pin_win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(2, 2))
                 qt_app.processEvents()
                 self.assertFalse(popup.isVisible())
 
-                QTest.mouseClick(pin_win, Qt.LeftButton, Qt.NoModifier, ask_rect.center().toPoint())
+                QTest.mouseClick(pin_win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, ask_rect.center().toPoint())
                 qt_app.processEvents()
                 QTest.qWait(40)
                 self.assertTrue(popup.isVisible())
@@ -2336,13 +2342,13 @@ class TestQuickAskSuite(unittest.TestCase):
                 qt_app.processEvents()
 
     def test_pin_ctrl_drag_out_mime_autoclose_and_cancel_recovery(self) -> None:
-        from PyQt5.QtCore import QEvent, QPoint, Qt
-        from PyQt5.QtGui import QColor, QImage, QMouseEvent, QPixmap
-        from PyQt5.QtWidgets import QApplication
+        from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
+        from PyQt6.QtGui import QColor, QImage, QMouseEvent, QPixmap
+        from PyQt6.QtWidgets import QApplication
         import pin_window
         import ui_popup
 
-        qt_app = QApplication.instance() or QApplication([])
+        qt_app = QApplication.instance() or QApplication(sys.argv)
 
         class _FakeDrag:
             def __init__(self, action_to_return: Qt.DropAction) -> None:
@@ -2361,7 +2367,7 @@ class TestQuickAskSuite(unittest.TestCase):
             def setHotSpot(self, pt) -> None:
                 self.hotspot = pt
 
-            def exec_(self, supported) -> Qt.DropAction:
+            def exec(self, supported) -> Qt.DropAction:
                 self.supported = supported
                 return self.action_to_return
 
@@ -2393,19 +2399,19 @@ class TestQuickAskSuite(unittest.TestCase):
             self.assertLessEqual(preview.width(), 140)
             self.assertLessEqual(preview.height(), 140)
 
-            # 2. 模拟拖放取消（Qt.IgnoreAction）：贴屏不关闭且透明度恢复原值
-            fake_cancel = _FakeDrag(Qt.IgnoreAction)
+            # 2. 模拟拖放取消（Qt.DropAction.IgnoreAction）：贴屏不关闭且透明度恢复原值
+            fake_cancel = _FakeDrag(Qt.DropAction.IgnoreAction)
             res_cancel = win.start_external_drag(drag_factory=lambda _w: fake_cancel)
             qt_app.processEvents()
-            self.assertEqual(res_cancel, Qt.IgnoreAction)
-            self.assertEqual(fake_cancel.supported, Qt.CopyAction)
+            self.assertEqual(res_cancel, Qt.DropAction.IgnoreAction)
+            self.assertEqual(fake_cancel.supported, Qt.DropAction.CopyAction)
             self.assertTrue(win.isVisible())
             self.assertAlmostEqual(win.windowOpacity(), 0.85, places=2)
 
-            # 3. 模拟 Ctrl + 左键按住并移动超阈值，且目标接受拖放（Qt.CopyAction）→ 自动关闭贴屏且临时 PNG 仍保留
+            # 3. 模拟 Ctrl + 左键按住并移动超阈值，且目标接受拖放（Qt.DropAction.CopyAction）→ 自动关闭贴屏且临时 PNG 仍保留
             closed_flags: List[bool] = []
             win.closed.connect(lambda _w: closed_flags.append(True))
-            fake_ok = _FakeDrag(Qt.CopyAction)
+            fake_ok = _FakeDrag(Qt.DropAction.CopyAction)
             orig_start = win.start_external_drag
             triggered: List[bool] = []
 
@@ -2415,21 +2421,21 @@ class TestQuickAskSuite(unittest.TestCase):
 
             win.start_external_drag = _wrapped_start  # type: ignore[method-assign]
             center = QPoint(win.width() // 2, win.height() // 2)
-            press = QMouseEvent(QEvent.MouseButtonPress, center, Qt.LeftButton, Qt.LeftButton, Qt.ControlModifier)
+            press = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(center), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier)
             win.mousePressEvent(press)
             self.assertTrue(win._drag_out_pending)
             self.assertFalse(win._dragging)
 
             # 小幅移动不触发（防误触）
             tiny_move = QMouseEvent(
-                QEvent.MouseMove, center + QPoint(1, 1), Qt.NoButton, Qt.LeftButton, Qt.ControlModifier
+                QEvent.Type.MouseMove, QPointF(center + QPoint(1, 1)), Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier
             )
             win.mouseMoveEvent(tiny_move)
             self.assertEqual(triggered, [])
 
             # 超过阈值立即触发并自动关闭贴屏
             big_move = QMouseEvent(
-                QEvent.MouseMove, center + QPoint(24, 12), Qt.NoButton, Qt.LeftButton, Qt.ControlModifier
+                QEvent.Type.MouseMove, QPointF(center + QPoint(24, 12)), Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier
             )
             win.mouseMoveEvent(big_move)
             qt_app.processEvents()
@@ -2440,6 +2446,82 @@ class TestQuickAskSuite(unittest.TestCase):
             if not pin_window._is_qt_deleted(win):
                 win.close()
                 qt_app.processEvents()
+
+    def test_cross_platform_autostart_proxy_hotkeys_and_capture(self):
+        """验证 macOS / Linux 开机自启文件、scutil 代理解析、pynput 热键转换及跨平台降级逻辑。"""
+        import plistlib
+        import platform_utils
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td).resolve()
+            # 1. macOS LaunchAgents .plist 开启、读取与关闭
+            self.assertFalse(platform_utils.is_auto_start_enabled("QuickAsk", platform_override="darwin", home_dir=fake_home))
+            ok, err = platform_utils.set_auto_start_enabled(
+                True,
+                command='"/Applications/QuickAsk.app/Contents/MacOS/QuickAsk" --silent',
+                app_name="QuickAsk",
+                platform_override="darwin",
+                home_dir=fake_home,
+            )
+            self.assertTrue(ok, err)
+            self.assertTrue(platform_utils.is_auto_start_enabled("QuickAsk", platform_override="darwin", home_dir=fake_home))
+            plist_file = fake_home / "Library" / "LaunchAgents" / "io.quickask.quickask.plist"
+            self.assertTrue(plist_file.is_file())
+            plist_data = plistlib.loads(plist_file.read_bytes())
+            self.assertEqual(plist_data["ProgramArguments"], ["/Applications/QuickAsk.app/Contents/MacOS/QuickAsk", "--silent"])
+            self.assertTrue(plist_data["RunAtLoad"])
+            ok, err = platform_utils.set_auto_start_enabled(False, app_name="QuickAsk", platform_override="darwin", home_dir=fake_home)
+            self.assertTrue(ok, err)
+            self.assertFalse(plist_file.exists())
+
+            # 2. Linux XDG autostart .desktop 开启、读取与关闭
+            self.assertFalse(platform_utils.is_auto_start_enabled("QuickAsk", platform_override="linux", home_dir=fake_home))
+            ok, err = platform_utils.set_auto_start_enabled(
+                True,
+                command='"/opt/QuickAsk/QuickAsk" --silent',
+                app_name="QuickAsk",
+                platform_override="linux",
+                home_dir=fake_home,
+            )
+            self.assertTrue(ok, err)
+            self.assertTrue(platform_utils.is_auto_start_enabled("QuickAsk", platform_override="linux", home_dir=fake_home))
+            desktop_file = fake_home / ".config" / "autostart" / "quickask.desktop"
+            self.assertTrue(desktop_file.is_file())
+            self.assertIn('Exec="/opt/QuickAsk/QuickAsk" --silent', desktop_file.read_text(encoding="utf-8"))
+            ok, err = platform_utils.set_auto_start_enabled(False, app_name="QuickAsk", platform_override="linux", home_dir=fake_home)
+            self.assertTrue(ok, err)
+            self.assertFalse(desktop_file.exists())
+
+        # 3. macOS scutil --proxy 解析（HTTPS / SOCKS / 未启用）
+        sample_http = """
+        <dictionary> {
+          HTTPEnable : 1
+          HTTPPort : 7890
+          HTTPProxy : 127.0.0.1
+          HTTPSEnable : 1
+          HTTPSPort : 7890
+          HTTPSProxy : 127.0.0.1
+        }
+        """
+        self.assertEqual(providers._parse_macos_scutil_proxy(sample_http), (True, "http://127.0.0.1:7890"))
+        sample_socks = """
+        <dictionary> {
+          HTTPEnable : 0
+          SOCKSEnable : 1
+          SOCKSPort : 1080
+          SOCKSProxy : 127.0.0.1
+        }
+        """
+        self.assertEqual(providers._parse_macos_scutil_proxy(sample_socks), (True, "socks5://127.0.0.1:1080"))
+        self.assertEqual(providers._parse_macos_scutil_proxy("HTTPEnable : 0"), (False, ""))
+
+        # 4. 跨平台热键别名解析与 pynput 语法转换
+        self.assertEqual(qa_app.normalize_hotkey_spec("option+shift+q"), "Alt+Shift+Q")
+        self.assertEqual(qa_app.normalize_hotkey_spec("cmd+f1"), "Win+F1")
+        self.assertEqual(qa_app.hotkey_spec_to_pynput("Alt+Q"), "<alt>+q")
+        self.assertEqual(qa_app.hotkey_spec_to_pynput("Alt+Shift+Q"), "<alt>+<shift>+q")
+        self.assertEqual(qa_app.hotkey_spec_to_pynput("Cmd+F1"), "<cmd>+<f1>")
+        self.assertEqual(qa_app.hotkey_spec_to_pynput("Ctrl+Option+9"), "<ctrl>+<alt>+9")
 
 
 if __name__ == "__main__":

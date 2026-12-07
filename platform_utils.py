@@ -12,11 +12,13 @@ from __future__ import annotations
 import ctypes
 import os
 from pathlib import Path
+import plistlib
 import re
+import shlex
 import subprocess
 import sys
 import time
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 KEYRING_SERVICE = "QuickAsk"
 
@@ -305,9 +307,9 @@ def set_window_topmost_native(widget, pinned: bool, *, allow_hidden: bool = Fals
     if not allow_hidden and not widget.isVisible():
         return False
     try:
-        from PyQt5.QtCore import Qt
+        from PyQt6.QtCore import Qt
 
-        if allow_hidden and not widget.isVisible() and not widget.testAttribute(Qt.WA_WState_Created):
+        if allow_hidden and not widget.isVisible() and not widget.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
             return False
         hwnd = int(widget.winId())
         HWND_TOPMOST = ctypes.c_void_p(-1)
@@ -477,76 +479,199 @@ def get_app_launch_command(base_dir: Path, config_path: Optional[Path] = None) -
     return f'"{runner}" "{entry}"{config_arg} --silent'
 
 
+def _slugify_app_name(app_name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", (app_name or "QuickAsk").strip()).strip("-")
+    return (cleaned or "quickask").lower()
+
+
+def _macos_launch_agent_path(app_name: str = "QuickAsk", *, home_dir: Optional[Path] = None) -> Path:
+    home = Path(home_dir) if home_dir is not None else Path.home()
+    slug = _slugify_app_name(app_name)
+    return home / "Library" / "LaunchAgents" / f"io.quickask.{slug}.plist"
+
+
+def _linux_autostart_path(app_name: str = "QuickAsk", *, home_dir: Optional[Path] = None) -> Path:
+    home = Path(home_dir) if home_dir is not None else Path.home()
+    slug = _slugify_app_name(app_name)
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
+    cfg_root = Path(xdg_cfg) if (xdg_cfg and home_dir is None) else (home / ".config")
+    return cfg_root / "autostart" / f"{slug}.desktop"
+
+
+def _split_launch_command(command: str) -> List[str]:
+    return [tok for tok in shlex.split(command, posix=True) if tok]
+
+
+def _read_registered_auto_start_command(
+    app_name: str = "QuickAsk",
+    *,
+    platform_override: Optional[str] = None,
+    home_dir: Optional[Path] = None,
+) -> str:
+    plat = platform_override or ("nt" if os.name == "nt" else sys.platform)
+    if plat == "nt":
+        try:
+            import winreg
+            key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as key:
+                val, _ = winreg.QueryValueEx(key, app_name)
+                return str(val or "").strip()
+        except OSError:
+            return ""
+    if plat == "darwin":
+        plist_path = _macos_launch_agent_path(app_name, home_dir=home_dir)
+        if not plist_path.is_file():
+            return ""
+        try:
+            data = plistlib.loads(plist_path.read_bytes())
+            args = data.get("ProgramArguments")
+            if isinstance(args, list) and args:
+                return " ".join(shlex.quote(str(a)) for a in args)
+        except Exception:
+            return ""
+        return ""
+    desktop_path = _linux_autostart_path(app_name, home_dir=home_dir)
+    if not desktop_path.is_file():
+        return ""
+    try:
+        for line in desktop_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("Exec="):
+                return line[5:].strip()
+    except OSError:
+        return ""
+    return ""
+
+
 def sync_auto_start_command_if_enabled(
     base_dir: Path,
     config_path: Optional[Path] = None,
     app_name: str = "QuickAsk",
+    *,
+    platform_override: Optional[str] = None,
+    home_dir: Optional[Path] = None,
 ) -> bool:
     """只有当前运行的配置与开机自启使用的配置一致时，才自动更新启动命令。"""
-    if os.name != "nt" or not is_auto_start_enabled(app_name):
+    if not is_auto_start_enabled(app_name, platform_override=platform_override, home_dir=home_dir):
         return False
     desired = get_app_launch_command(base_dir, config_path=config_path)
     try:
-        import winreg
-        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as key:
-            current, _ = winreg.QueryValueEx(key, app_name)
-        current = str(current or "").strip()
-        if current == desired:
+        current = _read_registered_auto_start_command(
+            app_name,
+            platform_override=platform_override,
+            home_dir=home_dir,
+        )
+        if not current or current == desired:
             return False
         default_config = resolve_default_config_path(base_dir).resolve()
         active_config = Path(config_path).resolve() if config_path is not None else default_config
         # QuickAsk 生成的自启命令将带引号的配置路径放在 --silent 前。
-        registered = re.search(r'\s--config\s+"([^"]+)"\s+--silent$', current)
+        registered = re.search(r'\s--config\s+["\']?([^"\']+)["\']?\s+--silent$', current)
         if not registered and re.search(r'\s--config(?:\s|=)', current):
             return False
         registered_config = Path(registered.group(1)).resolve() if registered else default_config
         if registered_config != active_config:
             return False
-        ok, _ = set_auto_start_enabled(True, command=desired, app_name=app_name)
+        ok, _ = set_auto_start_enabled(
+            True,
+            command=desired,
+            app_name=app_name,
+            platform_override=platform_override,
+            home_dir=home_dir,
+        )
         return ok
     except (OSError, ValueError):
         return False
 
 
-def is_auto_start_enabled(app_name: str = "QuickAsk") -> bool:
-    """检查当前 Windows 用户注册表 Run 项是否已启用开机自启。"""
-    if os.name != "nt":
-        return False
-    try:
-        import winreg
-        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as key:
-            val, _ = winreg.QueryValueEx(key, app_name)
-            return bool(str(val or "").strip())
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return False
+def is_auto_start_enabled(
+    app_name: str = "QuickAsk",
+    *,
+    platform_override: Optional[str] = None,
+    home_dir: Optional[Path] = None,
+) -> bool:
+    """检查当前用户是否已启用开机自启（Windows 注册表 / macOS LaunchAgents / Linux autostart）。"""
+    return bool(
+        _read_registered_auto_start_command(
+            app_name,
+            platform_override=platform_override,
+            home_dir=home_dir,
+        )
+    )
 
 
 def set_auto_start_enabled(
     enabled: bool,
     command: str = "",
     app_name: str = "QuickAsk",
+    *,
+    platform_override: Optional[str] = None,
+    home_dir: Optional[Path] = None,
 ) -> Tuple[bool, str]:
-    """开启或关闭 Windows 当前用户开机自动启动（无需管理员权限）。"""
-    if os.name != "nt":
-        return False, "Auto-start toggle is currently supported on Windows only."
-    try:
-        import winreg
-        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
+    """开启或关闭当前用户开机自动启动（Windows / macOS / Linux，无需管理员权限）。"""
+    plat = platform_override or ("nt" if os.name == "nt" else sys.platform)
+    if plat == "nt":
+        try:
+            import winreg
+            key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
+                if enabled:
+                    cmd = (command or "").strip()
+                    if not cmd:
+                        return False, "Missing launch command"
+                    winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, cmd)
+                else:
+                    try:
+                        winreg.DeleteValue(key, app_name)
+                    except FileNotFoundError:
+                        pass
+            return True, ""
+        except OSError as exc:
+            return False, str(exc)
+
+    if plat == "darwin":
+        plist_path = _macos_launch_agent_path(app_name, home_dir=home_dir)
+        try:
             if enabled:
                 cmd = (command or "").strip()
                 if not cmd:
                     return False, "Missing launch command"
-                winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, cmd)
+                args = _split_launch_command(cmd)
+                if not args:
+                    return False, "Invalid launch command"
+                plist_path.parent.mkdir(parents=True, exist_ok=True)
+                payload = {
+                    "Label": f"io.quickask.{_slugify_app_name(app_name)}",
+                    "ProgramArguments": args,
+                    "RunAtLoad": True,
+                }
+                plist_path.write_bytes(plistlib.dumps(payload))
             else:
-                try:
-                    winreg.DeleteValue(key, app_name)
-                except FileNotFoundError:
-                    pass
+                if plist_path.exists():
+                    plist_path.unlink()
+            return True, ""
+        except (OSError, ValueError) as exc:
+            return False, str(exc)
+
+    desktop_path = _linux_autostart_path(app_name, home_dir=home_dir)
+    try:
+        if enabled:
+            cmd = (command or "").strip()
+            if not cmd:
+                return False, "Missing launch command"
+            desktop_path.parent.mkdir(parents=True, exist_ok=True)
+            content = (
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                f"Name={app_name}\n"
+                "Comment=QuickAsk Floating Desktop AI Assistant\n"
+                f"Exec={cmd}\n"
+                "Terminal=false\n"
+                "X-GNOME-Autostart-enabled=true\n"
+            )
+            desktop_path.write_text(content, encoding="utf-8")
+        else:
+            if desktop_path.exists():
+                desktop_path.unlink()
         return True, ""
     except OSError as exc:
         return False, str(exc)

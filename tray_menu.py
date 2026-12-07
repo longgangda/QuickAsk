@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 from typing import List, Optional, Tuple
 
-from PyQt5.QtCore import (
+from PyQt6.QtCore import (
     QEasingCurve,
     QPoint,
     QPointF,
@@ -26,7 +26,7 @@ from PyQt5.QtCore import (
     QVariantAnimation,
     pyqtSignal,
 )
-from PyQt5.QtGui import (
+from PyQt6.QtGui import (
     QBrush,
     QColor,
     QCursor,
@@ -39,7 +39,7 @@ from PyQt5.QtGui import (
     QPainterPath,
     QPen,
 )
-from PyQt5.QtWidgets import (
+from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
     QSizePolicy,
@@ -129,10 +129,10 @@ def compute_tray_menu_position(
 def _draw_linear_icon(painter: QPainter, kind: str, rect: QRectF, color: QColor) -> None:
     """绘制 16px 统一线性矢量图标（抗锯齿圆角笔触，高 DPI 零发虚）。"""
     painter.save()
-    painter.setRenderHint(QPainter.Antialiasing, True)
-    pen = QPen(color, 1.45, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(color, 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
     painter.setPen(pen)
-    painter.setBrush(Qt.NoBrush)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
 
     cx = rect.center().x()
     cy = rect.center().y()
@@ -225,7 +225,7 @@ class _HairlineDivider(QWidget):
         super().__init__(parent)
         self._is_light = bool(is_light)
         self.setFixedHeight(9)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
     def set_theme(self, is_light: bool) -> None:
         self._is_light = bool(is_light)
@@ -233,7 +233,7 @@ class _HairlineDivider(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         y = self.height() // 2
         col = QColor(15, 23, 42, 18) if self._is_light else QColor(255, 255, 255, 19)
         painter.setPen(QPen(col, 1))
@@ -249,7 +249,7 @@ class _HeaderIconButton(QWidget):
         super().__init__(parent)
         self._is_light = bool(is_light)
         self.setFixedSize(26, 26)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(tooltip)
         self.setMouseTracking(True)
 
@@ -257,7 +257,7 @@ class _HeaderIconButton(QWidget):
         self._pressed = False
         self._anim = QVariantAnimation(self)
         self._anim.setDuration(140)
-        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.valueChanged.connect(self._on_anim_value)
 
     def set_theme(self, is_light: bool) -> None:
@@ -289,7 +289,7 @@ class _HeaderIconButton(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton:
             self._pressed = True
             self.update()
             event.accept()
@@ -300,7 +300,7 @@ class _HeaderIconButton(QWidget):
         was_pressed = self._pressed
         self._pressed = False
         self.update()
-        if was_pressed and event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
+        if was_pressed and event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
             self.clicked.emit()
             event.accept()
             return
@@ -308,7 +308,7 @@ class _HeaderIconButton(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         t = self._hover_progress
         if self._pressed:
@@ -362,8 +362,8 @@ class _FluentMenuItem(QWidget):
         self._is_light = bool(is_light)
 
         self.setFixedHeight(ITEM_HEIGHT)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMouseTracking(True)
 
         self._hover_progress = 0.0
@@ -372,17 +372,17 @@ class _FluentMenuItem(QWidget):
 
         self._anim = QVariantAnimation(self)
         self._anim.setDuration(140)
-        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.valueChanged.connect(self._on_anim_value)
 
         self._title_font = QFont("Microsoft YaHei UI")
         self._title_font.setPixelSize(13)
-        self._title_font.setWeight(QFont.Normal)
+        self._title_font.setWeight(QFont.Weight.Normal)
 
         self._kbd_font = QFont("Consolas")
-        self._kbd_font.setStyleHint(QFont.Monospace)
+        self._kbd_font.setStyleHint(QFont.StyleHint.Monospace)
         self._kbd_font.setPixelSize(10)
-        self._kbd_font.setWeight(QFont.Medium)
+        self._kbd_font.setWeight(QFont.Weight.Medium)
 
     def set_shortcut(self, shortcut: str) -> None:
         self.shortcut = (shortcut or "").strip()
@@ -423,7 +423,7 @@ class _FluentMenuItem(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton:
             self._pressed = True
             self.update()
             event.accept()
@@ -434,7 +434,7 @@ class _FluentMenuItem(QWidget):
         was_pressed = self._pressed
         self._pressed = False
         self.update()
-        if was_pressed and event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
+        if was_pressed and event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
             self.clicked.emit()
             event.accept()
             return
@@ -442,8 +442,8 @@ class _FluentMenuItem(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.setRenderHint(QPainter.TextAntialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
         t = self._hover_progress
         w = float(self.width())
@@ -518,7 +518,7 @@ class _FluentMenuItem(QWidget):
             painter.drawRoundedRect(pill_rect, 5.0, 5.0)
 
             painter.setPen(pill_fg)
-            painter.drawText(pill_rect, Qt.AlignCenter, self.shortcut)
+            painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, self.shortcut)
             text_right = pill_x - 8.0
         else:
             text_right = right_edge
@@ -528,7 +528,7 @@ class _FluentMenuItem(QWidget):
         text_rect = QRectF(text_left, 0.0, max(10.0, text_right - text_left), h)
         painter.setFont(self._title_font)
         painter.setPen(text_color)
-        painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, self.title)
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.title)
 
 
 class _TrayHeaderBar(QWidget):
@@ -540,7 +540,7 @@ class _TrayHeaderBar(QWidget):
         super().__init__(parent)
         self._is_light = bool(is_light)
         self.setFixedHeight(HEADER_HEIGHT)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         layout = QHBoxLayout(self)
         # 按钮宽 26px，左 margin=5px 时图标中轴正好落在 x=18，与下方菜单项 16px 图标中轴严丝合缝对齐
@@ -549,12 +549,12 @@ class _TrayHeaderBar(QWidget):
 
         self.btn_settings = _HeaderIconButton("设置", self, is_light=self._is_light)
         self.btn_settings.clicked.connect(self.settings_clicked.emit)
-        layout.addWidget(self.btn_settings, 0, Qt.AlignLeft | Qt.AlignVCenter)
+        layout.addWidget(self.btn_settings, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         layout.addStretch(1)
 
         self._brand_font = QFont("Segoe UI")
         self._brand_font.setPixelSize(12)
-        self._brand_font.setWeight(QFont.DemiBold)
+        self._brand_font.setWeight(QFont.Weight.DemiBold)
 
     def set_theme(self, is_light: bool) -> None:
         self._is_light = bool(is_light)
@@ -566,8 +566,8 @@ class _TrayHeaderBar(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.setRenderHint(QPainter.TextAntialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
         # 右侧轻量化 QuickAsk 标题 + 翡翠绿柔和在线微点
         painter.setFont(self._brand_font)
@@ -580,12 +580,12 @@ class _TrayHeaderBar(QWidget):
 
         brand_col = QColor(51, 65, 85, 205) if self._is_light else QColor(218, 224, 236, 152)
         painter.setPen(brand_col)
-        painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignRight, label)
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, label)
 
         # 在线状态微点（翡翠绿 + 极淡光晕）
         dot_cx = text_x - 8.5
         dot_cy = self.height() / 2.0
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         if self._is_light:
             painter.setBrush(QColor(16, 185, 129, 44))
             painter.drawEllipse(QPointF(dot_cx, dot_cy), 4.4, 4.4)
@@ -621,18 +621,18 @@ class FluentTrayMenu(QWidget):
         self._lang = "en" if lang == "en" else "zh"
         self._is_light = bool(is_light)
         self.setWindowFlags(
-            Qt.Popup
-            | Qt.FramelessWindowHint
-            | Qt.NoDropShadowWindowHint
-            | Qt.WindowStaysOnTopHint
+            Qt.WindowType.Popup
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
         )
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self._active_idx = -1
         self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
         self._fade_anim.setDuration(130)
-        self._fade_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(
@@ -843,21 +843,21 @@ class FluentTrayMenu(QWidget):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
-        if key == Qt.Key_Escape:
+        if key == Qt.Key.Key_Escape:
             self.hide()
             event.accept()
             return
-        if key == Qt.Key_Down:
+        if key == Qt.Key.Key_Down:
             next_idx = 0 if self._active_idx < 0 else self._active_idx + 1
             self._set_keyboard_index(next_idx)
             event.accept()
             return
-        if key == Qt.Key_Up:
+        if key == Qt.Key.Key_Up:
             prev_idx = len(self._items) if self._active_idx < 0 else self._active_idx - 1
             self._set_keyboard_index(prev_idx)
             event.accept()
             return
-        if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
             if 0 <= self._active_idx < len(self._items):
                 self._items[self._active_idx].clicked.emit()
                 event.accept()
@@ -870,7 +870,7 @@ class FluentTrayMenu(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         card_rect = QRectF(
             SHADOW_PAD,
@@ -896,7 +896,7 @@ class FluentTrayMenu(QWidget):
                 (2.2, 1.0, 34),
             )
             shadow_rgb = (4, 6, 12)
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         for spread, y_off, alpha in shadow_layers:
             s_rect = card_rect.adjusted(-spread, -spread + y_off, spread, spread + y_off)
             painter.setBrush(QColor(shadow_rgb[0], shadow_rgb[1], shadow_rgb[2], alpha))
@@ -930,6 +930,6 @@ class FluentTrayMenu(QWidget):
 
         # 3. 1px 细腻发丝边框
         border_rect = card_rect.adjusted(0.5, 0.5, -0.5, -0.5)
-        painter.setBrush(Qt.NoBrush)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(border_col, 1.0))
         painter.drawRoundedRect(border_rect, CARD_RADIUS - 0.5, CARD_RADIUS - 0.5)

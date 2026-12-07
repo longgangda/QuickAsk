@@ -17,7 +17,7 @@ from pathlib import Path
 import tempfile
 from typing import Callable, List, Optional, Sequence, Tuple
 
-from PyQt5.QtCore import (
+from PyQt6.QtCore import (
     QEasingCurve,
     QEvent,
     QMimeData,
@@ -33,10 +33,10 @@ from PyQt5.QtCore import (
     pyqtSignal,
 )
 try:
-    from PyQt5 import sip as _qt_sip
+    from PyQt6 import sip as _qt_sip
 except Exception:
     _qt_sip = None
-from PyQt5.QtGui import (
+from PyQt6.QtGui import (
     QBrush,
     QColor,
     QCursor,
@@ -54,7 +54,7 @@ from PyQt5.QtGui import (
     QTransform,
     QWheelEvent,
 )
-from PyQt5.QtWidgets import QApplication, QFileDialog, QWidget
+from PyQt6.QtWidgets import QApplication, QFileDialog, QWidget
 
 SHADOW_PAD = 8
 MIN_SCALE = 0.15
@@ -106,13 +106,13 @@ class InstantHoverTip(QWidget):
         self._delay_timer.timeout.connect(self._reveal_now)
 
         self.setWindowFlags(
-            Qt.ToolTip
-            | Qt.FramelessWindowHint
-            | Qt.WindowStaysOnTopHint
-            | Qt.WindowTransparentForInput
+            Qt.WindowType.ToolTip
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowTransparentForInput
         )
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
         self._hook_app_lifecycle()
         if owner is not None:
@@ -132,7 +132,7 @@ class InstantHoverTip(QWidget):
     def _on_app_state_changed(self, state) -> None:
         if _is_qt_deleted(self):
             return
-        if state != Qt.ApplicationActive:
+        if state != Qt.ApplicationState.ApplicationActive:
             self.hide_tip()
 
     def _on_app_about_to_quit(self) -> None:
@@ -187,12 +187,12 @@ class InstantHoverTip(QWidget):
             return False
         etype = event.type()
         if etype in (
-            QEvent.Move,
-            QEvent.Resize,
-            QEvent.Hide,
-            QEvent.Close,
-            QEvent.WindowDeactivate,
-            QEvent.Leave,
+            QEvent.Type.Move,
+            QEvent.Type.Resize,
+            QEvent.Type.Hide,
+            QEvent.Type.Close,
+            QEvent.Type.WindowDeactivate,
+            QEvent.Type.Leave,
         ):
             self.hide_tip()
         return super().eventFilter(watched, event)
@@ -253,7 +253,7 @@ class InstantHoverTip(QWidget):
 
     def _compute_size(self) -> Tuple[int, int]:
         lf = QFont("Microsoft YaHei UI", 8)
-        lf.setWeight(QFont.Medium)
+        lf.setWeight(QFont.Weight.Medium)
         fm_l = QFontMetrics(lf)
         text_w = fm_l.horizontalAdvance(self._label)
         text_h = fm_l.height()
@@ -261,7 +261,7 @@ class InstantHoverTip(QWidget):
         extra_w = 0
         if self._shortcut:
             sf = QFont("Consolas", 8)
-            sf.setStyleHint(QFont.Monospace)
+            sf.setStyleHint(QFont.StyleHint.Monospace)
             fm_s = QFontMetrics(sf)
             extra_w = 8 + fm_s.horizontalAdvance(self._shortcut) + 10
 
@@ -299,7 +299,7 @@ class InstantHoverTip(QWidget):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         body = QRectF(2.0, 2.0, self.width() - 4.0, self.height() - 4.0)
 
         if self._is_light:
@@ -319,7 +319,7 @@ class InstantHoverTip(QWidget):
             shadow_col = QColor(0, 0, 0, 60)
             top_hi = QColor(255, 255, 255, 28)
 
-        p.setPen(Qt.NoPen)
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(shadow_col)
         p.drawRoundedRect(body.adjusted(0.0, 1.0, 0.0, 1.6), 8.5, 8.5)
 
@@ -331,27 +331,27 @@ class InstantHoverTip(QWidget):
         p.drawLine(QPointF(body.left() + 8.0, body.top() + 1.0), QPointF(body.right() - 8.0, body.top() + 1.0))
 
         lf = QFont("Microsoft YaHei UI", 8)
-        lf.setWeight(QFont.Medium)
+        lf.setWeight(QFont.Weight.Medium)
         p.setFont(lf)
         fm_l = QFontMetrics(lf)
         lw = fm_l.horizontalAdvance(self._label)
         x = body.left() + 10.0
         p.setPen(fg)
-        p.drawText(QRectF(x, body.top(), lw + 2.0, body.height()), Qt.AlignVCenter | Qt.AlignLeft, self._label)
+        p.drawText(QRectF(x, body.top(), lw + 2.0, body.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._label)
 
         if self._shortcut:
             sf = QFont("Consolas", 8)
-            sf.setStyleHint(QFont.Monospace)
+            sf.setStyleHint(QFont.StyleHint.Monospace)
             p.setFont(sf)
             fm_s = QFontMetrics(sf)
             kw = fm_s.horizontalAdvance(self._shortcut) + 10.0
             kh = min(body.height() - 6.0, float(fm_s.height()) + 3.0)
             kr = QRectF(x + lw + 8.0, body.center().y() - kh * 0.5, kw, kh)
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(key_bg)
             p.drawRoundedRect(kr, 4.5, 4.5)
             p.setPen(key_fg)
-            p.drawText(kr, Qt.AlignCenter, self._shortcut)
+            p.drawText(kr, Qt.AlignmentFlag.AlignCenter, self._shortcut)
 
 
 _ACTIVE_TOAST_PILLS: List[InstantHoverTip] = []
@@ -420,9 +420,9 @@ def clamp_pin_opacity(opacity: float) -> float:
 def draw_compact_icon(painter: QPainter, kind: str, rect: QRectF, color: QColor) -> None:
     """绘制 13px 统一线性矢量图标（圆角端点、抗锯齿、高 DPI 零发虚）。"""
     painter.save()
-    painter.setRenderHint(QPainter.Antialiasing, True)
-    painter.setPen(QPen(color, 1.35, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    painter.setBrush(Qt.NoBrush)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(QPen(color, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
     s = min(rect.width(), rect.height()) / 13.0
 
     def p(x: float, y: float) -> QPointF:
@@ -506,7 +506,7 @@ def draw_compact_icon(painter: QPainter, kind: str, rect: QRectF, color: QColor)
     elif kind == "opacity":
         painter.drawEllipse(QRectF(rect.left() + 2.0 * s, rect.top() + 2.0 * s, 9.0 * s, 9.0 * s))
         painter.setBrush(color)
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         half = QPainterPath()
         half.moveTo(p(6.5, 2.2))
         half.arcTo(QRectF(rect.left() + 2.2 * s, rect.top() + 2.2 * s, 8.6 * s, 8.6 * s), 90, -180)
@@ -608,19 +608,19 @@ class CompactContextMenu(QWidget):
         self._seg_rects: List[List[QRectF]] = []
 
         self.setWindowFlags(
-            Qt.Popup
-            | Qt.FramelessWindowHint
-            | Qt.NoDropShadowWindowHint
-            | Qt.WindowStaysOnTopHint
+            Qt.WindowType.Popup
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
         )
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setMouseTracking(True)
-        self.setFocusPolicy(Qt.StrongFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
         self._fade_anim.setDuration(110)
-        self._fade_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self._rebuild_geometry()
 
@@ -638,9 +638,9 @@ class CompactContextMenu(QWidget):
 
         text_font = QFont("Microsoft YaHei UI", 9)
         accent_font = QFont(text_font)
-        accent_font.setWeight(QFont.DemiBold)
+        accent_font.setWeight(QFont.Weight.DemiBold)
         mono_font = QFont("Consolas", 8)
-        mono_font.setStyleHint(QFont.Monospace)
+        mono_font.setStyleHint(QFont.StyleHint.Monospace)
 
         fm_text = QFontMetrics(text_font)
         fm_accent = QFontMetrics(accent_font)
@@ -687,7 +687,7 @@ class CompactContextMenu(QWidget):
         left = float(MENU_SHADOW_PAD + MENU_PAD_X)
         inner_w = float(self._card_w - MENU_PAD_X * 2)
         mono_font = QFont("Consolas", 8)
-        mono_font.setStyleHint(QFont.Monospace)
+        mono_font.setStyleHint(QFont.StyleHint.Monospace)
         fm_mono = QFontMetrics(mono_font)
 
         for row in self._rows:
@@ -723,7 +723,7 @@ class CompactContextMenu(QWidget):
         if prev is not None and prev is not self and not _is_qt_deleted(prev):
             try:
                 prev.close()
-                QApplication.sendPostedEvents(prev, QEvent.DeferredDelete)
+                QApplication.sendPostedEvents(prev, QEvent.Type.DeferredDelete)
             except RuntimeError:
                 pass
         _ACTIVE_CONTEXT_MENU = self
@@ -784,15 +784,15 @@ class CompactContextMenu(QWidget):
         return -1, -1
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        r_idx, s_idx = self._hit_test(event.pos())
+        r_idx, s_idx = self._hit_test(event.position().toPoint())
         if r_idx != self._hover_row or s_idx != self._hover_seg:
             self._hover_row = r_idx
             self._hover_seg = s_idx
             self.update()
         if r_idx >= 0 and (self._rows[r_idx].kind != "segments" or s_idx >= 0):
-            self.setCursor(Qt.PointingHandCursor)
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
         else:
-            self.setCursor(Qt.ArrowCursor)
+            self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def leaveEvent(self, event) -> None:
         self._hover_row = -1
@@ -801,16 +801,16 @@ class CompactContextMenu(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.LeftButton:
-            self._pressed_row, self._pressed_seg = self._hit_test(event.pos())
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed_row, self._pressed_seg = self._hit_test(event.position().toPoint())
             self.update()
             return
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() != Qt.LeftButton:
+        if event.button() != Qt.MouseButton.LeftButton:
             return
-        r_idx, s_idx = self._hit_test(event.pos())
+        r_idx, s_idx = self._hit_test(event.position().toPoint())
         pressed_row, pressed_seg = self._pressed_row, self._pressed_seg
         self._pressed_row = -1
         self._pressed_seg = -1
@@ -837,7 +837,7 @@ class CompactContextMenu(QWidget):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
-        if key == Qt.Key_Escape:
+        if key == Qt.Key.Key_Escape:
             self._fade_anim.stop()
             self.close()
             event.accept()
@@ -845,21 +845,21 @@ class CompactContextMenu(QWidget):
         navigable = [i for i, r in enumerate(self._rows) if r.kind in ("action", "toggle")]
         if not navigable:
             return
-        if key == Qt.Key_Down:
+        if key == Qt.Key.Key_Down:
             if self._hover_row not in navigable:
                 self._hover_row = navigable[0]
             else:
                 self._hover_row = navigable[(navigable.index(self._hover_row) + 1) % len(navigable)]
             self.update()
             return
-        if key == Qt.Key_Up:
+        if key == Qt.Key.Key_Up:
             if self._hover_row not in navigable:
                 self._hover_row = navigable[-1]
             else:
                 self._hover_row = navigable[(navigable.index(self._hover_row) - 1) % len(navigable)]
             self.update()
             return
-        if key in (Qt.Key_Return, Qt.Key_Enter):
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if self._hover_row in navigable:
                 cb = self._rows[self._hover_row].callback
                 self._fade_anim.stop()
@@ -871,7 +871,7 @@ class CompactContextMenu(QWidget):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         card = QRectF(
             MENU_SHADOW_PAD,
@@ -882,7 +882,7 @@ class CompactContextMenu(QWidget):
         radius = 11.0
 
         # 偏移多层柔影
-        p.setPen(Qt.NoPen)
+        p.setPen(Qt.PenStyle.NoPen)
         for spread, y_off, alpha in ((8.0, 4.0, 12), (5.0, 2.5, 20), (2.0, 1.0, 32)):
             p.setBrush(QColor(4, 6, 12, alpha))
             p.drawRoundedRect(
@@ -936,18 +936,18 @@ class CompactContextMenu(QWidget):
             p.setBrush(QBrush(sheen))
             p.drawRoundedRect(card, radius, radius)
 
-        p.setBrush(Qt.NoBrush)
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(border_col, 1.0))
         p.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), radius - 0.5, radius - 0.5)
         p.setPen(QPen(top_hi, 1.0))
         p.drawLine(QPointF(card.left() + 10.0, card.top() + 1.2), QPointF(card.right() - 10.0, card.top() + 1.2))
 
         text_font = QFont("Microsoft YaHei UI", 9)
-        text_font.setWeight(QFont.Normal)
+        text_font.setWeight(QFont.Weight.Normal)
         accent_font = QFont(text_font)
-        accent_font.setWeight(QFont.DemiBold)
+        accent_font.setWeight(QFont.Weight.DemiBold)
         mono_font = QFont("Consolas", 8)
-        mono_font.setStyleHint(QFont.Monospace)
+        mono_font.setStyleHint(QFont.StyleHint.Monospace)
         fm_text = QFontMetrics(text_font)
         fm_accent = QFontMetrics(accent_font)
         fm_mono = QFontMetrics(mono_font)
@@ -973,15 +973,15 @@ class CompactContextMenu(QWidget):
                 else:
                     lbl_right = rect.right() - MENU_ROW_PAD_X
                 lbl_w = max(0.0, lbl_right - lbl_left)
-                lbl_text = fm_text.elidedText(row.label, Qt.ElideRight, int(lbl_w + 1))
-                p.drawText(QRectF(lbl_left, rect.top(), lbl_w, rect.height()), Qt.AlignVCenter | Qt.AlignLeft, lbl_text)
+                lbl_text = fm_text.elidedText(row.label, Qt.TextElideMode.ElideRight, int(lbl_w + 1))
+                p.drawText(QRectF(lbl_left, rect.top(), lbl_w, rect.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, lbl_text)
 
                 if row.segments:
                     p.setFont(mono_font)
                     for sidx, ((seg_lbl, active, _cb), srect) in enumerate(zip(row.segments, self._seg_rects[idx])):
                         seg_hover = is_hover and sidx == self._hover_seg
                         seg_press = is_pressed and sidx == self._pressed_seg
-                        p.setPen(Qt.NoPen)
+                        p.setPen(Qt.PenStyle.NoPen)
                         if active:
                             p.setBrush(seg_active_bg)
                             p.drawRoundedRect(srect, 6.0, 6.0)
@@ -990,11 +990,11 @@ class CompactContextMenu(QWidget):
                             p.setBrush(press_bg if seg_press else (hover_bg if seg_hover else seg_bg))
                             p.drawRoundedRect(srect, 6.0, 6.0)
                             p.setPen(fg_main if (seg_hover or seg_press) else fg_muted)
-                        p.drawText(srect, Qt.AlignCenter, seg_lbl)
+                        p.drawText(srect, Qt.AlignmentFlag.AlignCenter, seg_lbl)
                 continue
 
             if is_hover or is_pressed:
-                p.setPen(Qt.NoPen)
+                p.setPen(Qt.PenStyle.NoPen)
                 if row.danger:
                     p.setBrush(danger_bg)
                 else:
@@ -1052,7 +1052,7 @@ class CompactContextMenu(QWidget):
             row_fm = fm_accent if row.accent else fm_text
             p.setFont(row_font)
             p.setPen(fg)
-            p.drawText(label_r, Qt.AlignVCenter | Qt.AlignLeft, row_fm.elidedText(row.label, Qt.ElideRight, int(lbl_w + 1)))
+            p.drawText(label_r, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, row_fm.elidedText(row.label, Qt.TextElideMode.ElideRight, int(lbl_w + 1)))
 
             if row.kind == "toggle":
                 # 开启时右侧展示 11px 极细抗锯齿强调色对勾；若配有快捷键，在其左侧轻量标注
@@ -1062,11 +1062,11 @@ class CompactContextMenu(QWidget):
                 if sc_r is not None:
                     p.setFont(mono_font)
                     p.setPen(fg_muted)
-                    p.drawText(sc_r, Qt.AlignVCenter | Qt.AlignRight, row.shortcut)
+                    p.drawText(sc_r, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, row.shortcut)
             elif sc_r is not None:
                 p.setFont(mono_font)
                 p.setPen(fg_muted)
-                p.drawText(sc_r, Qt.AlignVCenter | Qt.AlignRight, row.shortcut)
+                p.drawText(sc_r, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, row.shortcut)
 
 
 class PinnedImageWindow(QWidget):
@@ -1150,14 +1150,14 @@ class PinnedImageWindow(QWidget):
         self._tip = InstantHoverTip(is_light=self._is_light, owner=self)
 
         self.setWindowFlags(
-            Qt.FramelessWindowHint
-            | Qt.WindowStaysOnTopHint
-            | Qt.Tool
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
         )
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setMouseTracking(True)
-        self.setFocusPolicy(Qt.StrongFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         screen = QGuiApplication.screenAt(anchor) if anchor is not None else None
         screen = screen or QGuiApplication.primaryScreen()
@@ -1405,7 +1405,7 @@ class PinnedImageWindow(QWidget):
         self._wheel_timer.stop()
         self._pending_scale = None
         self._pending_anchor_global = None
-        self._source_pixmap = self._source_pixmap.transformed(tr, Qt.SmoothTransformation)
+        self._source_pixmap = self._source_pixmap.transformed(tr, Qt.TransformationMode.SmoothTransformation)
         self._image_path = None  # 变换后需导出新图像文件
         self._transform_ver += 1
         self._cached_pix = None
@@ -1463,9 +1463,9 @@ class PinnedImageWindow(QWidget):
         self._tip.hide_tip()
         self._always_on_top = bool(enabled)
         was_visible = self.isVisible()
-        flags = Qt.FramelessWindowHint | Qt.Tool
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
         if self._always_on_top:
-            flags |= Qt.WindowStaysOnTopHint
+            flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
         if was_visible:
             self.show()
@@ -1515,18 +1515,18 @@ class PinnedImageWindow(QWidget):
     def _build_drag_preview_pixmap(self, max_edge: int = 128) -> QPixmap:
         """生成拖拽时跟随光标的轻盈圆角缩略图，兼顾辨识度且不遮挡目标聊天框。"""
         edge = max(32, int(max_edge))
-        thumb = self._source_pixmap.scaled(edge, edge, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        thumb = self._source_pixmap.scaled(edge, edge, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
         if thumb.isNull():
             return QPixmap()
         pad = 6
         radius = 8.0
         canvas = QPixmap(thumb.width() + pad * 2, thumb.height() + pad * 2)
-        canvas.fill(Qt.transparent)
+        canvas.fill(Qt.GlobalColor.transparent)
         p = QPainter(canvas)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         body = QRectF(pad, pad, thumb.width(), thumb.height())
-        p.setPen(Qt.NoPen)
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(15, 23, 42, 46))
         p.drawRoundedRect(body.adjusted(-1.0, 1.0, 1.0, 2.5), radius + 1.0, radius + 1.0)
         clip = QPainterPath()
@@ -1537,7 +1537,7 @@ class PinnedImageWindow(QWidget):
         p.drawPixmap(body.topLeft(), thumb)
         p.restore()
         border_col = QColor(15, 23, 42, 64) if self._is_light else QColor(255, 255, 255, 110)
-        p.setBrush(Qt.NoBrush)
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(border_col, 1.2))
         p.drawRoundedRect(body.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
         p.end()
@@ -1546,16 +1546,16 @@ class PinnedImageWindow(QWidget):
     def start_external_drag(self, *, drag_factory: Optional[Callable[[QWidget], QDrag]] = None) -> Qt.DropAction:
         """执行系统 OLE 拖出：投放成功后自动关闭本贴屏，取消或无效区松手则恢复原样。"""
         if self._drag_out_active or _is_qt_deleted(self):
-            return Qt.IgnoreAction
+            return Qt.DropAction.IgnoreAction
         mime = self.build_drag_mime_data()
         if mime is None:
-            return Qt.IgnoreAction
+            return Qt.DropAction.IgnoreAction
         self._tip.hide_tip()
         self._dragging = False
         self._drag_out_pending = False
         self._drag_out_active = True
         prev_opacity = self._opacity
-        result = Qt.IgnoreAction
+        result = Qt.DropAction.IgnoreAction
         try:
             self.setWindowOpacity(min(prev_opacity, 0.45))
             drag = drag_factory(self) if drag_factory is not None else QDrag(self)
@@ -1564,15 +1564,15 @@ class PinnedImageWindow(QWidget):
             if not preview.isNull():
                 drag.setPixmap(preview)
                 drag.setHotSpot(QPoint(preview.width() // 2, preview.height() // 2))
-            result = drag.exec_(Qt.CopyAction)
+            result = drag.exec(Qt.DropAction.CopyAction)
         finally:
             if not _is_qt_deleted(self):
                 self._drag_out_active = False
-                if result != Qt.IgnoreAction:
+                if result != Qt.DropAction.IgnoreAction:
                     self.close()
                 else:
                     self.setWindowOpacity(prev_opacity)
-                    self.setCursor(Qt.OpenHandCursor if self._hovered else Qt.ArrowCursor)
+                    self.setCursor(Qt.CursorShape.OpenHandCursor if self._hovered else Qt.CursorShape.ArrowCursor)
                     self.update()
         return result
 
@@ -1640,7 +1640,7 @@ class PinnedImageWindow(QWidget):
 
         key = (pw, ph, self._transform_ver)
         if self._cached_pix is None or self._cached_key != key:
-            scaled = self._source_pixmap.scaled(pw, ph, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            scaled = self._source_pixmap.scaled(pw, ph, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             scaled.setDevicePixelRatio(dpr)
             self._cached_pix = scaled
             self._cached_key = key
@@ -1653,21 +1653,21 @@ class PinnedImageWindow(QWidget):
 
         # 连续滚轮缩放阶段：跳过耗时的多层投影与平滑重采样，单帧 <3ms 极致跟手；停稳 110ms 自动高清精绘并缓存
         if self._fast_scaling:
-            painter.setRenderHint(QPainter.Antialiasing, False)
-            painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
-            painter.setPen(Qt.NoPen)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(4, 6, 12, 34))
             painter.drawRect(img.adjusted(-1.5, -1.0, 1.5, 2.5))
             painter.drawPixmap(img, self._source_pixmap, QRectF(self._source_pixmap.rect()))
-            painter.setBrush(Qt.NoBrush)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor(248, 250, 252, 160), 1.0))
             painter.drawRect(img.adjusted(0.5, 0.5, -0.5, -0.5))
         else:
-            painter.setRenderHint(QPainter.Antialiasing, True)
-            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
             # 1. 柔和偏移投影
-            painter.setPen(Qt.NoPen)
+            painter.setPen(Qt.PenStyle.NoPen)
             for spread, y_off, alpha in ((6.0, 3.0, 14), (3.2, 1.6, 24), (1.4, 0.8, 36)):
                 painter.setBrush(QColor(4, 6, 12, alpha))
                 painter.drawRoundedRect(
@@ -1687,7 +1687,7 @@ class PinnedImageWindow(QWidget):
 
             # 3. 1px 极简发丝收边
             border_color = QColor(248, 250, 252, 160) if self._hovered else QColor(255, 255, 255, 48)
-            painter.setBrush(Qt.NoBrush)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(border_color, 1.0))
             painter.drawRoundedRect(img.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
 
@@ -1697,7 +1697,7 @@ class PinnedImageWindow(QWidget):
         if self._hovered and eff_cap_alpha < 0.02 and not self._ui_anim_timer.isActive():
             eff_cap_alpha = 1.0
         if eff_cap_alpha > 0.01 and not self._fast_scaling:
-            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             capsule, btns = self._overlay_capsule_and_buttons()
             if not capsule.isNull():
                 drawn_capsule = capsule
@@ -1706,7 +1706,7 @@ class PinnedImageWindow(QWidget):
                 if eff_cap_alpha < 0.995:
                     painter.translate(0.0, (1.0 - eff_cap_alpha) * -3.0)
                 if self._is_light:
-                    painter.setPen(Qt.NoPen)
+                    painter.setPen(Qt.PenStyle.NoPen)
                     painter.setBrush(QColor(15, 23, 42, 26))
                     painter.drawRoundedRect(capsule.adjusted(0.0, 1.2, 0.0, 2.2), 9.5, 9.5)
                     painter.setPen(QPen(QColor(15, 23, 42, 34), 1.0))
@@ -1714,7 +1714,7 @@ class PinnedImageWindow(QWidget):
                     cap_hi = QColor(255, 255, 255, 220)
                     sep_col = QColor(15, 23, 42, 24)
                 else:
-                    painter.setPen(Qt.NoPen)
+                    painter.setPen(Qt.PenStyle.NoPen)
                     painter.setBrush(QColor(0, 0, 0, 88))
                     painter.drawRoundedRect(capsule.adjusted(0.0, 1.2, 0.0, 2.2), 9.5, 9.5)
                     painter.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
@@ -1733,7 +1733,7 @@ class PinnedImageWindow(QWidget):
                 btn_r = 6.0
                 for kind, rect in btns:
                     active = kind == self._hover_btn
-                    painter.setPen(Qt.NoPen)
+                    painter.setPen(Qt.PenStyle.NoPen)
                     if kind == "close" and len(btns) > 2:
                         sep_x = rect.left() - 4.0
                         painter.setPen(QPen(sep_col, 1.0))
@@ -1741,7 +1741,7 @@ class PinnedImageWindow(QWidget):
                             QPointF(sep_x, capsule.top() + 6.5),
                             QPointF(sep_x, capsule.bottom() - 6.5),
                         )
-                        painter.setPen(Qt.NoPen)
+                        painter.setPen(Qt.PenStyle.NoPen)
                     if kind == "ask":
                         bg = (
                             (QColor("#0B1120") if active else QColor("#14171F"))
@@ -1768,7 +1768,7 @@ class PinnedImageWindow(QWidget):
                     gg = round(base_h.green() + (danger_h.green() - base_h.green()) * d)
                     bb = round(base_h.blue() + (danger_h.blue() - base_h.blue()) * d)
                     aa = round((base_h.alpha() + (danger_h.alpha() - base_h.alpha()) * d) * self._pill_opacity)
-                    painter.setPen(Qt.NoPen)
+                    painter.setPen(Qt.PenStyle.NoPen)
                     painter.setBrush(QColor(rr, gg, bb, aa))
                     painter.drawRoundedRect(self._pill_rect, btn_r, btn_r)
 
@@ -1803,10 +1803,10 @@ class PinnedImageWindow(QWidget):
 
         # 5. 左下角紧凑等宽状态微胶囊（左右留白 = 2 × 上下留白，且避让右上角浮岛）
         if self._hud_text:
-            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             font = QFont("Consolas", 8)
-            font.setStyleHint(QFont.Monospace)
-            font.setWeight(QFont.DemiBold)
+            font.setStyleHint(QFont.StyleHint.Monospace)
+            font.setWeight(QFont.Weight.DemiBold)
             painter.setFont(font)
             fm = painter.fontMetrics()
             tw = fm.horizontalAdvance(self._hud_text) + 16
@@ -1818,7 +1818,7 @@ class PinnedImageWindow(QWidget):
                 and (drawn_capsule.isNull() or not pill.intersects(drawn_capsule))
             ):
                 if self._is_light:
-                    painter.setPen(Qt.NoPen)
+                    painter.setPen(Qt.PenStyle.NoPen)
                     painter.setBrush(QColor(15, 23, 42, 22))
                     painter.drawRoundedRect(pill.adjusted(0.0, 1.0, 0.0, 1.6), 5.5, 5.5)
                     painter.setPen(QPen(QColor(15, 23, 42, 34), 0.9))
@@ -1830,7 +1830,7 @@ class PinnedImageWindow(QWidget):
                     painter.setBrush(QColor(16, 18, 24, 220))
                     painter.drawRoundedRect(pill, 5.0, 5.0)
                     painter.setPen(QColor("#E2E8F0"))
-                painter.drawText(pill, Qt.AlignCenter, self._hud_text)
+                painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._hud_text)
 
     def _update_capsule_region(self) -> None:
         capsule, _ = self._overlay_capsule_and_buttons()
@@ -1915,7 +1915,7 @@ class PinnedImageWindow(QWidget):
         if not self._drag_out_active:
             self._drag_out_pending = False
         self._tip.hide_tip()
-        self.setCursor(Qt.ArrowCursor)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
         self._start_ui_anim()
         self.update()
         super().leaveEvent(event)
@@ -1928,8 +1928,9 @@ class PinnedImageWindow(QWidget):
         super().focusOutEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.LeftButton:
-            hit, _ = self._hit_overlay_button(event.pos())
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            hit, _ = self._hit_overlay_button(pos)
             if hit:
                 self._tip.hide_tip()
                 self._pressed_btn = hit
@@ -1938,22 +1939,22 @@ class PinnedImageWindow(QWidget):
                 event.accept()
                 return
             self._tip.hide_tip()
-            if event.modifiers() & Qt.ControlModifier:
+            if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
                 self._drag_out_pending = True
-                self._drag_out_start_pos = QPoint(event.pos())
+                self._drag_out_start_pos = QPoint(pos)
                 self._dragging = False
                 self.raise_()
                 event.accept()
                 return
             self._drag_out_pending = False
             self._dragging = True
-            self._drag_start_global = event.globalPos()
+            self._drag_start_global = event.globalPosition().toPoint()
             self._drag_start_win = self.pos()
-            self.setCursor(Qt.ClosedHandCursor)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
             self.raise_()
             event.accept()
             return
-        if event.button() == Qt.MiddleButton:
+        if event.button() == Qt.MouseButton.MiddleButton:
             self._tip.hide_tip()
             self.close()
             event.accept()
@@ -1961,28 +1962,29 @@ class PinnedImageWindow(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        pos = event.position().toPoint()
         if self._drag_out_pending:
-            if not (event.buttons() & Qt.LeftButton):
+            if not (event.buttons() & Qt.MouseButton.LeftButton):
                 self._drag_out_pending = False
                 return
             threshold = max(4, int(QApplication.startDragDistance() or 4))
-            if (event.pos() - self._drag_out_start_pos).manhattanLength() >= threshold:
+            if (pos - self._drag_out_start_pos).manhattanLength() >= threshold:
                 self.start_external_drag()
             event.accept()
             return
         if self._dragging:
-            delta = event.globalPos() - self._drag_start_global
+            delta = event.globalPosition().toPoint() - self._drag_start_global
             self.move(self._drag_start_win + delta)
             event.accept()
             return
-        hit, hit_rect = self._hit_overlay_button(event.pos())
+        hit, hit_rect = self._hit_overlay_button(pos)
         changed = hit != self._hover_btn
         if changed:
             self._hover_btn = hit
             self._start_ui_anim()
             self._update_capsule_region()
         if hit and hit_rect is not None:
-            self.setCursor(Qt.PointingHandCursor)
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
             if changed:
                 from i18n import t
 
@@ -2001,16 +2003,16 @@ class PinnedImageWindow(QWidget):
                     instant=False,
                 )
         else:
-            self.setCursor(Qt.OpenHandCursor)
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
             self._tip.hide_tip()
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.LeftButton and self._pressed_btn:
+        if event.button() == Qt.MouseButton.LeftButton and self._pressed_btn:
             btn = self._pressed_btn
             self._pressed_btn = ""
             self._start_ui_anim()
-            hit, _ = self._hit_overlay_button(event.pos())
+            hit, _ = self._hit_overlay_button(event.position().toPoint())
             if hit == btn:
                 if btn == "ask":
                     self.trigger_ask_ai()
@@ -2022,20 +2024,20 @@ class PinnedImageWindow(QWidget):
                     self.close()
             event.accept()
             return
-        if event.button() == Qt.LeftButton and self._drag_out_pending:
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_out_pending:
             self._drag_out_pending = False
             event.accept()
             return
-        if event.button() == Qt.LeftButton and self._dragging:
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
             self._dragging = False
-            self.setCursor(Qt.OpenHandCursor)
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
             event.accept()
             return
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
-        hit, _ = self._hit_overlay_button(event.pos())
-        if event.button() == Qt.LeftButton and not hit:
+        hit, _ = self._hit_overlay_button(event.position().toPoint())
+        if event.button() == Qt.MouseButton.LeftButton and not hit:
             if abs(self._scale - 1.0) > 0.02:
                 self.set_scale(1.0)
             elif abs(self._last_non_one_scale - 1.0) > 0.02:
@@ -2049,14 +2051,14 @@ class PinnedImageWindow(QWidget):
         if delta == 0:
             return
         steps = float(delta) / 120.0
-        if event.modifiers() & Qt.ControlModifier:
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             self.set_pin_opacity(self._opacity + steps * 0.08)
         else:
             self._tip.hide_tip()
             base = self._pending_scale if self._pending_scale is not None else self._scale
             target = clamp_pin_scale(base * (1.10 ** steps))
             self._pending_scale = target
-            self._pending_anchor_global = event.globalPos()
+            self._pending_anchor_global = event.globalPosition().toPoint()
             if not self._wheel_timer.isActive():
                 # 首帧 0ms 立即响应，后续 16ms 内涌入的事件自动合并为一帧（≤60fps 零堵车）
                 self._flush_pending_scale()
@@ -2065,31 +2067,31 @@ class PinnedImageWindow(QWidget):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
-        if key == Qt.Key_Escape:
+        if key == Qt.Key.Key_Escape:
             self._drag_out_pending = False
             self._tip.hide_tip()
             self.close()
             event.accept()
             return
-        if key in (Qt.Key_Return, Qt.Key_Enter):
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.trigger_ask_ai()
             return
-        if key == Qt.Key_1:
+        if key == Qt.Key.Key_1:
             self.set_scale(1.0)
             return
-        if key == Qt.Key_R:
+        if key == Qt.Key.Key_R:
             self.rotate_cw(90)
             return
-        if key == Qt.Key_H:
+        if key == Qt.Key.Key_H:
             self.toggle_flip_h()
             return
-        if key == Qt.Key_V:
+        if key == Qt.Key.Key_V:
             self.toggle_flip_v()
             return
-        if key == Qt.Key_P:
+        if key == Qt.Key.Key_P:
             self.set_always_on_top(not self._always_on_top, show_hud=True)
             return
-        if key == Qt.Key_C and (event.modifiers() & Qt.ControlModifier):
+        if key == Qt.Key.Key_C and (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
             self.copy_to_clipboard()
             return
         super().keyPressEvent(event)
@@ -2133,7 +2135,7 @@ class PinnedImageWindow(QWidget):
         if menu is not None and not _is_qt_deleted(menu):
             try:
                 menu.close()
-                QApplication.sendPostedEvents(menu, QEvent.DeferredDelete)
+                QApplication.sendPostedEvents(menu, QEvent.Type.DeferredDelete)
             except RuntimeError:
                 pass
 

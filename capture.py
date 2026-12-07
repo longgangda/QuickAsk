@@ -6,17 +6,21 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime
 import os
+if os.name == "nt":
+    from ctypes import wintypes
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import tempfile
 import time
 from typing import List, Optional, Tuple
 
-from PyQt5.QtCore import QMimeData, QPoint, QPointF, QRect, QRectF, QTimer, Qt, pyqtSignal
-from PyQt5.QtGui import (
+from PyQt6.QtCore import QMimeData, QPoint, QPointF, QRect, QRectF, QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import (
     QBrush,
     QColor,
     QCursor,
@@ -29,7 +33,7 @@ from PyQt5.QtGui import (
     QPen,
     QPixmap,
 )
-from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt6.QtWidgets import QApplication, QWidget
 
 
 @dataclass
@@ -111,10 +115,63 @@ def enable_per_monitor_dpi_awareness() -> None:
         pass
 
 
-def get_foreground_window_info() -> ForegroundWindowInfo:
-    """获取当前前台窗口的句柄、标题与进程名，作为隐式上下文。"""
-    if os.name != "nt":
+def _get_macos_foreground_window_info() -> ForegroundWindowInfo:
+    """macOS 下通过内置 osascript 读取当前前台应用名与窗口标题（无权限或超时时安全返回空）。"""
+    script = (
+        'tell application "System Events"\n'
+        '  set p to first application process whose frontmost is true\n'
+        '  set appName to name of p\n'
+        '  set winTitle to ""\n'
+        '  try\n'
+        '    set winTitle to name of front window of p\n'
+        '  end try\n'
+        '  return appName & linefeed & winTitle\n'
+        'end tell'
+    )
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=0.35,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            lines = proc.stdout.splitlines()
+            app_name = lines[0].strip() if lines else ""
+            title = lines[1].strip() if len(lines) > 1 else ""
+            return ForegroundWindowInfo(hwnd=0, title=title, process_name=app_name)
+    except Exception:
+        pass
+    return ForegroundWindowInfo(0, "", "")
+
+
+def _get_linux_foreground_window_info() -> ForegroundWindowInfo:
+    """Linux X11 下若存在 xdotool 则读取当前活跃窗口标题，否则优雅降级返回空。"""
+    xdotool = shutil.which("xdotool")
+    if not xdotool:
         return ForegroundWindowInfo(0, "", "")
+    try:
+        proc = subprocess.run(
+            [xdotool, "getactivewindow", "getwindowname"],
+            capture_output=True,
+            text=True,
+            timeout=0.3,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return ForegroundWindowInfo(hwnd=0, title=proc.stdout.strip(), process_name="")
+    except Exception:
+        pass
+    return ForegroundWindowInfo(0, "", "")
+
+
+def get_foreground_window_info() -> ForegroundWindowInfo:
+    """获取当前前台窗口的句柄、标题与进程名，作为隐式上下文（支持 Windows / macOS / Linux）。"""
+    if os.name != "nt":
+        if sys.platform == "darwin":
+            return _get_macos_foreground_window_info()
+        return _get_linux_foreground_window_info()
     hwnd = int(_user32.GetForegroundWindow() or 0)
     if not hwnd:
         return ForegroundWindowInfo(0, "", "")
@@ -194,16 +251,41 @@ def _release_hotkey_modifiers(extra_vk: int = VK_Q if os.name == "nt" else 0) ->
         time.sleep(0.025)
 
 
+def _send_posix_copy_shortcut() -> bool:
+    """macOS/Linux 下尝试模拟 Cmd+C / Ctrl+C，失败或缺少系统工具时返回 False。"""
+    try:
+        if sys.platform == "darwin":
+            proc = subprocess.run(
+                ["osascript", "-e", 'tell application "System Events" to keystroke "c" using command down'],
+                capture_output=True,
+                text=True,
+                timeout=0.4,
+                check=False,
+            )
+            return proc.returncode == 0
+        xdotool = shutil.which("xdotool")
+        if xdotool:
+            proc = subprocess.run(
+                [xdotool, "key", "--clearmodifiers", "ctrl+c"],
+                capture_output=True,
+                text=True,
+                timeout=0.4,
+                check=False,
+            )
+            return proc.returncode == 0
+    except Exception:
+        pass
+    return False
+
+
 def capture_selected_text_lossless(wait_ms: int = 130, hotkey_vk: int = 0) -> str:
     """
-    无损抓取当前选中文字：
-    1. 记录当前剪贴板序列号并备份原纯文本/富文本/文件(含 DropEffect)/图片；
-    2. 释放热键修饰键后模拟发送 Ctrl+C；
-    3. 仅当剪贴板序列号确实递增时才认定抓到了新选中文字，避免误读历史剪贴板；
+    无损抓取当前选中文字（支持 Windows / macOS / Linux）：
+    1. 记录剪贴板变化标记并备份原纯文本/富文本/文件(含 DropEffect)/图片；
+    2. 模拟发送 Ctrl+C（macOS 为 Cmd+C）；
+    3. 仅当剪贴板确实更新时才认定抓到了新选中文字，避免误读历史剪贴板；
     4. 抓完后立即还原用户原有剪贴板。
     """
-    if os.name != "nt":
-        return ""
     app = QApplication.instance()
     if app is None:
         return ""
@@ -239,24 +321,45 @@ def capture_selected_text_lossless(wait_ms: int = 130, hotkey_vk: int = 0) -> st
         if copied_any:
             backup_mime = cloned
 
-    seq_before = int(_user32.GetClipboardSequenceNumber())
-
-    _release_hotkey_modifiers(hotkey_vk or VK_Q)
-    _send_key_events([
-        (VK_CONTROL, 0),
-        (VK_C, 0),
-        (VK_C, KEYEVENTF_KEYUP),
-        (VK_CONTROL, KEYEVENTF_KEYUP),
-    ])
-
-    deadline = time.monotonic() + max(0.06, wait_ms / 1000.0)
     seq_changed = False
-    while time.monotonic() < deadline:
-        app.processEvents()
-        if int(_user32.GetClipboardSequenceNumber()) != seq_before:
-            seq_changed = True
-            break
-        time.sleep(0.012)
+    if os.name == "nt":
+        seq_before = int(_user32.GetClipboardSequenceNumber())
+        _release_hotkey_modifiers(hotkey_vk or VK_Q)
+        _send_key_events([
+            (VK_CONTROL, 0),
+            (VK_C, 0),
+            (VK_C, KEYEVENTF_KEYUP),
+            (VK_CONTROL, KEYEVENTF_KEYUP),
+        ])
+        deadline = time.monotonic() + max(0.06, wait_ms / 1000.0)
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if int(_user32.GetClipboardSequenceNumber()) != seq_before:
+                seq_changed = True
+                break
+            time.sleep(0.012)
+    else:
+        changed_flag = [False]
+
+        def _on_clip_changed() -> None:
+            changed_flag[0] = True
+
+        clipboard.dataChanged.connect(_on_clip_changed)
+        try:
+            if not _send_posix_copy_shortcut():
+                return ""
+            deadline = time.monotonic() + max(0.10, wait_ms / 1000.0)
+            while time.monotonic() < deadline:
+                app.processEvents()
+                if changed_flag[0]:
+                    seq_changed = True
+                    break
+                time.sleep(0.015)
+        finally:
+            try:
+                clipboard.dataChanged.disconnect(_on_clip_changed)
+            except Exception:
+                pass
 
     if not seq_changed:
         return ""
@@ -349,10 +452,10 @@ def compute_capture_toolbar_rect(
 def _draw_toolbar_icon(painter: QPainter, kind: str, rect: QRectF, color: QColor) -> None:
     """绘制 14px 抗锯齿线性矢量图标，保证高分屏下纤细锐利。"""
     painter.save()
-    painter.setRenderHint(QPainter.Antialiasing, True)
-    pen = QPen(color, 1.45, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(color, 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
     painter.setPen(pen)
-    painter.setBrush(Qt.NoBrush)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
 
     s = min(rect.width(), rect.height()) / 14.0
 
@@ -451,12 +554,12 @@ class RegionCaptureOverlay(QWidget):
         self._dpr = 1.0
 
         self.setWindowFlags(
-            Qt.FramelessWindowHint
-            | Qt.WindowStaysOnTopHint
-            | Qt.Tool
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
         )
-        self.setAttribute(Qt.WA_TranslucentBackground, False)
-        self.setCursor(Qt.CrossCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+        self.setCursor(Qt.CursorShape.CrossCursor)
         self.setMouseTracking(True)
 
     def start_capture(self, *, default_action: str = "ask") -> None:
@@ -513,7 +616,7 @@ class RegionCaptureOverlay(QWidget):
         self._tb_pill_opacity = 0.0
         self._tb_pill_danger = 0.0
         self._tb_anim_timer.stop()
-        self.setCursor(Qt.CrossCursor)
+        self.setCursor(Qt.CursorShape.CrossCursor)
 
     def _detect_selection_edge(self, pos: QPoint, sel: QRect) -> str:
         """检测光标是否位于锁定选区的四边或四角微调热区内（小选区自动收缩热区，保留中心拖动区）。"""
@@ -548,15 +651,15 @@ class RegionCaptureOverlay(QWidget):
     @staticmethod
     def _edge_cursor(edge: str):
         return {
-            "tl": Qt.SizeFDiagCursor,
-            "br": Qt.SizeFDiagCursor,
-            "tr": Qt.SizeBDiagCursor,
-            "bl": Qt.SizeBDiagCursor,
-            "l": Qt.SizeHorCursor,
-            "r": Qt.SizeHorCursor,
-            "t": Qt.SizeVerCursor,
-            "b": Qt.SizeVerCursor,
-        }.get(edge, Qt.ArrowCursor)
+            "tl": Qt.CursorShape.SizeFDiagCursor,
+            "br": Qt.CursorShape.SizeFDiagCursor,
+            "tr": Qt.CursorShape.SizeBDiagCursor,
+            "bl": Qt.CursorShape.SizeBDiagCursor,
+            "l": Qt.CursorShape.SizeHorCursor,
+            "r": Qt.CursorShape.SizeHorCursor,
+            "t": Qt.CursorShape.SizeVerCursor,
+            "b": Qt.CursorShape.SizeVerCursor,
+        }.get(edge, Qt.CursorShape.ArrowCursor)
 
     def _selection_rect(self) -> QRect:
         if self._origin is None or self._current is None:
@@ -573,7 +676,7 @@ class RegionCaptureOverlay(QWidget):
             return
 
         font = QFont("Segoe UI" if self._lang == "en" else "Microsoft YaHei UI", 9)
-        font.setWeight(QFont.Medium)
+        font.setWeight(QFont.Weight.Medium)
         fm = QFontMetrics(font)
 
         pad_x = 6
@@ -593,7 +696,7 @@ class RegionCaptureOverlay(QWidget):
         ]
         hint_keys = {"pin": "T", "board": "B", "copy": "C"}
         key_font = QFont("Consolas", 7)
-        key_font.setStyleHint(QFont.Monospace)
+        key_font.setStyleHint(QFont.StyleHint.Monospace)
         fm_key = QFontMetrics(key_font)
 
         widths: List[int] = []
@@ -632,7 +735,7 @@ class RegionCaptureOverlay(QWidget):
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.drawPixmap(self.rect(), self._full_pixmap)
 
         # 暗色半透明蒙层
@@ -652,7 +755,7 @@ class RegionCaptureOverlay(QWidget):
         painter.fillRect(QRect(sel.right() + 1, sel.top(), r.right() - sel.right(), sel.height()), dim)
 
         # 选区极细冷白发丝框 + 暗影外廓（深浅桌面下均锐利清晰）
-        painter.setBrush(Qt.NoBrush)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor(0, 0, 0, 120), 2.5))
         painter.drawRect(sel)
         painter.setPen(QPen(QColor(244, 247, 252, 235), 1.3))
@@ -661,7 +764,7 @@ class RegionCaptureOverlay(QWidget):
         # 选区锁定后绘制四角极简 L 型取景折角，利落不显老气
         if self._selection_locked:
             arm = min(9, max(4, min(sel.width(), sel.height()) // 6))
-            corner_pen = QPen(QColor("#FFFFFF"), 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            corner_pen = QPen(QColor("#FFFFFF"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
             painter.setPen(corner_pen)
             L, T, R, B = sel.left(), sel.top(), sel.right(), sel.bottom()
             painter.drawLine(L, T, L + arm, T)
@@ -691,8 +794,8 @@ class RegionCaptureOverlay(QWidget):
         phys_h = phys_preview.height()
         badge_text = f"{phys_w} × {phys_h}"
         font = QFont("Consolas", 8)
-        font.setStyleHint(QFont.Monospace)
-        font.setWeight(QFont.DemiBold)
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(font)
         fm = painter.fontMetrics()
         tw = fm.horizontalAdvance(badge_text) + 12
@@ -729,7 +832,7 @@ class RegionCaptureOverlay(QWidget):
         painter.setBrush(QColor(18, 20, 26, 232))
         painter.drawRoundedRect(badge_rect, 5, 5)
         painter.setPen(QColor("#E2E8F0"))
-        painter.drawText(badge_rect, Qt.AlignCenter, badge_text)
+        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
 
         # 选区锁定且非拖拽调整中绘制紧凑浮岛操作条
         if show_toolbar:
@@ -741,7 +844,7 @@ class RegionCaptureOverlay(QWidget):
 
         bar = QRectF(self._toolbar_rect)
         # 柔和偏移投影
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         for spread, y_off, alpha in ((7.0, 4.0, 22), (3.0, 2.0, 40)):
             painter.setBrush(QColor(4, 6, 12, alpha))
             painter.drawRoundedRect(
@@ -759,15 +862,15 @@ class RegionCaptureOverlay(QWidget):
         sheen.setColorAt(1.0, QColor(0, 0, 0, 14))
         painter.setBrush(QBrush(sheen))
         painter.drawRoundedRect(bar, 9.0, 9.0)
-        painter.setBrush(Qt.NoBrush)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
         painter.drawRoundedRect(bar.adjusted(0.5, 0.5, -0.5, -0.5), 8.5, 8.5)
 
         font = QFont("Segoe UI" if self._lang == "en" else "Microsoft YaHei UI", 9)
-        font.setWeight(QFont.Medium)
+        font.setWeight(QFont.Weight.Medium)
         fm_lbl = QFontMetrics(font)
         key_font = QFont("Consolas", 7)
-        key_font.setStyleHint(QFont.Monospace)
+        key_font.setStyleHint(QFont.StyleHint.Monospace)
         hint_keys = {"pin": "T", "board": "B", "copy": "C"}
         painter.setFont(font)
 
@@ -780,7 +883,7 @@ class RegionCaptureOverlay(QWidget):
                 painter.drawLine(QPointF(sep_x, rf.top() + 5.0), QPointF(sep_x, rf.bottom() - 5.0))
             if action == self._default_action:
                 hovered = action == self._hover_action
-                painter.setPen(Qt.NoPen)
+                painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor("#FFFFFF") if hovered else QColor("#F1F5F9"))
                 painter.drawRoundedRect(rf, 6.0, 6.0)
 
@@ -790,7 +893,7 @@ class RegionCaptureOverlay(QWidget):
             gg = round(255 + (63 - 255) * d)
             bb = round(255 + (94 - 255) * d)
             aa = round((24 + (54 - 24) * d) * self._tb_pill_opacity)
-            painter.setPen(Qt.NoPen)
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(rr, gg, bb, aa))
             painter.drawRoundedRect(self._tb_pill_rect, 6.0, 6.0)
 
@@ -824,12 +927,12 @@ class RegionCaptureOverlay(QWidget):
                 text_rect = QRectF(icon_rect.right() + 5.0, rf.top(), lbl_w + 2.0, rf.height())
                 if is_primary:
                     bold_font = QFont(font)
-                    bold_font.setWeight(QFont.DemiBold)
+                    bold_font.setWeight(QFont.Weight.DemiBold)
                     painter.setFont(bold_font)
                 else:
                     painter.setFont(font)
                 painter.setPen(fg)
-                painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, label)
+                painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
 
                 hk = hint_keys.get(action, "")
                 if hk:
@@ -837,7 +940,7 @@ class RegionCaptureOverlay(QWidget):
                     key_col = QColor(15, 17, 23, 125) if is_primary else QColor(203, 211, 225, 118)
                     painter.setPen(key_col)
                     key_rect = QRectF(text_rect.right() + 2.0, rf.top() + 0.5, rf.right() - text_rect.right() - 8.0, rf.height())
-                    painter.drawText(key_rect, Qt.AlignVCenter | Qt.AlignRight, hk)
+                    painter.drawText(key_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, hk)
             painter.restore()
 
     def _update_toolbar_region(self) -> None:
@@ -904,7 +1007,7 @@ class RegionCaptureOverlay(QWidget):
         painter.setBrush(QColor(22, 24, 29, 230))
         painter.drawRoundedRect(rect, 8, 8)
         painter.setPen(QColor("#E6E8EE"))
-        painter.drawText(rect, Qt.AlignCenter, text)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
     def _crop_current_selection(self) -> Optional[QPixmap]:
         if self._full_pixmap.isNull() or self._full_pixmap.width() <= 0 or self._full_pixmap.height() <= 0:
@@ -963,33 +1066,33 @@ class RegionCaptureOverlay(QWidget):
     def _refresh_locked_hover_and_cursor(self, pos: QPoint) -> None:
         if not self._selection_locked:
             self._hover_action = ""
-            self.setCursor(Qt.CrossCursor)
+            self.setCursor(Qt.CursorShape.CrossCursor)
             return
         hit = self._hit_toolbar_action(pos)
         if hit != self._hover_action:
             self._hover_action = hit
         if hit:
-            self.setCursor(Qt.PointingHandCursor)
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
         elif self._toolbar_rect.contains(pos):
-            self.setCursor(Qt.ArrowCursor)
+            self.setCursor(Qt.CursorShape.ArrowCursor)
         else:
             sel = self._selection_rect()
             edge = self._detect_selection_edge(pos, sel)
             if edge:
                 self.setCursor(self._edge_cursor(edge))
             elif sel.contains(pos):
-                self.setCursor(Qt.SizeAllCursor)
+                self.setCursor(Qt.CursorShape.SizeAllCursor)
             else:
-                self.setCursor(Qt.CrossCursor)
+                self.setCursor(Qt.CursorShape.CrossCursor)
 
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.RightButton:
+        if event.button() == Qt.MouseButton.RightButton:
             self._cancel()
             return
-        if event.button() != Qt.LeftButton:
+        if event.button() != Qt.MouseButton.LeftButton:
             return
 
-        pos = event.pos()
+        pos = event.position().toPoint()
         if self._selection_locked:
             # 只要点击落在操作条区域内即拦截：命中按钮仅记录按下态，松手仍在同按钮内才执行（支持拖离取消）
             if self._toolbar_rect.contains(pos):
@@ -1020,7 +1123,7 @@ class RegionCaptureOverlay(QWidget):
                 self._toolbar_rect = QRect()
                 self._toolbar_buttons = []
                 self._hover_action = ""
-                self.setCursor(Qt.ClosedHandCursor)
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
                 self.update()
                 return
             # 选区外点击拖拽则进入重新框选态（短点松手仅清除选区回到待框选态，不退出整次截屏）
@@ -1033,11 +1136,11 @@ class RegionCaptureOverlay(QWidget):
         self._origin = pos
         self._current = pos
         self._dragging = True
-        self.setCursor(Qt.CrossCursor)
+        self.setCursor(Qt.CursorShape.CrossCursor)
         self.update()
 
     def mouseMoveEvent(self, event) -> None:
-        pos = event.pos()
+        pos = event.position().toPoint()
         if self._dragging:
             self._current = pos
             self.update()
@@ -1088,35 +1191,37 @@ class RegionCaptureOverlay(QWidget):
                 self._update_toolbar_region()
 
     def mouseReleaseEvent(self, event) -> None:
-        if event.button() != Qt.LeftButton:
+        if event.button() != Qt.MouseButton.LeftButton:
             return
         if self._pressed_toolbar_action:
             pressed = self._pressed_toolbar_action
             self._pressed_toolbar_action = ""
-            hit = self._hit_toolbar_action(event.pos())
+            pos = event.position().toPoint()
+            hit = self._hit_toolbar_action(pos)
             if hit == pressed:
                 self._commit_action(hit)
             else:
-                self._refresh_locked_hover_and_cursor(event.pos())
+                self._refresh_locked_hover_and_cursor(pos)
                 self._update_toolbar_region()
             return
+        pos = event.position().toPoint()
         if self._resizing_edge:
             self._resizing_edge = ""
             self._layout_toolbar(self._selection_rect())
-            self._refresh_locked_hover_and_cursor(event.pos())
+            self._refresh_locked_hover_and_cursor(pos)
             self.update()
             return
         if self._moving_selection:
             self._moving_selection = False
             self._layout_toolbar(self._selection_rect())
-            self._refresh_locked_hover_and_cursor(event.pos())
+            self._refresh_locked_hover_and_cursor(pos)
             self.update()
             return
         if not self._dragging:
             return
 
         self._dragging = False
-        self._current = event.pos()
+        self._current = pos
         sel = self._selection_rect()
         if sel.width() < 12 or sel.height() < 12:
             # 短点/极小拖拽仅清除当前选区回到待框选态（右键或 Esc 退出整次截屏）
@@ -1128,12 +1233,13 @@ class RegionCaptureOverlay(QWidget):
         self._reselecting = False
         self._selection_locked = True
         self._layout_toolbar(sel)
-        self._refresh_locked_hover_and_cursor(event.pos())
+        self._refresh_locked_hover_and_cursor(pos)
         self.update()
 
     def mouseDoubleClickEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton and self._selection_locked:
-            if self._selection_rect().contains(event.pos()) and not self._toolbar_rect.contains(event.pos()):
+        if event.button() == Qt.MouseButton.LeftButton and self._selection_locked:
+            pos = event.position().toPoint()
+            if self._selection_rect().contains(pos) and not self._toolbar_rect.contains(pos):
                 self._commit_action(self._default_action)
                 return
         super().mouseDoubleClickEvent(event)
@@ -1163,23 +1269,23 @@ class RegionCaptureOverlay(QWidget):
 
     def keyPressEvent(self, event) -> None:
         key = event.key()
-        if key == Qt.Key_Escape:
+        if key == Qt.Key.Key_Escape:
             self._cancel()
             return
         if self._selection_locked:
-            if key in (Qt.Key_Return, Qt.Key_Enter):
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                 self._commit_action(self._default_action)
                 return
-            if key == Qt.Key_A:
+            if key == Qt.Key.Key_A:
                 self._commit_action("ask")
                 return
-            if key == Qt.Key_T:
+            if key == Qt.Key.Key_T:
                 self._commit_action("pin")
                 return
-            if key == Qt.Key_B:
+            if key == Qt.Key.Key_B:
                 self._commit_action("board")
                 return
-            if key == Qt.Key_C:
+            if key == Qt.Key.Key_C:
                 self._commit_action("copy")
                 return
         super().keyPressEvent(event)

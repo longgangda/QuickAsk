@@ -26,10 +26,10 @@ import urllib.request
 import webbrowser
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt5.QtCore import QBuffer, QIODevice, QThread, Qt, pyqtSignal
+from PyQt6.QtCore import QBuffer, QIODevice, QThread, Qt, pyqtSignal
 
 from history_store import MAX_COMPACT_SUMMARY_CHARS
-from PyQt5.QtGui import QImage
+from PyQt6.QtGui import QImage
 
 AGY_MAX_PROMPT_CHARS = 24000
 MAX_FILE_READ_BYTES = 256 * 1024
@@ -284,11 +284,57 @@ def _detect_clash_active_node() -> str:
     return ""
 
 
+def _parse_macos_scutil_proxy(output: str) -> tuple[bool, str]:
+    """解析 macOS `scutil --proxy` 输出，提取首个已启用的 HTTPS / HTTP / SOCKS 代理地址。"""
+    kv: Dict[str, str] = {}
+    for line in (output or "").splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        kv[k.strip()] = v.strip()
+    for enable_key, host_key, port_key, scheme in (
+        ("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http"),
+        ("HTTPEnable", "HTTPProxy", "HTTPPort", "http"),
+        ("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "socks5"),
+    ):
+        if kv.get(enable_key) == "1" and kv.get(host_key) and kv.get(port_key):
+            return True, f"{scheme}://{kv[host_key]}:{kv[port_key]}"
+    return False, ""
+
+
+def _read_system_proxy() -> tuple[bool, str]:
+    """跨平台读取系统代理开关与地址（Windows 注册表 / macOS SystemConfiguration / Linux 代理）。"""
+    if os.name == "nt":
+        return _read_windows_system_proxy()
+    try:
+        proxies = urllib.request.getproxies() or {}
+        for key in ("https", "http", "all"):
+            val = str(proxies.get(key) or "").strip()
+            if val:
+                return True, val
+    except Exception:
+        pass
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["scutil", "--proxy"],
+                capture_output=True,
+                text=True,
+                timeout=0.5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                return _parse_macos_scutil_proxy(proc.stdout)
+        except Exception:
+            pass
+    return False, ""
+
+
 def evaluate_network_health(proxy_url: str = "", proxy_label: str = "") -> Dict[str, Any]:
     """实时读取系统代理开关、当前代理节点名并探测连通度，返回 0~100 安全评分。"""
     import time
 
-    sys_enabled, sys_server = _read_windows_system_proxy()
+    sys_enabled, sys_server = _read_system_proxy()
     env_proxy = (os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or "").strip()
     cfg_proxy = (proxy_url or "").strip()
 
@@ -1519,9 +1565,9 @@ def _read_image_b64(
         need_compress = file_size > max_bytes or need_resize
         if need_compress:
             if need_resize:
-                img = img.scaled(max_edge, max_edge, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                img = img.scaled(max_edge, max_edge, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             buf = QBuffer()
-            buf.open(QIODevice.WriteOnly)
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
             if img.save(buf, "JPEG", 85):
                 compressed = bytes(buf.data())
                 if compressed and (len(compressed) < len(raw_bytes) or need_resize):
@@ -3050,8 +3096,8 @@ class ConversationCompactWorker(ModelStreamWorker):
         self.previous_summary = previous_summary
         self._chunks: List[str] = []
         self._error = ""
-        self.delta_received.connect(self._collect_text, Qt.DirectConnection)
-        self.error_received.connect(self._collect_error, Qt.DirectConnection)
+        self.delta_received.connect(self._collect_text, Qt.ConnectionType.DirectConnection)
+        self.error_received.connect(self._collect_error, Qt.ConnectionType.DirectConnection)
 
     def _collect_text(self, _request_id: int, text: str) -> None:
         self._chunks.append(text)
