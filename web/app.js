@@ -5,6 +5,36 @@
   const { escapeHtml, highlightCode, formatInline, renderMarkdown, renderTextLines } = window.QuickAskMarkdown;
   const { I18N, SLASH_COMMANDS, QA_PRESETS, DEFAULT_GREETINGS, formatNetLabelForLang } = window.QuickAskI18N;
 
+  // Chromium 83（QtWebEngine 5.15）兼容键盘焦点指示：Tab 键显露高定焦点环，鼠标点击零残影
+  (function initKeyboardFocusMode() {
+    const root = document.documentElement;
+    let lastFocused = null;
+    const clearKbdFocus = () => {
+      if (lastFocused) {
+        lastFocused.removeAttribute('data-kbd-focus');
+        lastFocused = null;
+      }
+    };
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab') root.classList.add('kbd-nav');
+    }, true);
+    document.addEventListener('mousedown', () => {
+      root.classList.remove('kbd-nav');
+      clearKbdFocus();
+    }, true);
+    document.addEventListener('focusin', (e) => {
+      clearKbdFocus();
+      if (!root.classList.contains('kbd-nav')) return;
+      const el = e.target;
+      if (el && el.nodeType === 1 && el.id !== 'promptInput' && el.matches('button, [tabindex]')) {
+        el.setAttribute('data-kbd-focus', 'true');
+        lastFocused = el;
+      }
+    }, true);
+    document.addEventListener('focusout', clearKbdFocus, true);
+    window.addEventListener('blur', clearKbdFocus);
+  })();
+
   function generateSessionId() {
     return 's_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
   }
@@ -2138,6 +2168,7 @@
   });
 
   const elSettingsBackdrop = document.getElementById('settingsBackdrop');
+  const elSettingsScroll = document.querySelector('.settings-scroll');
   const elInpSysPrompt = document.getElementById('inpSysPrompt');
   const elInpHistoryTurns = document.getElementById('inpHistoryTurns');
   const elBtnMemoryEnabled = document.getElementById('btnMemoryEnabled');
@@ -2288,23 +2319,57 @@
     if (flag) renderColorPickerUI(state.appearance.accent_color, true);
   }
 
+  function srgbChannelToLinear(c) {
+    const v = c / 255;
+    return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  }
+
+  function relativeLuminance(r, g, b) {
+    return (
+      0.2126 * srgbChannelToLinear(r)
+      + 0.7152 * srgbChannelToLinear(g)
+      + 0.0722 * srgbChannelToLinear(b)
+    );
+  }
+
   function adjustAccentForTheme(rgb, isLight) {
-    const lum = (0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b) / 255;
     let r = rgb.r;
     let g = rgb.g;
     let b = rgb.b;
-    if (!isLight && lum < 0.42) {
-      const k = 0.42;
-      r = Math.round(r + (255 - r) * k);
-      g = Math.round(g + (255 - g) * k);
-      b = Math.round(b + (255 - b) * k);
-    } else if (isLight && lum > 0.56) {
-      const k = 0.58;
-      r = Math.round(r * k);
-      g = Math.round(g * k);
-      b = Math.round(b * k);
+    if (isLight) {
+      // 浅色底基于 WCAG 相对亮度自适应压深，保证 6 个预设与任意自定义色均有 >= 5.2:1 对比度
+      let guard = 0;
+      while (relativeLuminance(r, g, b) > 0.145 && guard < 18) {
+        r = Math.round(r * 0.86);
+        g = Math.round(g * 0.86);
+        b = Math.round(b * 0.86);
+        guard++;
+      }
+    } else {
+      let guard = 0;
+      while (relativeLuminance(r, g, b) < 0.36 && guard < 18) {
+        r = Math.round(r + (255 - r) * 0.22);
+        g = Math.round(g + (255 - g) * 0.22);
+        b = Math.round(b + (255 - b) * 0.22);
+        guard++;
+      }
     }
-    return `rgb(${r}, ${g}, ${b})`;
+    return { r, g, b, css: `rgb(${r}, ${g}, ${b})` };
+  }
+
+  function syncChoiceSegPill(seg) {
+    if (!seg) return;
+    const pill = seg.querySelector('.choice-pill');
+    const active = seg.querySelector('.choice-btn.active');
+    if (!pill || !active || active.offsetWidth <= 0) return;
+    pill.style.width = `${active.offsetWidth}px`;
+    pill.style.transform = `translateX(${active.offsetLeft}px)`;
+    pill.style.opacity = '1';
+  }
+
+  function syncAllChoicePills() {
+    syncChoiceSegPill(elContrastSeg);
+    syncChoiceSegPill(elDensitySeg);
   }
 
   function applyAppearance(cfg) {
@@ -2345,10 +2410,12 @@
     root.style.setProperty('--shell-alpha-deep', alphaDeep);
     root.style.setProperty('--chat-font-size', `${fontSize}px`);
     root.style.setProperty('--chat-line-height', density === 'compact' ? '1.52' : '1.72');
+    const fg = adjustAccentForTheme(rgb, isLight);
+    const tint = isLight ? fg : rgb;
     root.style.setProperty('--accent-color', rgb.hex);
-    root.style.setProperty('--inline-fg', adjustAccentForTheme(rgb, isLight));
-    root.style.setProperty('--inline-bg', `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${isLight ? 0.10 : 0.12})`);
-    root.style.setProperty('--inline-border', `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.28)`);
+    root.style.setProperty('--inline-fg', fg.css);
+    root.style.setProperty('--inline-bg', `rgba(${tint.r}, ${tint.g}, ${tint.b}, ${isLight ? 0.10 : 0.12})`);
+    root.style.setProperty('--inline-border', `rgba(${tint.r}, ${tint.g}, ${tint.b}, ${isLight ? 0.30 : 0.28})`);
 
     root.dataset.contrast = contrast;
     root.dataset.ocean = oceanBg ? 'on' : 'off';
@@ -2383,6 +2450,7 @@
         b.classList.toggle('active', b.dataset.val === density);
       });
     }
+    requestAnimationFrame(syncAllChoicePills);
     if (elBtnOceanBg) {
       elBtnOceanBg.dataset.checked = oceanBg ? 'true' : 'false';
       elBtnOceanBg.setAttribute('aria-checked', oceanBg ? 'true' : 'false');
@@ -3070,6 +3138,8 @@
     if (elAppPane) elAppPane.classList.toggle('active', valid === 'appearance');
     if (valid !== 'appearance') setColorPickerOpen(false);
     document.getElementById('paneModels').classList.toggle('active', valid === 'models');
+    if (elSettingsScroll) elSettingsScroll.scrollTop = 0;
+    if (valid === 'appearance') requestAnimationFrame(syncAllChoicePills);
     if (valid === 'models') renderConfiguredModels();
     requestAnimationFrame(syncSettingsNavPill);
   }
@@ -3089,7 +3159,11 @@
     elSettingsBackdrop.classList.add('open');
     elShell.classList.add('settings-open');
     elBtnSettings.dataset.active = 'true';
-    requestAnimationFrame(syncSettingsNavPill);
+    requestAnimationFrame(() => {
+      if (elSettingsScroll) elSettingsScroll.scrollTop = 0;
+      syncSettingsNavPill();
+      syncAllChoicePills();
+    });
   }
   function closeSettings(restore = true) {
     cancelHotkeyRecording();

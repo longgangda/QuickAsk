@@ -15,7 +15,7 @@ import tempfile
 import time
 from typing import List, Optional, Tuple
 
-from PyQt5.QtCore import QMimeData, QPoint, QPointF, QRect, QRectF, Qt, pyqtSignal
+from PyQt5.QtCore import QMimeData, QPoint, QPointF, QRect, QRectF, QTimer, Qt, pyqtSignal
 from PyQt5.QtGui import (
     QBrush,
     QColor,
@@ -440,6 +440,12 @@ class RegionCaptureOverlay(QWidget):
         self._toolbar_buttons: List[Tuple[str, QRect, str]] = []
         self._hover_action: str = ""
         self._pressed_toolbar_action: str = ""
+        self._tb_pill_rect = QRectF()
+        self._tb_pill_opacity = 0.0
+        self._tb_pill_danger = 0.0
+        self._tb_anim_timer = QTimer(self)
+        self._tb_anim_timer.setInterval(16)
+        self._tb_anim_timer.timeout.connect(self._step_toolbar_anim)
         self._screen_geo = QRect()
         self._full_pixmap = QPixmap()
         self._dpr = 1.0
@@ -503,6 +509,10 @@ class RegionCaptureOverlay(QWidget):
         self._toolbar_buttons = []
         self._hover_action = ""
         self._pressed_toolbar_action = ""
+        self._tb_pill_rect = QRectF()
+        self._tb_pill_opacity = 0.0
+        self._tb_pill_danger = 0.0
+        self._tb_anim_timer.stop()
         self.setCursor(Qt.CrossCursor)
 
     def _detect_selection_edge(self, pos: QPoint, sel: QRect) -> str:
@@ -761,33 +771,48 @@ class RegionCaptureOverlay(QWidget):
         hint_keys = {"pin": "T", "board": "B", "copy": "C"}
         painter.setFont(font)
 
-        for action, rect, label in self._toolbar_buttons:
+        # 先画主动作冰白按钮底板 + 分隔线，再画平滑滑行悬停高亮胶囊（仅亮当前那颗）
+        for action, rect, _label in self._toolbar_buttons:
             rf = QRectF(rect)
-            hovered = action == self._hover_action
-            is_primary = action == self._default_action
-
             if action == "cancel":
                 sep_x = rf.left() - 4.0
                 painter.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
                 painter.drawLine(QPointF(sep_x, rf.top() + 5.0), QPointF(sep_x, rf.bottom() - 5.0))
-
-            painter.setPen(Qt.NoPen)
-            if is_primary:
-                # 高对比纯冰白主胶囊（自动跟随入口主动作：常规=问 AI，画板发起=画板）
-                bg = QColor("#FFFFFF") if hovered else QColor("#F1F5F9")
-                painter.setBrush(bg)
+            if action == self._default_action:
+                hovered = action == self._hover_action
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor("#FFFFFF") if hovered else QColor("#F1F5F9"))
                 painter.drawRoundedRect(rf, 6.0, 6.0)
+
+        if self._tb_pill_opacity > 0.01 and not self._tb_pill_rect.isNull():
+            d = max(0.0, min(1.0, self._tb_pill_danger))
+            rr = round(255 + (244 - 255) * d)
+            gg = round(255 + (63 - 255) * d)
+            bb = round(255 + (94 - 255) * d)
+            aa = round((24 + (54 - 24) * d) * self._tb_pill_opacity)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(rr, gg, bb, aa))
+            painter.drawRoundedRect(self._tb_pill_rect, 6.0, 6.0)
+
+        for action, rect, label in self._toolbar_buttons:
+            rf = QRectF(rect)
+            hovered = action == self._hover_action
+            pressed = action == self._pressed_toolbar_action
+            is_primary = action == self._default_action
+
+            if is_primary:
                 fg = QColor("#0F1117")
             elif action == "cancel":
-                if hovered:
-                    painter.setBrush(QColor(244, 63, 94, 48))
-                    painter.drawRoundedRect(rf, 6.0, 6.0)
                 fg = QColor("#FDA4AF") if hovered else QColor("#8B93A6")
             else:
-                if hovered:
-                    painter.setBrush(QColor(255, 255, 255, 22))
-                    painter.drawRoundedRect(rf, 6.0, 6.0)
                 fg = QColor("#FFFFFF") if hovered else QColor("#CBD3E1")
+
+            painter.save()
+            if pressed:
+                cx, cy = rf.center().x(), rf.center().y()
+                painter.translate(cx, cy)
+                painter.scale(0.94, 0.94)
+                painter.translate(-cx, -cy)
 
             if action == "cancel":
                 icon_rect = QRectF(rf.center().x() - 6.0, rf.center().y() - 6.0, 12.0, 12.0)
@@ -813,6 +838,54 @@ class RegionCaptureOverlay(QWidget):
                     painter.setPen(key_col)
                     key_rect = QRectF(text_rect.right() + 2.0, rf.top() + 0.5, rf.right() - text_rect.right() - 8.0, rf.height())
                     painter.drawText(key_rect, Qt.AlignVCenter | Qt.AlignRight, hk)
+            painter.restore()
+
+    def _update_toolbar_region(self) -> None:
+        if not self._toolbar_rect.isNull():
+            self.update(self._toolbar_rect.adjusted(-12, -12, 12, 12))
+        else:
+            self.update()
+
+    def _step_toolbar_anim(self) -> None:
+        active = False
+        target_rf: Optional[QRectF] = None
+        if self._hover_action and self._hover_action != self._default_action:
+            for act, rect, _ in self._toolbar_buttons:
+                if act == self._hover_action:
+                    target_rf = QRectF(rect)
+                    break
+        target_op = 1.0 if target_rf is not None else 0.0
+        target_danger = 1.0 if self._hover_action == "cancel" else 0.0
+
+        if target_rf is not None:
+            if self._tb_pill_rect.isNull() or self._tb_pill_opacity < 0.04:
+                self._tb_pill_rect = QRectF(target_rf)
+            else:
+                nx = self._tb_pill_rect.x() + (target_rf.x() - self._tb_pill_rect.x()) * 0.34
+                ny = self._tb_pill_rect.y() + (target_rf.y() - self._tb_pill_rect.y()) * 0.34
+                nw = self._tb_pill_rect.width() + (target_rf.width() - self._tb_pill_rect.width()) * 0.34
+                nh = self._tb_pill_rect.height() + (target_rf.height() - self._tb_pill_rect.height()) * 0.34
+                if abs(nx - target_rf.x()) > 0.2 or abs(nw - target_rf.width()) > 0.2:
+                    self._tb_pill_rect = QRectF(nx, ny, nw, nh)
+                    active = True
+                else:
+                    self._tb_pill_rect = QRectF(target_rf)
+
+        if abs(self._tb_pill_opacity - target_op) > 0.01:
+            self._tb_pill_opacity += (target_op - self._tb_pill_opacity) * 0.28
+            active = True
+        else:
+            self._tb_pill_opacity = target_op
+
+        if abs(self._tb_pill_danger - target_danger) > 0.01:
+            self._tb_pill_danger += (target_danger - self._tb_pill_danger) * 0.28
+            active = True
+        else:
+            self._tb_pill_danger = target_danger
+
+        self._update_toolbar_region()
+        if not active:
+            self._tb_anim_timer.stop()
 
     def set_language(self, lang: str) -> None:
         self._lang = "en" if lang == "en" else "zh"
@@ -924,7 +997,7 @@ class RegionCaptureOverlay(QWidget):
                 self._pressed_toolbar_action = hit
                 if hit:
                     self._hover_action = hit
-                    self.update()
+                    self._update_toolbar_region()
                 return
             self._pressed_toolbar_action = ""
             sel = self._selection_rect()
@@ -1010,7 +1083,9 @@ class RegionCaptureOverlay(QWidget):
             prev_hover = self._hover_action
             self._refresh_locked_hover_and_cursor(pos)
             if self._hover_action != prev_hover:
-                self.update()
+                if not self._tb_anim_timer.isActive():
+                    self._tb_anim_timer.start()
+                self._update_toolbar_region()
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() != Qt.LeftButton:
@@ -1023,7 +1098,7 @@ class RegionCaptureOverlay(QWidget):
                 self._commit_action(hit)
             else:
                 self._refresh_locked_hover_and_cursor(event.pos())
-                self.update()
+                self._update_toolbar_region()
             return
         if self._resizing_edge:
             self._resizing_edge = ""

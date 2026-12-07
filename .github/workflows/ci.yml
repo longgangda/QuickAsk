@@ -29,5 +29,5 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          python -m py_compile app.py capture.py i18n.py platform_utils.py providers.py tray_menu.py ui_popup.py quickask.pyw
+          python -m py_compile app.py agent_tools.py capture.py history_store.py i18n.py pin_window.py platform_utils.py providers.py refboard_store.py refboard_window.py tray_menu.py ui_popup.py quickask.pyw
           python -m unittest discover -s tests -v

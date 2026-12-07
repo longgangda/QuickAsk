@@ -10,6 +10,10 @@
 <body>
 <div class="viewport">
   <div class="shell" id="shell">
+    <!-- 液态玻璃光学折射滤镜容器（零占位，由 web/liquid-glass.js 基于 shuding/liquid-glass Shader 驱动） -->
+    <svg id="liquidGlassDefs" width="0" height="0" style="position:absolute;pointer-events:none;" aria-hidden="true">
+      <defs></defs>
+    </svg>
     <canvas id="sharkCanvas" aria-hidden="true"></canvas>
     <!-- 最左侧极细上下文占用进度管（空态隐形，对话态贴边轻显） -->
     <div class="ctx-gauge" id="ctxGauge" aria-hidden="true">
@@ -25,13 +29,13 @@
       <div class="history-head">
         <span class="history-title" data-i18n="history_title">历史对话</span>
         <div class="history-head-actions">
-          <button class="icon-btn" id="btnHistoryNew" type="button" data-tip="新开对话" data-tip-pos="bottom">
-            <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <button class="icon-btn" id="btnHistoryNew" type="button" aria-label="新开对话" data-tip="新开对话" data-tip-pos="bottom">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 5v14M5 12h14"/>
             </svg>
           </button>
-          <button class="icon-btn" id="btnHistoryClose" type="button" data-tip="关闭" data-tip-pos="bottom" data-tip-align="right">
-            <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+          <button class="icon-btn close-btn" id="btnHistoryClose" type="button" aria-label="关闭历史对话" data-tip="关闭" data-tip-pos="bottom" data-tip-align="right">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
               <path d="M6 6l12 12M18 6L6 18"/>
             </svg>
           </button>
@@ -58,14 +62,14 @@
     <!-- 极简隐形顶栏（左上角设置按钮 + 来源标签，右上角会话与窗口控制） -->
     <div class="topbar" id="topbar">
       <div class="top-left">
-        <button class="icon-btn" id="btnSettings" data-tip="设置" data-tip-pos="bottom" data-tip-align="left">
-          <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+        <button class="icon-btn" id="btnSettings" type="button" aria-label="设置" data-tip="设置" data-tip-pos="bottom" data-tip-align="left">
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3"/>
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
           </svg>
         </button>
-        <button class="icon-btn top-left-sub" id="btnHistory" type="button" data-active="false" data-tip="历史对话" data-tip-pos="bottom" data-tip-align="left">
-          <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+        <button class="icon-btn top-left-sub" id="btnHistory" type="button" aria-label="历史对话" data-active="false" data-tip="历史对话" data-tip-pos="bottom" data-tip-align="left">
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="9"/>
             <polyline points="12 7 12 12 15.5 14"/>
           </svg>
@@ -73,33 +77,34 @@
         <div class="source-label hidden" id="sourceLabel"></div>
       </div>
       <div class="top-right">
-        <button class="icon-btn" id="btnNewChat" data-tip="新开对话 (Ctrl+N)" data-tip-pos="bottom" style="display:none;">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+        <button class="icon-btn" id="btnNewChat" type="button" aria-label="新开对话" data-tip="新开对话 (Ctrl+N)" data-tip-pos="bottom" style="display:none;">
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 3H6a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-6"/>
             <path d="M18.375 2.625a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4 9.375-9.375z"/>
           </svg>
         </button>
-        <button class="icon-btn" id="btnHandoff" data-tip="主窗口继续" data-tip-pos="bottom">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+        <button class="icon-btn" id="btnHandoff" type="button" aria-label="主窗口继续" data-tip="主窗口继续" data-tip-pos="bottom">
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M14 4h6v6"/>
             <path d="M10 14L20 4"/>
             <path d="M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/>
           </svg>
         </button>
-        <button class="icon-btn" id="btnTheme" data-tip="浅色 / 深色" data-tip-pos="bottom">
-          <svg id="themeIcon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+        <button class="icon-btn" id="btnTheme" type="button" aria-label="切换浅色或深色主题" data-tip="浅色 / 深色" data-tip-pos="bottom">
+          <svg id="themeIcon" width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4"/>
             <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
           </svg>
         </button>
-        <button class="icon-btn" id="btnPin" data-active="false" data-tip="置顶" data-tip-pos="bottom">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+        <button class="icon-btn" id="btnPin" type="button" aria-label="置顶窗口" data-active="false" data-tip="置顶" data-tip-pos="bottom">
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 17v5"/>
             <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6a1 1 0 0 1 1-1h.5V4h-9v1H8a1 1 0 0 1 1 1z"/>
           </svg>
         </button>
-        <button class="icon-btn close-btn" id="btnClose" data-tip="关闭" data-tip-pos="bottom" data-tip-align="right">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round">
+        <span class="topbar-sep" aria-hidden="true"></span>
+        <button class="icon-btn close-btn" id="btnClose" type="button" aria-label="关闭窗口" data-tip="关闭" data-tip-pos="bottom" data-tip-align="right">
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
             <path d="M6 6l12 12M18 6L6 18"/>
           </svg>
         </button>
@@ -144,8 +149,8 @@
         <div class="ctx-primary-row" id="ctxPrimaryRow">
           <div class="ctx-quote-bar" id="ctxQuoteBar"></div>
           <div class="ctx-snippet" id="ctxSnippet"></div>
-          <button class="ctx-clear" id="btnClearCtx" data-tip="移除" data-tip-align="right">
-            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <button class="ctx-clear" id="btnClearCtx" type="button" aria-label="移除上下文" data-tip="移除" data-tip-align="right">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
               <path d="M6 6l12 12M18 6L6 18"/>
             </svg>
           </button>
@@ -186,20 +191,20 @@
         <div class="cmd-menu" id="cmdMenu"></div>
         <div class="composer">
           <div class="composer-left">
-            <button class="cap-btn" id="btnAttachFile" data-tip="附加本地文件" data-tip-align="left">
-              <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <button class="cap-btn" id="btnAttachFile" type="button" aria-label="附加本地文件" data-tip="附加本地文件" data-tip-align="left">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
               </svg>
             </button>
-            <button class="cap-btn toggle-btn" id="btnScreenShare" data-active="false" data-tip="共享屏幕：开启后提问自动看当前屏幕" data-tip-align="left">
-              <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <button class="cap-btn toggle-btn" id="btnScreenShare" type="button" aria-label="共享屏幕" data-active="false" data-tip="共享屏幕：开启后提问自动看当前屏幕" data-tip-align="left">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="2.5" y="4" width="19" height="13" rx="2.5"/>
                 <path d="M8 21h8M12 17v4"/>
                 <circle cx="12" cy="10.5" r="2"/>
               </svg>
             </button>
-            <button class="cap-btn toggle-btn" id="btnWebSearch" data-active="false" data-tip="联网搜索（默认关闭，需要查最新信息时开启）" data-tip-align="left">
-              <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <button class="cap-btn toggle-btn" id="btnWebSearch" type="button" aria-label="联网搜索" data-active="false" data-tip="联网搜索（默认关闭，需要查最新信息时开启）" data-tip-align="left">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="9"/>
                 <path d="M3.6 9h16.8M3.6 15h16.8"/>
                 <path d="M12 3a14 14 0 0 1 3.4 9 14 14 0 0 1-3.4 9 14 14 0 0 1-3.4-9A14 14 0 0 1 12 3z"/>
@@ -208,8 +213,8 @@
           </div>
           <textarea id="promptInput" rows="1" placeholder="提问，输入 / 查看指令…"></textarea>
           <div class="composer-actions">
-            <button class="send-btn" id="btnSend" type="button" data-state="idle" data-tip="发送" data-tip-align="right">
-              <svg class="send-ico send-ico-arrow" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <button class="send-btn" id="btnSend" type="button" aria-label="发送" data-state="idle" data-tip="发送" data-tip-align="right">
+              <svg class="send-ico send-ico-arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 18V6M7 11l5-5 5 5"/>
               </svg>
               <svg class="send-ico send-ico-stop" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -248,22 +253,22 @@
     <div class="settings-backdrop" id="settingsBackdrop" role="dialog" aria-label="设置">
       <div class="settings-sidebar">
         <div class="settings-nav" id="settingsNav">
-          <button class="settings-back" id="btnCloseSettings" aria-label="返回">
-            <svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+          <button class="settings-back" id="btnCloseSettings" type="button" aria-label="返回">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M15 18l-6-6 6-6"/>
             </svg>
             <span data-i18n="back">返回</span>
           </button>
           <div class="settings-nav-list" id="settingsNavList">
             <div class="settings-nav-pill" id="settingsNavPill" aria-hidden="true"></div>
-            <button class="settings-nav-item active" data-pane="general" data-i18n="nav_general">通用与规则</button>
-            <button class="settings-nav-item" data-pane="appearance" data-i18n="nav_appearance">外观与排版</button>
-            <button class="settings-nav-item" data-pane="models" data-i18n="nav_models">模型与网络</button>
+            <button class="settings-nav-item active" type="button" data-pane="general" data-i18n="nav_general">通用与规则</button>
+            <button class="settings-nav-item" type="button" data-pane="appearance" data-i18n="nav_appearance">外观与排版</button>
+            <button class="settings-nav-item" type="button" data-pane="models" data-i18n="nav_models">模型与网络</button>
           </div>
         </div>
         <div class="settings-sidebar-foot">
-          <button class="icon-btn" id="btnOpenJson" data-tip="编辑 config.json" data-tip-align="left">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <button class="icon-btn" id="btnOpenJson" type="button" aria-label="编辑 config.json" data-tip="编辑 config.json" data-tip-align="left">
+            <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="16 18 22 12 16 6"/>
               <polyline points="8 6 2 12 8 18"/>
             </svg>
@@ -281,8 +286,8 @@
               </div>
               <div class="lang-seg" id="langSeg" data-lang="zh">
                 <div class="lang-pill" aria-hidden="true"></div>
-                <button class="lang-btn" data-val="zh">中文</button>
-                <button class="lang-btn" data-val="en">EN</button>
+                <button class="lang-btn" type="button" data-val="zh">中文</button>
+                <button class="lang-btn" type="button" data-val="en">EN</button>
               </div>
             </div>
 
@@ -343,15 +348,15 @@
               <div class="hotkey-row">
                 <span class="settings-row-sub" data-i18n="hk_region_label">强制框选截屏</span>
                 <div class="hotkey-controls">
-                  <button class="hotkey-recorder" id="btnRecRegion" data-role="hotkey_region" data-value="Alt+Shift+Q">Alt+Shift+Q</button>
-                  <button class="hotkey-reset" id="btnResetRegion" data-i18n="reset_hk">默认</button>
+                  <button class="hotkey-recorder" id="btnRecRegion" type="button" data-role="hotkey_region" data-value="Alt+Shift+Q">Alt+Shift+Q</button>
+                  <button class="hotkey-reset" id="btnResetRegion" type="button" data-i18n="reset_hk">默认</button>
                 </div>
               </div>
               <div class="hotkey-row">
                 <span class="settings-row-sub" data-i18n="hk_smart_label">智能划词 / 呼出</span>
                 <div class="hotkey-controls">
-                  <button class="hotkey-recorder" id="btnRecSmart" data-role="hotkey_smart" data-value="Alt+Q">Alt+Q</button>
-                  <button class="hotkey-reset" id="btnResetSmart" data-i18n="reset_hk">默认</button>
+                  <button class="hotkey-recorder" id="btnRecSmart" type="button" data-role="hotkey_smart" data-value="Alt+Q">Alt+Q</button>
+                  <button class="hotkey-reset" id="btnResetSmart" type="button" data-i18n="reset_hk">默认</button>
                 </div>
               </div>
               <div class="field-error-msg" id="hotkeyErrorMsg"></div>
@@ -361,7 +366,7 @@
               <div class="settings-label-row"><span data-i18n="dir_label">截图保存目录</span></div>
               <div class="settings-row">
                 <input class="settings-input" id="inpScreenshotDir" type="text" placeholder="~/Pictures/QuickAsk" />
-                <button class="settings-ghost-btn" id="btnPickDir" data-i18n="pick">选择</button>
+                <button class="settings-ghost-btn" id="btnPickDir" type="button" data-i18n="pick">选择</button>
               </div>
               <div class="settings-mini-field">
                 <div class="settings-label-row"><span data-i18n="retention_label">自动清理截图（天，0 关闭）</span></div>
@@ -445,6 +450,7 @@
                 <span class="settings-row-sub" data-i18n="app_contrast_sub">在不同显示器或亮色壁纸下调节对比度</span>
               </div>
               <div class="choice-seg" id="contrastSeg" data-val="standard">
+                <div class="choice-pill" aria-hidden="true"></div>
                 <button class="choice-btn" type="button" data-val="soft" data-i18n="app_contrast_soft">柔和</button>
                 <button class="choice-btn active" type="button" data-val="standard" data-i18n="app_contrast_standard">标准</button>
                 <button class="choice-btn" type="button" data-val="high" data-i18n="app_contrast_high">高清</button>
@@ -457,6 +463,7 @@
                 <span class="settings-row-sub" data-i18n="app_density_sub">紧凑一屏看更多，舒适更轻松护眼</span>
               </div>
               <div class="choice-seg" id="densitySeg" data-val="comfortable">
+                <div class="choice-pill" aria-hidden="true"></div>
                 <button class="choice-btn" type="button" data-val="compact" data-i18n="app_density_compact">紧凑</button>
                 <button class="choice-btn active" type="button" data-val="comfortable" data-i18n="app_density_comfortable">舒适</button>
               </div>
@@ -498,8 +505,8 @@
                     <div class="risk-thumb" id="riskThumb"></div>
                   </div>
                 </div>
-                <button class="recheck-btn" id="btnCheckNet" data-tip="重新评估" data-tip-align="right">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <button class="recheck-btn" id="btnCheckNet" type="button" aria-label="重新评估网络" data-tip="重新评估" data-tip-align="right">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/>
                     <path d="M21 3v5h-5"/>
                   </svg>
@@ -521,7 +528,7 @@
                 <span class="settings-row-title" data-i18n="scan_title">扫描本机可用模型</span>
                 <span class="settings-row-sub" data-i18n="scan_sub">检测全部可用通道并由你自由点选</span>
               </div>
-              <button class="settings-ghost-btn scan-btn" id="btnScanModels">
+              <button class="settings-ghost-btn scan-btn" id="btnScanModels" type="button">
                 <svg class="scan-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <circle cx="12" cy="12" r="9" opacity="0.35"/>
                   <path d="M12 3a9 9 0 0 1 9 9"/>
@@ -539,12 +546,12 @@
                 <span class="settings-hint-inline" data-i18n="quick_add_hint">支持填入明文 Key 或 env:变量名</span>
               </div>
               <div class="preset-pills" id="presetPills">
-                <button class="preset-pill active" data-preset="openai">OpenAI</button>
-                <button class="preset-pill" data-preset="gemini">Gemini</button>
-                <button class="preset-pill" data-preset="deepseek">DeepSeek</button>
-                <button class="preset-pill" data-preset="openrouter">OpenRouter</button>
-                <button class="preset-pill" data-preset="ollama">Ollama</button>
-                <button class="preset-pill" data-preset="custom">Custom</button>
+                <button class="preset-pill active" type="button" data-preset="openai">OpenAI</button>
+                <button class="preset-pill" type="button" data-preset="gemini">Gemini</button>
+                <button class="preset-pill" type="button" data-preset="deepseek">DeepSeek</button>
+                <button class="preset-pill" type="button" data-preset="openrouter">OpenRouter</button>
+                <button class="preset-pill" type="button" data-preset="ollama">Ollama</button>
+                <button class="preset-pill" type="button" data-preset="custom">Custom</button>
               </div>
               <div class="settings-grid-2">
                 <div class="settings-mini-field">
@@ -592,8 +599,8 @@
         </div>
 
         <div class="settings-foot">
-          <button class="settings-ghost-btn" id="btnCancelSettings" data-i18n="cancel">取消</button>
-          <button class="settings-save-btn" id="btnSaveSettings" data-state="idle">
+          <button class="settings-ghost-btn settings-cancel-btn" id="btnCancelSettings" type="button" data-i18n="cancel">取消</button>
+          <button class="settings-save-btn" id="btnSaveSettings" type="button" data-state="idle">
             <svg class="save-spin" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
               <path d="M12 3a9 9 0 1 1-9 9"/>
             </svg>
@@ -638,6 +645,7 @@
   </div>
 </div>
 
+<script src="./liquid-glass.js"></script>
 <script src="./ocean.js"></script>
 <script src="./markdown.js"></script>
 <script src="./i18n.js"></script>

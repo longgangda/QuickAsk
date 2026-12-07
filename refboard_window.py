@@ -1201,15 +1201,95 @@ class _FloatingBoardDock(QWidget):
         self._count = 0
         self._pinned = True
         self._hover_key = ""
+        self._pressed_key = ""
         self._dragging = False
         self._drag_last_global = QPoint()
         self._btn_rects: List[Tuple[str, QRectF]] = []
         self._tip: Optional[InstantHoverTip] = None
 
+        # 顺滑微动效状态（零外部依赖，静止自动停表零 CPU 占用）
+        self._pill_rect = QRectF()
+        self._pill_opacity = 0.0
+        self._pill_danger = 0.0
+        self._reveal_alpha = 1.0
+        self._btn_scales: Dict[str, float] = {k: 1.0 for k in self._BTN_KEYS}
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(16)
+        self._anim_timer.timeout.connect(self._step_anim)
+
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setMouseTracking(True)
         self._ensure_tip()
         self._recompute_layout()
+
+    def _start_anim(self) -> None:
+        if not self._anim_timer.isActive():
+            self._anim_timer.start()
+
+    def _step_anim(self) -> None:
+        # 指数阻尼插值（约 130ms 到位，中途可随时打断反向衔接）
+        k_fast = 0.32
+        k_med = 0.26
+        active = False
+
+        if self._reveal_alpha < 0.995:
+            self._reveal_alpha += (1.0 - self._reveal_alpha) * 0.28
+            if self._reveal_alpha > 0.995:
+                self._reveal_alpha = 1.0
+            else:
+                active = True
+
+        target_rect = self.button_rect_for(self._hover_key) if self._hover_key else None
+        target_op = 1.0 if target_rect is not None else 0.0
+        target_danger = 1.0 if self._hover_key == "close" else 0.0
+
+        if target_rect is not None:
+            if self._pill_rect.isNull() or self._pill_opacity < 0.04:
+                self._pill_rect = QRectF(target_rect)
+            else:
+                nx = self._pill_rect.x() + (target_rect.x() - self._pill_rect.x()) * k_fast
+                ny = self._pill_rect.y() + (target_rect.y() - self._pill_rect.y()) * k_fast
+                nw = self._pill_rect.width() + (target_rect.width() - self._pill_rect.width()) * k_fast
+                nh = self._pill_rect.height() + (target_rect.height() - self._pill_rect.height()) * k_fast
+                if (
+                    abs(nx - target_rect.x()) > 0.2
+                    or abs(ny - target_rect.y()) > 0.2
+                    or abs(nw - target_rect.width()) > 0.2
+                ):
+                    self._pill_rect = QRectF(nx, ny, nw, nh)
+                    active = True
+                else:
+                    self._pill_rect = QRectF(target_rect)
+
+        if abs(self._pill_opacity - target_op) > 0.01:
+            self._pill_opacity += (target_op - self._pill_opacity) * k_med
+            active = True
+        else:
+            self._pill_opacity = target_op
+
+        if abs(self._pill_danger - target_danger) > 0.01:
+            self._pill_danger += (target_danger - self._pill_danger) * k_med
+            active = True
+        else:
+            self._pill_danger = target_danger
+
+        for key in self._BTN_KEYS:
+            if key == self._pressed_key:
+                t_sc = 0.92
+            elif key == self._hover_key:
+                t_sc = 1.03
+            else:
+                t_sc = 1.0
+            cur = self._btn_scales.get(key, 1.0)
+            if abs(cur - t_sc) > 0.004:
+                self._btn_scales[key] = cur + (t_sc - cur) * k_fast
+                active = True
+            else:
+                self._btn_scales[key] = t_sc
+
+        self.update()
+        if not active:
+            self._anim_timer.stop()
 
     def _ensure_tip(self) -> InstantHoverTip:
         if self._tip is None:
@@ -1297,13 +1377,13 @@ class _FloatingBoardDock(QWidget):
         return t(lk, self._lang), self._BTN_SHORTCUTS.get(key, "")
 
     def _recompute_layout(self) -> None:
-        # 严格 2:1 留白：胶囊内上下 5px，左右 10px（再加 2px 外阴影描边安全区）
+        # Apple 同心圆角几何：外胶囊 r=12，上下 pad_y=4 -> 内部按钮 r=8；三组逻辑分组（整理 | 窗口 | 关闭）
         outer_pad = 2.0
         pad_x = 10.0
-        pad_y = 5.0
-        bw, bh = 24.0, 22.0
-        gap = 3.0
-        sep_w = 11.0
+        pad_y = 4.0
+        bw, bh = 28.0, 26.0
+        gap = 4.0
+        sep_w = 13.0
         grip_w = 12.0
 
         bf = QFont("Microsoft YaHei UI", 8)
@@ -1311,12 +1391,12 @@ class _FloatingBoardDock(QWidget):
         fm_b = QFontMetrics(bf)
         badge_w = float(fm_b.horizontalAdvance(self._badge_text())) + 12.0
 
-        # 左侧：拖拽点阵(12) + 间距(6) + 张数胶囊 + 分隔线(11) + 7 按钮（其中 save 前有分隔线）
+        # 左侧：拖拽点阵(12) + 间距(6) + 张数胶囊 + 分隔线(13) + 7 按钮（save 与 close 前各有分组分隔线）
         x = outer_pad + pad_x + grip_w + 6.0 + badge_w + sep_w
         y = outer_pad + pad_y
         rects: List[Tuple[str, QRectF]] = []
         for idx, k in enumerate(self._BTN_KEYS):
-            if k == "save":
+            if k in ("save", "close"):
                 x += sep_w - gap
             rects.append((k, QRectF(x, y, bw, bh)))
             x += bw + (gap if idx < len(self._BTN_KEYS) - 1 else 0.0)
@@ -1359,41 +1439,52 @@ class _FloatingBoardDock(QWidget):
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
+        if self._reveal_alpha < 0.995:
+            p.setOpacity(max(0.0, min(1.0, self._reveal_alpha)))
+            p.translate(0.0, (1.0 - self._reveal_alpha) * -4.5)
         body = QRectF(2.0, 2.0, self.width() - 4.0, self.height() - 4.0)
 
         if self._is_light:
-            shadow = QColor(15, 23, 42, 26)
-            bg = QColor(255, 255, 255, 240)
-            border = QColor(15, 23, 42, 28)
-            line = QColor(15, 23, 42, 22)
-            grip_col = QColor(15, 23, 42, 58)
-            fg_main = QColor("#14171F")
-            fg_muted = QColor("#64748B")
+            shadow = QColor(15, 23, 42, 28)
+            bg = QColor(253, 254, 255, 244)
+            border = QColor(15, 23, 42, 32)
+            line = QColor(15, 23, 42, 24)
+            grip_col = QColor(15, 23, 42, 66)
+            fg_main = QColor("#111827")
+            fg_muted = QColor("#526075")
             pill_bg = QColor(15, 23, 42, 11)
-            hover_bg = QColor(15, 23, 42, 16)
-            pin_bg = QColor(15, 23, 42, 22)
-            pin_bd = QColor(15, 23, 42, 46)
+            hover_bg = QColor(15, 23, 42, 18)
+            pin_bg = QColor(2, 132, 199, 28)
+            pin_bd = QColor(2, 132, 199, 82)
+            pin_fg = QColor("#0369A1")
+            top_hi = QColor(255, 255, 255, 224)
         else:
-            shadow = QColor(0, 0, 0, 96)
-            bg = QColor(22, 25, 33, 236)
-            border = QColor(255, 255, 255, 28)
-            line = QColor(255, 255, 255, 20)
-            grip_col = QColor(255, 255, 255, 62)
-            fg_main = QColor("#F1F5F9")
-            fg_muted = QColor("#8D96A8")
-            pill_bg = QColor(255, 255, 255, 13)
-            hover_bg = QColor(255, 255, 255, 22)
-            pin_bg = QColor(255, 255, 255, 30)
-            pin_bd = QColor(255, 255, 255, 56)
+            shadow = QColor(0, 0, 0, 102)
+            bg = QColor(18, 21, 28, 236)
+            border = QColor(255, 255, 255, 34)
+            line = QColor(255, 255, 255, 24)
+            grip_col = QColor(255, 255, 255, 72)
+            fg_main = QColor("#F1F4F9")
+            fg_muted = QColor("#9AA4B8")
+            pill_bg = QColor(255, 255, 255, 14)
+            hover_bg = QColor(255, 255, 255, 24)
+            pin_bg = QColor(56, 189, 248, 38)
+            pin_bd = QColor(125, 211, 252, 92)
+            pin_fg = QColor("#7DD3FC")
+            top_hi = QColor(255, 255, 255, 30)
 
-        # 轻微悬浮投影 + 玻璃胶囊本体
+        # 轻微悬浮投影 + 精密同心液态玻璃胶囊本体（外 r=12，内按钮 r=8）
         p.setPen(Qt.NoPen)
         p.setBrush(shadow)
-        p.drawRoundedRect(body.adjusted(0.0, 1.0, 0.0, 1.5), 10.5, 10.5)
+        p.drawRoundedRect(body.adjusted(0.0, 1.2, 0.0, 2.0), 12.5, 12.5)
 
         p.setBrush(bg)
         p.setPen(QPen(border, 1.0))
-        p.drawRoundedRect(body, 10.0, 10.0)
+        p.drawRoundedRect(body, 12.0, 12.0)
+
+        # 顶部 1px 玻璃高光发丝线
+        p.setPen(QPen(top_hi, 1.0))
+        p.drawLine(QPointF(body.left() + 12.0, body.top() + 1.0), QPointF(body.right() - 12.0, body.top() + 1.0))
 
         # 左侧 3×2 精致微点拖拽把手
         gx0 = body.left() + 11.5
@@ -1404,7 +1495,7 @@ class _FloatingBoardDock(QWidget):
             for row in (-1, 0, 1):
                 p.drawEllipse(QPointF(gx0 + col * 4.0, gy_mid + row * 3.8), 1.05, 1.05)
 
-        # 紧凑张数微胶囊（严格 2:1 内边距：左右6，上下3，统一中英文字体基线）
+        # 紧凑张数微胶囊（高对比易读 + 同心圆角 r=6）
         badge_text = self._badge_text()
         bf = QFont("Microsoft YaHei UI", 8)
         bf.setWeight(QFont.Medium)
@@ -1414,15 +1505,15 @@ class _FloatingBoardDock(QWidget):
         bh = float(fm_b.height()) + 6.0
         badge_r = QRectF(body.left() + 28.0, body.center().y() - bh * 0.5, bw, bh)
         p.setBrush(pill_bg)
-        p.drawRoundedRect(badge_r, 5.5, 5.5)
+        p.drawRoundedRect(badge_r, 6.0, 6.0)
         p.setPen(fg_muted)
         p.drawText(badge_r, Qt.AlignCenter, badge_text)
 
         # 张数与第一组按钮间分隔线
         if self._btn_rects:
-            sep1_x = self._btn_rects[0][1].left() - 5.5
+            sep1_x = self._btn_rects[0][1].left() - 6.5
             p.setPen(QPen(line, 1.0))
-            p.drawLine(QPointF(sep1_x, body.top() + 8.0), QPointF(sep1_x, body.bottom() - 8.0))
+            p.drawLine(QPointF(sep1_x, body.top() + 8.5), QPointF(sep1_x, body.bottom() - 8.5))
 
         icon_map = {
             "import": "open",
@@ -1433,31 +1524,69 @@ class _FloatingBoardDock(QWidget):
             "pin": "pin",
             "close": "close",
         }
-        for key, rect in self._btn_rects:
-            if key == "save":
-                sep2_x = rect.left() - 5.5
-                p.setPen(QPen(line, 1.0))
-                p.drawLine(QPointF(sep2_x, body.top() + 8.0), QPointF(sep2_x, body.bottom() - 8.0))
 
-            hovered = key == self._hover_key
-            p.setPen(Qt.NoPen)
+        btn_r = 8.0
+        # 先画置顶强调底板与三组间分隔线（save 前、close 前隔离防误触）
+        for key, rect in self._btn_rects:
+            if key in ("save", "close"):
+                sep_x = rect.left() - 6.5
+                p.setPen(QPen(line, 1.0))
+                p.drawLine(QPointF(sep_x, body.top() + 8.5), QPointF(sep_x, body.bottom() - 8.5))
             if key == "pin" and self._pinned:
                 p.setBrush(pin_bg)
-                p.setPen(QPen(pin_bd, 0.9))
-                p.drawRoundedRect(rect.adjusted(0.4, 0.4, -0.4, -0.4), 6.0, 6.0)
-                ic = fg_main
+                p.setPen(QPen(pin_bd, 0.95))
+                p.drawRoundedRect(rect.adjusted(0.4, 0.4, -0.4, -0.4), btn_r, btn_r)
+
+        # 唯一连续滑动悬停高亮胶囊（仅照亮当前这一颗按键，在 7 键间顺滑滑行）
+        eff_pill_op = self._pill_opacity
+        eff_pill_rect = self._pill_rect
+        eff_danger = self._pill_danger
+        if self._hover_key and eff_pill_op < 0.02 and not self._anim_timer.isActive():
+            tr = self.button_rect_for(self._hover_key)
+            if tr is not None:
+                eff_pill_rect = tr
+                eff_pill_op = 1.0
+                eff_danger = 1.0 if self._hover_key == "close" else 0.0
+
+        if eff_pill_op > 0.01 and not eff_pill_rect.isNull():
+            d = max(0.0, min(1.0, eff_danger))
+            danger_col = QColor(220, 38, 38, 224) if self._is_light else QColor(239, 68, 68, 212)
+            r_col = round(hover_bg.red() + (danger_col.red() - hover_bg.red()) * d)
+            g_col = round(hover_bg.green() + (danger_col.green() - hover_bg.green()) * d)
+            b_col = round(hover_bg.blue() + (danger_col.blue() - hover_bg.blue()) * d)
+            a_col = round((hover_bg.alpha() + (danger_col.alpha() - hover_bg.alpha()) * d) * eff_pill_op)
+            p.setBrush(QColor(r_col, g_col, b_col, a_col))
+            if d < 0.5:
+                bd_a = round((34 if self._is_light else 42) * eff_pill_op * (1.0 - d))
+                p.setPen(QPen(QColor(15, 23, 42, bd_a) if self._is_light else QColor(255, 255, 255, bd_a), 0.85))
+            else:
+                p.setPen(Qt.NoPen)
+            p.drawRoundedRect(eff_pill_rect.adjusted(0.3, 0.3, -0.3, -0.3), btn_r, btn_r)
+
+        for key, rect in self._btn_rects:
+            hovered = key == self._hover_key
+            if key == "pin" and self._pinned:
+                ic = pin_fg
             elif key == "close" and hovered:
-                p.setBrush(QColor(244, 63, 94, 205))
-                p.drawRoundedRect(rect, 6.0, 6.0)
                 ic = QColor("#FFFFFF")
             else:
-                if hovered:
-                    p.setBrush(hover_bg)
-                    p.drawRoundedRect(rect, 6.0, 6.0)
                 ic = fg_main if hovered else fg_muted
 
-            ir = QRectF(rect.center().x() - 6.5, rect.center().y() - 6.5, 13.0, 13.0)
+            sc = self._btn_scales.get(key, 1.0)
+            p.save()
+            if abs(sc - 1.0) > 0.002:
+                cx, cy = rect.center().x(), rect.center().y()
+                p.translate(cx, cy)
+                p.scale(sc, sc)
+                p.translate(-cx, -cy)
+            ir = QRectF(rect.center().x() - 7.0, rect.center().y() - 7.0, 14.0, 14.0)
             _draw_board_dock_icon(p, icon_map[key], ir, ic)
+            p.restore()
+
+    def showEvent(self, event) -> None:
+        self._reveal_alpha = 0.0
+        self._start_anim()
+        super().showEvent(event)
 
     def enterEvent(self, event) -> None:
         self.hover_state_changed.emit(True)
@@ -1465,15 +1594,19 @@ class _FloatingBoardDock(QWidget):
 
     def leaveEvent(self, event) -> None:
         self._hover_key = ""
+        self._pressed_key = ""
         self.hide_tooltip()
         self.setCursor(Qt.ArrowCursor)
-        self.update()
+        self._start_anim()
         self.hover_state_changed.emit(False)
         super().leaveEvent(event)
 
     def hideEvent(self, event) -> None:
         self._dragging = False
         self._hover_key = ""
+        self._pressed_key = ""
+        self._pill_opacity = 0.0
+        self._anim_timer.stop()
         self.setCursor(Qt.ArrowCursor)
         self.hide_tooltip()
         super().hideEvent(event)
@@ -1482,6 +1615,9 @@ class _FloatingBoardDock(QWidget):
         if event.button() == Qt.LeftButton:
             hit = self._hit_btn(event.pos())
             if hit:
+                self._pressed_key = hit
+                self._btn_scales[hit] = 0.92
+                self._start_anim()
                 self.hide_tooltip()
                 self.action_triggered.emit(hit)
                 event.accept()
@@ -1514,7 +1650,7 @@ class _FloatingBoardDock(QWidget):
         changed = hit != self._hover_key
         if changed:
             self._hover_key = hit
-            self.update()
+            self._start_anim()
         if hit:
             self.setCursor(Qt.PointingHandCursor)
             if changed:
@@ -1528,6 +1664,9 @@ class _FloatingBoardDock(QWidget):
             self.hide_tooltip()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.LeftButton and self._pressed_key:
+            self._pressed_key = ""
+            self._start_anim()
         if event.button() == Qt.LeftButton and self._dragging:
             self._dragging = False
             self.setCursor(Qt.OpenHandCursor)
@@ -3065,10 +3204,10 @@ def _view_draw_foreground(self: RefBoardView, painter: QPainter, _rect: QRectF) 
         painter.setBrush(bar_col)
         painter.drawRoundedRect(bar_r, 1.3, 1.3)
 
-    # 3. 空态居中引导提示
+    # 3. 空态居中引导提示（提升可读对比度）
     if parent.item_count == 0:
-        title_col = QColor(15, 23, 42, 118) if parent._is_light else QColor(226, 232, 240, 132)
-        sub_col = QColor(15, 23, 42, 76) if parent._is_light else QColor(148, 163, 184, 102)
+        title_col = QColor(15, 23, 42, 165) if parent._is_light else QColor(241, 244, 249, 178)
+        sub_col = QColor(51, 65, 85, 136) if parent._is_light else QColor(154, 164, 184, 152)
         ft = QFont("Microsoft YaHei UI", 10)
         ft.setWeight(QFont.Medium)
         painter.setFont(ft)
@@ -3086,23 +3225,27 @@ def _view_draw_foreground(self: RefBoardView, painter: QPainter, _rect: QRectF) 
         ftoast.setWeight(QFont.Medium)
         painter.setFont(ftoast)
         fm = QFontMetrics(ftoast)
-        tw = fm.horizontalAdvance(parent._toast_text) + 20.0
+        tw = fm.horizontalAdvance(parent._toast_text) + 22.0
         th = fm.height() + 10.0
         pill = QRectF((vw - tw) * 0.5, vh - th - 14.0, tw, th)
         if parent._is_light:
-            bg = QColor(253, 254, 255, 246)
-            bd = QColor(15, 23, 42, 28)
-            fg = QColor("#1E293B")
+            bg = QColor(253, 254, 255, 248)
+            bd = QColor(15, 23, 42, 32)
+            fg = QColor("#111827")
+            hi = QColor(255, 255, 255, 224)
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(15, 23, 42, 22))
-            painter.drawRoundedRect(pill.adjusted(0.0, 1.5, 0.0, 2.5), 7.5, 7.5)
+            painter.setBrush(QColor(15, 23, 42, 24))
+            painter.drawRoundedRect(pill.adjusted(0.0, 1.5, 0.0, 2.5), 9.0, 9.0)
         else:
-            bg = QColor(20, 22, 28, 238)
-            bd = QColor(255, 255, 255, 32)
-            fg = QColor("#F1F5F9")
+            bg = QColor(18, 21, 28, 240)
+            bd = QColor(255, 255, 255, 34)
+            fg = QColor("#F1F4F9")
+            hi = QColor(255, 255, 255, 28)
         painter.setBrush(bg)
         painter.setPen(QPen(bd, 1.0))
-        painter.drawRoundedRect(pill, 7.0, 7.0)
+        painter.drawRoundedRect(pill, 8.5, 8.5)
+        painter.setPen(QPen(hi, 1.0))
+        painter.drawLine(QPointF(pill.left() + 8.5, pill.top() + 1.0), QPointF(pill.right() - 8.5, pill.top() + 1.0))
         painter.setPen(fg)
         painter.drawText(pill, Qt.AlignCenter, parent._toast_text)
 

@@ -2,6 +2,7 @@
 """QuickAsk 单元测试套件（配置、多轮上下文、本地文件、扫描降级、热键与 Chrome 83 守卫）。"""
 
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -135,7 +136,7 @@ class TestQuickAskSuite(unittest.TestCase):
 
     def test_web_frontend_clean_and_chrome83_guard(self):
         web_dir = ui_popup.WEB_INDEX_PATH.parent
-        required_files = ("index.html", "styles.css", "ocean.js", "markdown.js", "i18n.js", "app.js")
+        required_files = ("index.html", "styles.css", "liquid-glass.js", "ocean.js", "markdown.js", "i18n.js", "app.js")
         for fname in required_files:
             self.assertTrue((web_dir / fname).exists(), f"Missing modular frontend file: {fname}")
 
@@ -2125,6 +2126,10 @@ class TestQuickAskSuite(unittest.TestCase):
             board.close()
             qt_app.processEvents()
 
+    @unittest.skipIf(
+        os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen",
+        "QWebEngineView + Win32 Z-order test requires a real desktop display",
+    )
     def test_topmost_refboard_and_pin_ask_ai_raises_popup_above_both(self):
         import ctypes
         import os
@@ -2328,6 +2333,112 @@ class TestQuickAskSuite(unittest.TestCase):
                 mgr.close_all()
                 board.close()
                 popup.close()
+                qt_app.processEvents()
+
+    def test_pin_ctrl_drag_out_mime_autoclose_and_cancel_recovery(self) -> None:
+        from PyQt5.QtCore import QEvent, QPoint, Qt
+        from PyQt5.QtGui import QColor, QImage, QMouseEvent, QPixmap
+        from PyQt5.QtWidgets import QApplication
+        import pin_window
+        import ui_popup
+
+        qt_app = QApplication.instance() or QApplication([])
+
+        class _FakeDrag:
+            def __init__(self, action_to_return: Qt.DropAction) -> None:
+                self.action_to_return = action_to_return
+                self.mime = None
+                self.pixmap = None
+                self.hotspot = None
+                self.supported = None
+
+            def setMimeData(self, mime) -> None:
+                self.mime = mime
+
+            def setPixmap(self, pm) -> None:
+                self.pixmap = pm
+
+            def setHotSpot(self, pt) -> None:
+                self.hotspot = pt
+
+            def exec_(self, supported) -> Qt.DropAction:
+                self.supported = supported
+                return self.action_to_return
+
+        # 1. 构造 240x120 贴屏并旋转 90°，确认拖出载荷含旋转后的 PNG URL + 位图，且可被主聊天窗解析
+        src = QPixmap(240, 120)
+        src.fill(QColor("#38BDF8"))
+        win = pin_window.PinnedImageWindow(src, is_light=True)
+        win.set_pin_opacity(0.85, show_hud=False)
+        win.rotate_cw(90, show_hud=False)
+        win.show()
+        qt_app.processEvents()
+        try:
+            mime = win.build_drag_mime_data()
+            self.assertIsNotNone(mime)
+            assert mime is not None
+            self.assertTrue(mime.hasUrls())
+            self.assertTrue(mime.hasImage())
+            exported = Path(mime.urls()[0].toLocalFile())
+            self.assertTrue(exported.is_file())
+            exported_img = QImage(str(exported))
+            self.assertEqual((exported_img.width(), exported_img.height()), (120, 240))
+            self.assertEqual(
+                [str(Path(p).resolve()) for p in ui_popup.QuickAskPopup._extract_dropped_local_paths(None, mime)],
+                [str(exported.resolve())],
+            )
+
+            preview = win._build_drag_preview_pixmap(128)
+            self.assertFalse(preview.isNull())
+            self.assertLessEqual(preview.width(), 140)
+            self.assertLessEqual(preview.height(), 140)
+
+            # 2. 模拟拖放取消（Qt.IgnoreAction）：贴屏不关闭且透明度恢复原值
+            fake_cancel = _FakeDrag(Qt.IgnoreAction)
+            res_cancel = win.start_external_drag(drag_factory=lambda _w: fake_cancel)
+            qt_app.processEvents()
+            self.assertEqual(res_cancel, Qt.IgnoreAction)
+            self.assertEqual(fake_cancel.supported, Qt.CopyAction)
+            self.assertTrue(win.isVisible())
+            self.assertAlmostEqual(win.windowOpacity(), 0.85, places=2)
+
+            # 3. 模拟 Ctrl + 左键按住并移动超阈值，且目标接受拖放（Qt.CopyAction）→ 自动关闭贴屏且临时 PNG 仍保留
+            closed_flags: List[bool] = []
+            win.closed.connect(lambda _w: closed_flags.append(True))
+            fake_ok = _FakeDrag(Qt.CopyAction)
+            orig_start = win.start_external_drag
+            triggered: List[bool] = []
+
+            def _wrapped_start() -> Qt.DropAction:
+                triggered.append(True)
+                return orig_start(drag_factory=lambda _w: fake_ok)
+
+            win.start_external_drag = _wrapped_start  # type: ignore[method-assign]
+            center = QPoint(win.width() // 2, win.height() // 2)
+            press = QMouseEvent(QEvent.MouseButtonPress, center, Qt.LeftButton, Qt.LeftButton, Qt.ControlModifier)
+            win.mousePressEvent(press)
+            self.assertTrue(win._drag_out_pending)
+            self.assertFalse(win._dragging)
+
+            # 小幅移动不触发（防误触）
+            tiny_move = QMouseEvent(
+                QEvent.MouseMove, center + QPoint(1, 1), Qt.NoButton, Qt.LeftButton, Qt.ControlModifier
+            )
+            win.mouseMoveEvent(tiny_move)
+            self.assertEqual(triggered, [])
+
+            # 超过阈值立即触发并自动关闭贴屏
+            big_move = QMouseEvent(
+                QEvent.MouseMove, center + QPoint(24, 12), Qt.NoButton, Qt.LeftButton, Qt.ControlModifier
+            )
+            win.mouseMoveEvent(big_move)
+            qt_app.processEvents()
+            self.assertEqual(triggered, [True])
+            self.assertEqual(len(closed_flags), 1)
+            self.assertTrue(exported.is_file())
+        finally:
+            if not pin_window._is_qt_deleted(win):
+                win.close()
                 qt_app.processEvents()
 
 

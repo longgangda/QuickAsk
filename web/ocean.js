@@ -372,7 +372,27 @@
       return { x, y, inside: x >= 0 && y >= 0 && x <= rect.width && y <= rect.height };
     }
 
+    _isOverUiControl(target) {
+      const shell = document.getElementById('shell');
+      if (shell && (shell.classList.contains('settings-open') || shell.classList.contains('history-open'))) {
+        return true;
+      }
+      if (!target || typeof target.closest !== 'function') return false;
+      return !!target.closest(
+        'button, input, textarea, select, label, a, [role="button"], ' +
+        '.topbar, .composer, .composer-subbar, .hero-chip, .hero-quick-row, ' +
+        '.model-menu, .cmd-menu, .history-drawer, .settings-backdrop, ' +
+        '.ocean-dock, .ctx-bar, .toast, .live-share-pill, .agent-ws-bar, .chat-scroll'
+      );
+    }
+
     _handleMove = (e) => {
+      // 悬停在任意 UI 按钮/控件或打开设置/历史页时，禁止背景点阵跟着发亮闪烁
+      if (this._isOverUiControl(e.target)) {
+        this.pointer.inside = false;
+        this.pointer.speed = 0;
+        return;
+      }
       const { x, y, inside } = this._toLocal(e);
       if (!inside) {
         this.pointer.inside = false;
@@ -387,7 +407,7 @@
       this.pointer.y = y;
       this.pointer.inside = true;
       this.pointer.lastMoveAt = this.time;
-      this._depositEnergy(x, y, clamp(0.18 + this.pointer.speed * 0.015, 0.18, 0.55));
+      this._depositEnergy(x, y, clamp(0.10 + this.pointer.speed * 0.008, 0.10, 0.28));
     };
 
     _handleDown = (e) => {
@@ -815,14 +835,14 @@
           const x = c * gs + gs * 0.5;
           const y = r * gs + gs * 0.5;
           if (x > W - 6 || y > H - 6) continue;
-          const twinkle = 0.5 + 0.5 * Math.sin(this.time * 1.1 + c * 0.9 + r * 1.3);
+          const twinkle = 0.5 + 0.5 * Math.sin(this.time * 0.85 + c * 0.9 + r * 1.3);
           const alpha = isDark
-            ? 0.028 + twinkle * 0.018 + e * 0.24
-            : 0.032 + twinkle * 0.018 + e * 0.16;
+            ? 0.024 + twinkle * 0.012 + e * 0.14
+            : 0.028 + twinkle * 0.012 + e * 0.10;
           ctx.fillStyle = isDark
-            ? (e > 0.16 ? `rgba(125, 211, 252, ${alpha.toFixed(3)})` : `rgba(186, 200, 224, ${alpha.toFixed(3)})`)
+            ? (e > 0.22 ? `rgba(125, 211, 252, ${alpha.toFixed(3)})` : `rgba(186, 200, 224, ${alpha.toFixed(3)})`)
             : `rgba(30, 41, 59, ${alpha.toFixed(3)})`;
-          const rad = e > 0.2 ? 0.95 : 0.65;
+          const rad = e > 0.28 ? 0.85 : 0.65;
           ctx.beginPath();
           ctx.arc(x, y, rad, 0, TAU);
           ctx.fill();

@@ -19,7 +19,8 @@ English | [简体中文](./README_zh.md)
 ## Highlights
 
 - **Smart Ask (`Alt+Q`)**: Automatically captures selected text (restoring your clipboard afterward) — or seamlessly launches region screenshot capture when nothing is selected.
-- **Region Screenshot (`Alt+Shift+Q`)**: High-DPI crisp area selection with vision model support and automatic image compression.
+- **Region Screenshot (`Alt+Shift+Q`), Pin-to-Screen & RefBoard**: High-DPI crisp area selection with an inline floating action bar — send to AI, copy, **Pin to Screen** (floating always-on-top image with zoom/opacity/rotate/flip and **`Ctrl + Left-Drag`** drag-out into chat apps/browsers/editors), or collect multiple shots onto the built-in **RefBoard** infinite reference canvas (`.qref` save/load, tight grid pack, undo/redo, drag local/web images).
+- **Liquid Glass UI**: Real optical edge refraction powered by an adapted [`shuding/liquid-glass`](https://github.com/shuding/liquid-glass) (MIT) SDF + SVG `<feDisplacementMap>` shader across the floating composer and settings controls, with full Dark & Light Paper-Ink themes and customizable `web/liquid-glass.js` parameters.
 - **Multi-Provider, Zero Vendor Lock-in**: Built-in support for **OpenAI**, **Google Gemini**, **DeepSeek**, **OpenRouter**, **Ollama / LM Studio** (local & keyless), and any OpenAI-compatible endpoint — using Python standard library + PyQt5 only.
 - **30-Second Visual Setup**: Auto-generates a clean config on first launch and includes a built-in **Quick Add Provider** form inside Settings (no manual JSON editing required).
 - **Thoughtful UX**: Incremental streaming Markdown (tables, ordered/unordered lists, syntax highlighting, safe links), drag-and-drop local text/code/image files, `/` slash commands, instant hot-apply settings without restart, dark/light themes, pin-on-top toggle, free bottom-right window resizing, and automatic English/Chinese locale detection.
@@ -27,11 +28,17 @@ English | [简体中文](./README_zh.md)
 
 ## Quick Start
 
-### 1. Prerequisites
+### Option A: Portable Release (Recommended, No Python Required)
+1. Download `QuickAsk-Windows-x64.zip` from [GitHub Releases](https://github.com/longgangda/QuickAsk/releases).
+2. Extract the archive and double-click **`QuickAsk.exe`**.
+3. Open **Settings (top-left gear) → Models & Net** to add a provider or auto-scan local Ollama / LM Studio models.
+
+### Option B: Run from Source
+#### 1. Prerequisites
 - Windows 10 / 11
 - Python **3.9+**
 
-### 2. Install Dependencies
+#### 2. Install Dependencies
 ```bash
 git clone https://github.com/longgangda/QuickAsk.git
 cd QuickAsk
@@ -40,7 +47,7 @@ pip install -r requirements.txt
 # pip install keyring
 ```
 
-### 3. Run
+#### 3. Run
 ```bash
 # Run with immediate preview window
 python app.py --demo
