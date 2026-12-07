@@ -49,9 +49,21 @@ jobs:
           pip install -r requirements.txt
 
       - name: Syntax check & unit tests
+        shell: bash
         env:
           QT_QPA_PLATFORM: offscreen
           QTWEBENGINE_DISABLE_SANDBOX: "1"
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: |
           python -m py_compile app.py agent_tools.py capture.py history_store.py i18n.py pin_window.py platform_utils.py providers.py refboard_store.py refboard_window.py tray_menu.py ui_popup.py quickask.pyw packaging/generate_icon.py
-          python -c "import io, sys, unittest; buf = io.StringIO(); res = unittest.TextTestRunner(stream=buf, verbosity=2).run(unittest.defaultTestLoader.discover('tests')); out = buf.getvalue(); print(out); [print(f'::error title={t}::{tb.splitlines()[-1]}') for t, tb in res.errors + res.failures]; sys.exit(0 if res.wasSuccessful() else 1)"
+          python - << 'PY'
+          import io, sys, unittest
+          buf = io.StringIO()
+          res = unittest.TextTestRunner(stream=buf, verbosity=2).run(unittest.defaultTestLoader.discover("tests"))
+          print(buf.getvalue(), flush=True)
+          for test, tb in res.errors + res.failures:
+              last = (tb.strip().splitlines() or ["failed"])[-1]
+              print(f"::error title={test}::{last}", flush=True)
+          sys.exit(0 if res.wasSuccessful() else 1)
+          PY

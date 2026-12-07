@@ -372,9 +372,10 @@ class TestQuickAskSuite(unittest.TestCase):
             self.assertEqual(mime, "image/jpeg")
             self.assertGreater(len(b64_str), 100)
 
-            # 3. 不可写截图目录自动降级至临时目录并发出告警
-            # 使用非法文件名字符模拟不可写目录（Windows 下含 '*' 的目录无法创建）
-            bad_dir = Path(td) / "bad*dir"
+            # 3. 不可写截图目录自动降级至临时目录并发出告警（在普通文件下建子目录在 Win/macOS/Linux 均必触发 OSError）
+            blocker = Path(td) / "not_a_dir"
+            blocker.write_text("file-blocker", encoding="utf-8")
+            bad_dir = blocker / "sub"
             overlay = RegionCaptureOverlay(bad_dir)
             warnings = []
             overlay.capture_warning.connect(warnings.append)
@@ -659,8 +660,9 @@ class TestQuickAskSuite(unittest.TestCase):
 
     def test_multi_image_payload_extraction_and_dedup(self):
         # 1. 多图列表 + 旧单图去重合并，保留顺序并钳位上限 8
+        dup_a = "A.PNG" if os.name == "nt" else "a.png"
         imgs = providers.extract_payload_image_paths({
-            "image_paths": ["a.png", "b.png", "A.PNG", "", "c.png"],
+            "image_paths": ["a.png", "b.png", dup_a, "", "c.png"],
             "image_path": "b.png",
         })
         self.assertEqual(imgs, ["a.png", "b.png", "c.png"])
@@ -690,11 +692,11 @@ class TestQuickAskSuite(unittest.TestCase):
             base.mkdir(parents=True)
             with patch.object(platform_utils, "get_user_config_dir", return_value=user_cfg_dir):
                 resolved = platform_utils.resolve_default_config_path(base)
-                self.assertEqual(resolved, user_cfg_dir / "config.json")
+                self.assertEqual(resolved, (user_cfg_dir / "config.json").resolve())
 
                 (base / "portable.flag").write_text("1", encoding="utf-8")
                 resolved_portable = platform_utils.resolve_default_config_path(base)
-                self.assertEqual(resolved_portable, base / "config.json")
+                self.assertEqual(resolved_portable, (base / "config.json").resolve())
 
         # 2. 老配置无感迁移：自动挑出含有效模型的旧配置，保留原文件不删除，目标已存在时不覆盖
         with tempfile.TemporaryDirectory() as td:
