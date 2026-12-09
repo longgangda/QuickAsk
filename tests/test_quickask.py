@@ -2858,7 +2858,12 @@ class TestQuickAskSuite(unittest.TestCase):
             self.assertFalse(res["skipped"])
             self.assertTrue(res["has_update"])
             self.assertEqual(res["latest_version"], "1.3.0")
-            self.assertEqual(res["asset_name"], "QuickAsk-Windows-x64.zip")
+            expected_asset = {
+                "win32": "QuickAsk-Windows-x64.zip",
+                "darwin": "QuickAsk-macOS-arm64.zip",
+                "linux": "QuickAsk-Linux-x64.tar.gz",
+            }.get(sys.platform, "")
+            self.assertEqual(res["asset_name"], expected_asset)
             self.assertEqual(res["can_auto_install"], sys.platform == "win32")
 
             # 刚检查完，非强制自动检查应命中 6 小时冷却跳过
