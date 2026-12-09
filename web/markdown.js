@@ -261,11 +261,93 @@
     return html;
   }
 
+  function normalizeChoiceQuestions(rawObj) {
+    const rawList = Array.isArray(rawObj && rawObj.questions)
+      ? rawObj.questions
+      : (rawObj && typeof rawObj.question === 'string' && Array.isArray(rawObj.options) ? [rawObj] : []);
+    const prefixRe = /^(?:[A-Za-z]|[1-9]\d?)\s*[\.\)\-、:：]\s*/;
+    const otherRe = /^(?:other(?:\s*\(.*\))?|其他(?:[（(].*[）)])?|自定义(?:输入)?)$/i;
+    const out = [];
+    for (let i = 0; i < rawList.length && out.length < 6; i++) {
+      const item = rawList[i];
+      if (!item || typeof item !== 'object') continue;
+      const q = String(item.question || '').trim();
+      if (!q || !Array.isArray(item.options)) continue;
+      const opts = [];
+      const seen = new Set();
+      for (let j = 0; j < item.options.length && opts.length < 8; j++) {
+        let opt = String(item.options[j] || '').trim().replace(prefixRe, '').trim();
+        if (!opt || otherRe.test(opt)) continue;
+        const key = opt.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        opts.push(opt.slice(0, 220));
+      }
+      if (opts.length < 2) continue;
+      out.push({
+        question: q.slice(0, 300),
+        options: opts,
+        is_multi_select: !!item.is_multi_select,
+      });
+    }
+    return out;
+  }
+
+  function extractChoiceBlocks(md, isStreaming = false) {
+    const text = String(md == null ? '' : md).replace(/\r\n?/g, '\n');
+    const blocks = [];
+    let clean = '';
+    let pos = 0;
+    let hasOpenChoice = false;
+    const fence = /```([a-zA-Z0-9_+#.-]*)[ \t]*\n([\s\S]*?)```/g;
+    let m;
+    while ((m = fence.exec(text)) !== null) {
+      const lang = (m[1] || '').trim().toLowerCase();
+      if (lang === 'qa-choice') {
+        try {
+          const parsed = JSON.parse(m[2].trim());
+          const qs = normalizeChoiceQuestions(parsed);
+          if (qs.length) {
+            clean += text.slice(pos, m.index);
+            blocks.push({ index: blocks.length, questions: qs });
+            pos = fence.lastIndex;
+            continue;
+          }
+        } catch (_err) {
+          // 非法 JSON 时保持原样，避免吞掉正文
+        }
+      }
+      clean += text.slice(pos, fence.lastIndex);
+      pos = fence.lastIndex;
+    }
+    if (pos < text.length) {
+      const tail = text.slice(pos);
+      if (isStreaming) {
+        const open = tail.match(/```qa-choice[ \t]*\n[\s\S]*$/i);
+        if (open) {
+          clean += tail.slice(0, open.index);
+          hasOpenChoice = true;
+        } else {
+          clean += tail;
+        }
+      } else {
+        clean += tail;
+      }
+    }
+    return {
+      cleanText: clean.trimEnd(),
+      blocks,
+      hasOpenChoice,
+    };
+  }
+
   window.QuickAskMarkdown = {
     escapeHtml,
     highlightCode,
     formatInline,
     renderTextLines,
     renderMarkdown,
+    normalizeChoiceQuestions,
+    extractChoiceBlocks,
   };
 })();

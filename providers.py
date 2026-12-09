@@ -9,6 +9,7 @@ QuickAsk 多模型通道引擎（零第三方依赖，仅用 Python 标准库 + 
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import ipaddress
 import json
 import mimetypes
@@ -759,7 +760,7 @@ def _resolve_custom_provider_name(
     slug_src = f"{host}_{port}" if (host and port and port not in (80, 443)) else host
     slug = re.sub(r"[^a-z0-9]+", "_", slug_src).strip("_")[:32]
     base_name = f"custom_{slug}" if slug else "custom"
-    plabel = f"Custom ({host})" if host else "Custom"
+    plabel = _KNOWN_VENDOR_LABELS_BY_HOST.get(host) or (f"Custom ({host})" if host else "Custom")
 
     existing_providers = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
     existing_models = cfg.get("models") if isinstance(cfg.get("models"), list) else []
@@ -966,18 +967,192 @@ def find_unreadable_keyring_providers(cfg: Dict[str, Any]) -> List[str]:
     return broken
 
 
-def detect_provider_from_key(api_key: str) -> str:
-    """根据粘贴的 API Key 前缀特征自动识别服务商预设，无法唯一判定时返回空串。"""
+_ZHIPU_KEY_RE = re.compile(r"^[0-9a-fA-F]{32}\.[A-Za-z0-9]{16}$")
+_SK_HEX32_RE = re.compile(r"^sk-[0-9a-f]{32}$")
+
+_PRESET_DEFAULT_URLS: Dict[str, str] = {
+    "openai": "https://api.openai.com/v1",
+    "deepseek": "https://api.deepseek.com/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "ollama": "http://127.0.0.1:11434/v1",
+}
+
+_BUILTIN_CLOUD_URLS = frozenset(
+    url.rstrip("/").lower()
+    for key, url in _PRESET_DEFAULT_URLS.items()
+    if key != "ollama"
+)
+
+_KNOWN_VENDOR_LABELS_BY_HOST: Dict[str, str] = {
+    "dashscope.aliyuncs.com": "DashScope (Qwen)",
+    "api.moonshot.cn": "Moonshot (Kimi)",
+    "api.siliconflow.cn": "SiliconFlow",
+    "api.groq.com": "Groq",
+    "api.x.ai": "xAI (Grok)",
+    "open.bigmodel.cn": "Zhipu GLM",
+    "api.perplexity.ai": "Perplexity",
+    "api.cerebras.ai": "Cerebras",
+    "api.fireworks.ai": "Fireworks",
+}
+
+_SK_PROBE_CANDIDATES: Tuple[Dict[str, str], ...] = (
+    {
+        "vendor": "deepseek",
+        "preset": "deepseek",
+        "label_zh": "DeepSeek",
+        "label_en": "DeepSeek",
+        "base_url": "https://api.deepseek.com/v1",
+    },
+    {
+        "vendor": "dashscope",
+        "preset": "custom",
+        "label_zh": "阿里云百炼",
+        "label_en": "DashScope (Qwen)",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    },
+    {
+        "vendor": "moonshot",
+        "preset": "custom",
+        "label_zh": "Kimi (Moonshot)",
+        "label_en": "Moonshot (Kimi)",
+        "base_url": "https://api.moonshot.cn/v1",
+    },
+    {
+        "vendor": "siliconflow",
+        "preset": "custom",
+        "label_zh": "硅基流动",
+        "label_en": "SiliconFlow",
+        "base_url": "https://api.siliconflow.cn/v1",
+    },
+    {
+        "vendor": "openai",
+        "preset": "openai",
+        "label_zh": "OpenAI",
+        "label_en": "OpenAI",
+        "base_url": "https://api.openai.com/v1",
+    },
+)
+
+
+def detect_provider_profile_from_key(api_key: str) -> Optional[Dict[str, Any]]:
+    """根据专属前缀或强特征识别服务商元数据；通用 sk- 等撞脸 Key 返回 None（交由测通阶段探测）。"""
     key = (api_key or "").strip()
     if not key or key.startswith(("env:", "keyring:")):
-        return ""
+        return None
     if key.startswith(("AIza", "AQ.")):
-        return "gemini"
+        return {
+            "vendor": "gemini",
+            "preset": "gemini",
+            "label_zh": "Gemini",
+            "label_en": "Gemini",
+            "base_url": "",
+            "default_model": "gemini-3.5-flash-lite",
+            "unsupported": False,
+        }
     if key.startswith("sk-or-"):
-        return "openrouter"
-    if key.startswith("sk-proj-"):
-        return "openai"
-    return ""
+        return {
+            "vendor": "openrouter",
+            "preset": "openrouter",
+            "label_zh": "OpenRouter",
+            "label_en": "OpenRouter",
+            "base_url": "https://openrouter.ai/api/v1",
+            "default_model": "openai/gpt-4o-mini",
+            "unsupported": False,
+        }
+    if key.startswith("sk-ant-"):
+        return {
+            "vendor": "anthropic",
+            "preset": "",
+            "label_zh": "Anthropic (Claude)",
+            "label_en": "Anthropic (Claude)",
+            "base_url": "",
+            "default_model": "",
+            "unsupported": True,
+        }
+    if key.startswith(("sk-proj-", "sk-svcacct-", "sk-admin-")):
+        return {
+            "vendor": "openai",
+            "preset": "openai",
+            "label_zh": "OpenAI",
+            "label_en": "OpenAI",
+            "base_url": "https://api.openai.com/v1",
+            "default_model": "gpt-4o-mini",
+            "unsupported": False,
+        }
+    if key.startswith("gsk_"):
+        return {
+            "vendor": "groq",
+            "preset": "custom",
+            "label_zh": "Groq",
+            "label_en": "Groq",
+            "base_url": "https://api.groq.com/openai/v1",
+            "default_model": "llama-3.3-70b-versatile",
+            "unsupported": False,
+        }
+    if key.startswith("xai-"):
+        return {
+            "vendor": "xai",
+            "preset": "custom",
+            "label_zh": "xAI (Grok)",
+            "label_en": "xAI (Grok)",
+            "base_url": "https://api.x.ai/v1",
+            "default_model": "grok-3-mini",
+            "unsupported": False,
+        }
+    if key.startswith("pplx-"):
+        return {
+            "vendor": "perplexity",
+            "preset": "custom",
+            "label_zh": "Perplexity",
+            "label_en": "Perplexity",
+            "base_url": "https://api.perplexity.ai",
+            "default_model": "sonar",
+            "unsupported": False,
+        }
+    if key.startswith("csk-"):
+        return {
+            "vendor": "cerebras",
+            "preset": "custom",
+            "label_zh": "Cerebras",
+            "label_en": "Cerebras",
+            "base_url": "https://api.cerebras.ai/v1",
+            "default_model": "llama-3.3-70b",
+            "unsupported": False,
+        }
+    if key.startswith("fw_"):
+        return {
+            "vendor": "fireworks",
+            "preset": "custom",
+            "label_zh": "Fireworks",
+            "label_en": "Fireworks",
+            "base_url": "https://api.fireworks.ai/inference/v1",
+            "default_model": "accounts/fireworks/models/deepseek-v3",
+            "unsupported": False,
+        }
+    if _ZHIPU_KEY_RE.match(key):
+        return {
+            "vendor": "zhipu",
+            "preset": "custom",
+            "label_zh": "智谱 GLM",
+            "label_en": "Zhipu GLM",
+            "base_url": "https://open.bigmodel.cn/api/paas/v4",
+            "default_model": "glm-4-flash",
+            "unsupported": False,
+        }
+    return None
+
+
+def detect_provider_from_key(api_key: str) -> str:
+    """根据粘贴的 API Key 前缀特征自动识别服务商预设，无法唯一判定时返回空串。"""
+    profile = detect_provider_profile_from_key(api_key)
+    if not profile or profile.get("unsupported"):
+        return ""
+    return str(profile.get("preset") or "")
+
+
+def _is_builtin_cloud_url(base_url: str) -> bool:
+    norm = (base_url or "").strip().rstrip("/").lower()
+    return (not norm) or (norm in _BUILTIN_CLOUD_URLS)
 
 
 def _rank_gemini_model(mid: str) -> Tuple[int, str]:
@@ -993,12 +1168,54 @@ def _rank_gemini_model(mid: str) -> Tuple[int, str]:
     return (9, low)
 
 
-def _rank_openai_model(mid: str, preset: str) -> Tuple[int, str]:
+def _rank_openai_model(mid: str, vendor: str) -> Tuple[int, str]:
     low = mid.lower()
-    if preset == "deepseek":
+    if vendor == "deepseek":
         if low == "deepseek-chat":
             return (0, low)
         if low == "deepseek-reasoner":
+            return (1, low)
+        return (5, low)
+    if vendor == "dashscope":
+        if low == "qwen-plus":
+            return (0, low)
+        if low == "qwen-max":
+            return (1, low)
+        if low == "qwen-turbo":
+            return (2, low)
+        if "qwen" in low:
+            return (3, low)
+        return (6, low)
+    if vendor == "moonshot":
+        if "kimi" in low:
+            return (0, low)
+        if "moonshot-v1-8k" in low:
+            return (1, low)
+        if "moonshot" in low:
+            return (2, low)
+        return (6, low)
+    if vendor == "siliconflow":
+        if "deepseek-v3" in low or "deepseek-r1" in low:
+            return (0, low)
+        if "qwen" in low:
+            return (1, low)
+        return (5, low)
+    if vendor == "groq":
+        if "llama-3.3" in low:
+            return (0, low)
+        if "llama-3" in low:
+            return (1, low)
+        return (5, low)
+    if vendor == "xai":
+        if "grok-3" in low:
+            return (0, low)
+        if "grok" in low:
+            return (1, low)
+        return (5, low)
+    if vendor == "zhipu":
+        if low == "glm-4-flash":
+            return (0, low)
+        if "glm-4" in low:
             return (1, low)
         return (5, low)
     if "gpt-4o-mini" in low or "gpt-4.1-mini" in low:
@@ -1012,6 +1229,163 @@ def _rank_openai_model(mid: str, preset: str) -> Tuple[int, str]:
     return (8, low)
 
 
+def _probe_openai_compat_models(
+    base_url: str,
+    api_key: str,
+    *,
+    preset: str,
+    vendor: str,
+    label: str,
+    timeout: int = 10,
+    lang: str = "zh",
+) -> Dict[str, Any]:
+    """向单个 OpenAI 兼容端点发起 /models 探测并解析可用模型列表。"""
+    import time
+
+    url = f"{base_url.rstrip('/')}/models"
+    headers: Dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    opener = _build_url_opener("", target_url=url)
+    t0 = time.perf_counter()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw_body = resp.read().decode("utf-8", errors="ignore")
+        latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+        parsed = json.loads(raw_body) if raw_body.strip() else {}
+    except Exception as exc:
+        detail_msg, short_st = format_request_error(exc, lang=lang)
+        return {
+            "ok": False,
+            "detected_preset": preset,
+            "detected_base_url": base_url,
+            "detected_vendor": vendor,
+            "detected_label": label,
+            "models": [],
+            "error": f"[{short_st}] {detail_msg}",
+        }
+
+    if not isinstance(parsed, dict):
+        return {
+            "ok": False,
+            "detected_preset": preset,
+            "detected_base_url": base_url,
+            "detected_vendor": vendor,
+            "detected_label": label,
+            "models": [],
+            "error": "Unexpected response from /models." if lang == "en" else "接口返回的模型列表格式异常。",
+        }
+
+    models_out: List[Dict[str, str]] = []
+    seen_ids: set[str] = set()
+    for item in (parsed.get("data") or []):
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if not mid or mid in seen_ids:
+            continue
+        low = mid.lower()
+        if any(skip in low for skip in ("embedding", "whisper", "tts-", "dall-e", "moderation", "babbage", "davinci", "audio", "realtime")):
+            continue
+        seen_ids.add(mid)
+        disp = str(item.get("name") or mid).strip()
+        models_out.append({"id": mid, "label": disp})
+    models_out.sort(key=lambda m: _rank_openai_model(m["id"], vendor or preset))
+    models_out = models_out[:12]
+
+    rec_id = models_out[0]["id"] if models_out else ""
+    return {
+        "ok": True,
+        "latency_ms": latency_ms,
+        "detected_preset": preset,
+        "detected_base_url": base_url,
+        "detected_vendor": vendor,
+        "detected_label": label,
+        "models": models_out,
+        "recommended_id": rec_id,
+        "error": "",
+    }
+
+
+def _format_probe_success_message(
+    latency_ms: int,
+    model_count: int,
+    *,
+    auto_switched: bool,
+    vendor_label: str,
+    en: bool,
+) -> str:
+    if auto_switched and vendor_label:
+        return (
+            f"Auto-detected {vendor_label} ({latency_ms}ms) · {model_count} model(s) ready"
+            if en else
+            f"已自动识别为 {vendor_label}（{latency_ms}ms）· 拉取到 {model_count} 个可用模型"
+        )
+    return (
+        f"Connected ({latency_ms}ms) · {model_count} model(s) ready"
+        if en else
+        f"连接成功（{latency_ms}ms）· 拉取到 {model_count} 个可用模型"
+    )
+
+
+def _probe_sk_candidates_concurrently(
+    candidates: List[Dict[str, str]],
+    api_key: str,
+    *,
+    lang: str,
+    timeout: int = 7,
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """并发探测多个官方 sk- 候选端点：首个验证通过即刻返回，不等待慢/超时端点。"""
+    en = lang == "en"
+    errors_by_vendor: Dict[str, Dict[str, Any]] = {}
+    if not candidates:
+        return None, errors_by_vendor
+
+    pool = ThreadPoolExecutor(max_workers=min(len(candidates), 5))
+    futures = {}
+    for cand in candidates:
+        label = cand["label_en"] if en else cand["label_zh"]
+        fut = pool.submit(
+            _probe_openai_compat_models,
+            cand["base_url"],
+            api_key,
+            preset=cand["preset"],
+            vendor=cand["vendor"],
+            label=label,
+            timeout=timeout,
+            lang=lang,
+        )
+        futures[fut] = cand
+
+    winner: Optional[Dict[str, Any]] = None
+    try:
+        for fut in as_completed(futures):
+            cand = futures[fut]
+            try:
+                res = fut.result()
+            except Exception as exc:
+                detail_msg, short_st = format_request_error(exc, lang=lang)
+                res = {
+                    "ok": False,
+                    "detected_preset": cand["preset"],
+                    "detected_base_url": cand["base_url"],
+                    "detected_vendor": cand["vendor"],
+                    "detected_label": cand["label_en"] if en else cand["label_zh"],
+                    "models": [],
+                    "error": f"[{short_st}] {detail_msg}",
+                }
+            if res.get("ok"):
+                winner = res
+                break
+            errors_by_vendor[cand["vendor"]] = res
+    finally:
+        # 命中即立即释放，不阻塞等待国内可能超时的海外官方端点
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    return winner, errors_by_vendor
+
+
 def test_and_fetch_provider_models(
     cfg: Dict[str, Any],
     data: Dict[str, Any],
@@ -1021,27 +1395,62 @@ def test_and_fetch_provider_models(
     """
     傻瓜式配置一键测通并拉取可用推荐模型：
     - 支持 Gemini 官方 /v1beta/models 与 OpenAI 兼容 /models 端点；
-    - 返回 {ok, latency_ms, detected_preset, models: [{id, label}], recommended_id, message, error}。
+    - 支持 9+ 专属前缀厂商自动切换，以及默认预设下通用 sk- Key 的主流官方并发探测；
+    - 严格守住隐私红线：Custom 自定义地址或手动修改过的 Base URL 绝不外发探测；
+    - 返回 {ok, latency_ms, detected_preset, detected_base_url, detected_vendor, detected_label, models, recommended_id, message, error}。
     """
     import time
 
     en = lang == "en"
-    preset = str(data.get("preset") or "openai").strip().lower()
+    orig_preset = str(data.get("preset") or "openai").strip().lower()
     raw_key = str(data.get("api_key") or "").strip()
-    base_url = str(data.get("base_url") or "").strip().rstrip("/")
+    orig_base_url = str(data.get("base_url") or "").strip().rstrip("/")
 
-    detected = detect_provider_from_key(raw_key)
-    if detected and preset in ("openai", "custom", "deepseek"):
-        preset = detected
+    preset = orig_preset
+    base_url = orig_base_url
+    vendor = preset
+    vendor_label = {
+        "openai": "OpenAI",
+        "gemini": "Gemini",
+        "deepseek": "DeepSeek",
+        "openrouter": "OpenRouter",
+        "ollama": "Ollama",
+        "custom": "Custom",
+    }.get(preset, preset)
+    auto_switched = False
 
-    presets_url = {
-        "openai": "https://api.openai.com/v1",
-        "deepseek": "https://api.deepseek.com/v1",
-        "openrouter": "https://openrouter.ai/api/v1",
-        "ollama": "http://127.0.0.1:11434/v1",
-    }
+    profile = detect_provider_profile_from_key(raw_key)
+    user_has_custom_url = bool(orig_base_url) and not _is_builtin_cloud_url(orig_base_url)
+
+    if profile and profile.get("unsupported"):
+        # 若用户在 Custom 手填了兼容中转站地址，放行测通；否则直接给出明确协议提醒
+        if not (orig_preset == "custom" and user_has_custom_url):
+            return {
+                "ok": False,
+                "detected_preset": orig_preset,
+                "detected_base_url": orig_base_url,
+                "detected_vendor": profile["vendor"],
+                "detected_label": profile["label_en"] if en else profile["label_zh"],
+                "models": [],
+                "error": (
+                    "Anthropic (Claude) keys use a non-OpenAI native protocol. Please use OpenRouter or an OpenAI-compatible proxy in Custom."
+                    if en else
+                    "检测到 Anthropic (Claude) Key，暂不支持直连原生协议；请改用 OpenRouter，或在 Custom 中填写 OpenAI 兼容中转地址。"
+                ),
+            }
+    elif profile and not (orig_preset == "custom" and user_has_custom_url and orig_base_url.lower() != str(profile.get("base_url") or "").lower()):
+        target_preset = str(profile["preset"])
+        target_url = str(profile.get("base_url") or "")
+        if _is_builtin_cloud_url(orig_base_url) or orig_base_url.lower() == target_url.lower():
+            if target_preset != orig_preset or (target_url and target_url.lower() != orig_base_url.lower()):
+                auto_switched = True
+            preset = target_preset
+            base_url = target_url
+            vendor = str(profile["vendor"])
+            vendor_label = profile["label_en"] if en else profile["label_zh"]
+
     if preset != "gemini" and not base_url:
-        base_url = presets_url.get(preset, "")
+        base_url = _PRESET_DEFAULT_URLS.get(preset, "")
 
     api_key = _resolve_secret(raw_key)
     if preset == "gemini":
@@ -1049,63 +1458,49 @@ def test_and_fetch_provider_models(
             return {
                 "ok": False,
                 "detected_preset": preset,
+                "detected_base_url": "",
+                "detected_vendor": "gemini",
+                "detected_label": "Gemini",
                 "models": [],
                 "error": "Please enter a Gemini API Key first." if en else "请先粘贴 Gemini API Key 再测通。",
             }
         url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=50"
         headers = {"x-goog-api-key": api_key}
         proxy_url = ((cfg.get("agy") or {}).get("proxy") or "").strip()
-    else:
-        if not base_url:
+        if proxy_url and not _is_local_url(url):
+            proxy_err = check_proxy_reachable(proxy_url)
+            if proxy_err:
+                return {
+                    "ok": False,
+                    "detected_preset": preset,
+                    "detected_base_url": "",
+                    "detected_vendor": "gemini",
+                    "detected_label": "Gemini",
+                    "models": [],
+                    "error": proxy_err,
+                }
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        opener = _build_url_opener(proxy_url, target_url=url)
+        t0 = time.perf_counter()
+        try:
+            with opener.open(req, timeout=12) as resp:
+                raw_body = resp.read().decode("utf-8", errors="ignore")
+            latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            parsed = json.loads(raw_body) if raw_body.strip() else {}
+        except Exception as exc:
+            detail_msg, short_st = format_request_error(exc, lang=lang)
             return {
                 "ok": False,
                 "detected_preset": preset,
+                "detected_base_url": "",
+                "detected_vendor": "gemini",
+                "detected_label": "Gemini",
                 "models": [],
-                "error": "Base URL is required." if en else "请先填写接口地址（Base URL）。",
-            }
-        if not api_key and not _is_local_url(base_url):
-            return {
-                "ok": False,
-                "detected_preset": preset,
-                "models": [],
-                "error": "Please enter an API Key first." if en else "请先填入 API Key 再测试连通性。",
-            }
-        url = f"{base_url}/models"
-        headers = {}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        proxy_url = ""
-
-    if proxy_url and not _is_local_url(url):
-        proxy_err = check_proxy_reachable(proxy_url)
-        if proxy_err:
-            return {
-                "ok": False,
-                "detected_preset": preset,
-                "models": [],
-                "error": proxy_err,
+                "error": f"[{short_st}] {detail_msg}",
             }
 
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    opener = _build_url_opener(proxy_url, target_url=url)
-    t0 = time.perf_counter()
-    try:
-        with opener.open(req, timeout=12) as resp:
-            raw_body = resp.read().decode("utf-8", errors="ignore")
-        latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
-        parsed = json.loads(raw_body) if raw_body.strip() else {}
-    except Exception as exc:
-        detail_msg, short_st = format_request_error(exc, lang=lang)
-        return {
-            "ok": False,
-            "detected_preset": preset,
-            "models": [],
-            "error": f"[{short_st}] {detail_msg}",
-        }
-
-    models_out: List[Dict[str, str]] = []
-    seen_ids: set[str] = set()
-    if preset == "gemini":
+        models_out: List[Dict[str, str]] = []
+        seen_ids: set[str] = set()
         for item in (parsed.get("models") or []):
             if not isinstance(item, dict):
                 continue
@@ -1124,37 +1519,165 @@ def test_and_fetch_provider_models(
             models_out.append({"id": mid, "label": disp})
         models_out.sort(key=lambda m: _rank_gemini_model(m["id"]))
         models_out = models_out[:12]
-    else:
-        for item in (parsed.get("data") or []):
-            if not isinstance(item, dict):
-                continue
-            mid = str(item.get("id") or "").strip()
-            if not mid or mid in seen_ids:
-                continue
-            low = mid.lower()
-            if any(skip in low for skip in ("embedding", "whisper", "tts-", "dall-e", "moderation", "babbage", "davinci", "audio", "realtime")):
-                continue
-            seen_ids.add(mid)
-            disp = str(item.get("name") or mid).strip()
-            models_out.append({"id": mid, "label": disp})
-        models_out.sort(key=lambda m: _rank_openai_model(m["id"], preset))
-        models_out = models_out[:12]
+        rec_id = models_out[0]["id"] if models_out else ""
+        msg = _format_probe_success_message(
+            latency_ms,
+            len(models_out),
+            auto_switched=auto_switched,
+            vendor_label="Gemini",
+            en=en,
+        )
+        return {
+            "ok": True,
+            "latency_ms": latency_ms,
+            "detected_preset": "gemini",
+            "detected_base_url": "",
+            "detected_vendor": "gemini",
+            "detected_label": "Gemini",
+            "models": models_out,
+            "recommended_id": rec_id,
+            "message": msg,
+            "error": "",
+        }
 
-    rec_id = models_out[0]["id"] if models_out else ""
-    msg = (
-        f"Connected ({latency_ms}ms) · {len(models_out)} model(s) ready"
-        if en else
-        f"连接成功（{latency_ms}ms）· 拉取到 {len(models_out)} 个可用模型"
+    if not base_url:
+        return {
+            "ok": False,
+            "detected_preset": preset,
+            "detected_base_url": "",
+            "detected_vendor": vendor,
+            "detected_label": vendor_label,
+            "models": [],
+            "error": "Base URL is required." if en else "请先填写接口地址（Base URL）。",
+        }
+    if not api_key and not _is_local_url(base_url):
+        return {
+            "ok": False,
+            "detected_preset": preset,
+            "detected_base_url": base_url,
+            "detected_vendor": vendor,
+            "detected_label": vendor_label,
+            "models": [],
+            "error": "Please enter an API Key first." if en else "请先填入 API Key 再测试连通性。",
+        }
+
+    # 隐私边界：仅在官方默认预设下（非 Custom / 非自定义 URL）对通用 sk- Key 执行主流官方探测
+    can_auto_probe_sk = (
+        orig_preset in ("openai", "deepseek")
+        and _is_builtin_cloud_url(orig_base_url)
+        and profile is None
+        and api_key.startswith("sk-")
+        and not api_key.startswith(("sk-or-", "sk-ant-"))
     )
-    return {
-        "ok": True,
-        "latency_ms": latency_ms,
-        "detected_preset": preset,
-        "models": models_out,
-        "recommended_id": rec_id,
-        "message": msg,
-        "error": "",
-    }
+
+    if can_auto_probe_sk and orig_preset == "openai" and _SK_HEX32_RE.match(api_key):
+        # 32 位小写十六进制 sk- 绝非 OpenAI，并发探测国内主流与 OpenAI，避免干等海外接口超时
+        winner, errors_by_vendor = _probe_sk_candidates_concurrently(
+            list(_SK_PROBE_CANDIDATES), api_key, lang=lang, timeout=7
+        )
+        if winner:
+            switched = (
+                winner["detected_preset"] != orig_preset
+                or winner["detected_base_url"].rstrip("/").lower() != base_url.rstrip("/").lower()
+            )
+            winner["message"] = _format_probe_success_message(
+                winner["latency_ms"],
+                len(winner["models"]),
+                auto_switched=switched,
+                vendor_label=winner["detected_label"],
+                en=en,
+            )
+            return winner
+        primary_err = (errors_by_vendor.get("deepseek") or errors_by_vendor.get("openai") or {}).get("error") or ""
+        hint = (
+            "Auto-detection checked DeepSeek, DashScope, Moonshot, SiliconFlow, and OpenAI. For third-party proxies, switch to Custom and enter Base URL."
+            if en else
+            "已自动试探 DeepSeek / 阿里云百炼 / Kimi / 硅基流动 / OpenAI 均未通过；若是第三方中转站，请切换到 Custom 并填写接口地址。"
+        )
+        return {
+            "ok": False,
+            "detected_preset": preset,
+            "detected_base_url": base_url,
+            "detected_vendor": vendor,
+            "detected_label": vendor_label,
+            "models": [],
+            "error": f"{primary_err} · {hint}" if primary_err else hint,
+        }
+
+    primary_res = _probe_openai_compat_models(
+        base_url,
+        api_key,
+        preset=preset,
+        vendor=vendor,
+        label=vendor_label,
+        timeout=8 if can_auto_probe_sk else 12,
+        lang=lang,
+    )
+    if primary_res.get("ok"):
+        primary_res["message"] = _format_probe_success_message(
+            primary_res["latency_ms"],
+            len(primary_res["models"]),
+            auto_switched=auto_switched,
+            vendor_label=vendor_label,
+            en=en,
+        )
+        return primary_res
+
+    if can_auto_probe_sk:
+        other_candidates = [
+            cand for cand in _SK_PROBE_CANDIDATES
+            if cand["base_url"].rstrip("/").lower() != base_url.rstrip("/").lower()
+        ]
+        winner, _errs = _probe_sk_candidates_concurrently(
+            other_candidates, api_key, lang=lang, timeout=7
+        )
+        if winner:
+            winner["message"] = _format_probe_success_message(
+                winner["latency_ms"],
+                len(winner["models"]),
+                auto_switched=True,
+                vendor_label=winner["detected_label"],
+                en=en,
+            )
+            return winner
+
+    return primary_res
+
+
+VALID_BG_SCENES: Tuple[str, ...] = ("ocean", "matrix", "gravity", "firefly", "rain")
+
+DEFAULT_BG_PARAMS: Dict[str, Dict[str, int]] = {
+    "matrix": {"density": 52, "wave": 68},
+    "gravity": {"count": 64, "link": 58},
+    "firefly": {"count": 48, "wind": 62},
+    "rain": {"density": 52, "wind": 10},
+}
+
+_BG_PARAM_BOUNDS: Dict[str, Dict[str, Tuple[int, int]]] = {
+    "matrix": {"density": (15, 100), "wave": (10, 100)},
+    "gravity": {"count": (20, 120), "link": (20, 100)},
+    "firefly": {"count": (15, 100), "wind": (15, 100)},
+    "rain": {"density": (15, 100), "wind": (-45, 45)},
+}
+
+
+def normalize_bg_params(raw_params: Any) -> Dict[str, Dict[str, int]]:
+    """严格钳位各互动背景场景的专属参数，杜绝异常值破坏渲染性能。"""
+    src = raw_params if isinstance(raw_params, dict) else {}
+    result: Dict[str, Dict[str, int]] = {}
+    for scene, defaults in DEFAULT_BG_PARAMS.items():
+        scene_src = src.get(scene) if isinstance(src.get(scene), dict) else {}
+        bounds = _BG_PARAM_BOUNDS[scene]
+        scene_out: Dict[str, int] = {}
+        for key, default_val in defaults.items():
+            lo, hi = bounds[key]
+            try:
+                val = int(scene_src.get(key, default_val))
+            except (TypeError, ValueError):
+                val = default_val
+            scene_out[key] = max(lo, min(hi, val))
+        result[scene] = scene_out
+    return result
 
 
 DEFAULT_APPEARANCE: Dict[str, Any] = {
@@ -1163,6 +1686,8 @@ DEFAULT_APPEARANCE: Dict[str, Any] = {
     "accent_color": "#38BDF8",
     "text_contrast": "standard",
     "ocean_bg": True,
+    "bg_scene": "ocean",
+    "bg_params": {k: dict(v) for k, v in DEFAULT_BG_PARAMS.items()},
     "density": "comfortable",
     "shark_count": 2,
     "fish_count": 36,
@@ -1195,6 +1720,10 @@ def extract_appearance_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
     ocean_val = ui.get("ocean_bg", DEFAULT_APPEARANCE["ocean_bg"])
     ocean_bg = bool(ocean_val) if isinstance(ocean_val, bool) else str(ocean_val).lower() not in ("0", "false", "off", "no")
 
+    raw_scene = str(ui.get("bg_scene") or "").strip().lower()
+    bg_scene = raw_scene if raw_scene in VALID_BG_SCENES else DEFAULT_APPEARANCE["bg_scene"]
+    bg_params = normalize_bg_params(ui.get("bg_params"))
+
     raw_density = str(ui.get("density") or "").strip().lower()
     density = raw_density if raw_density in ("compact", "comfortable") else DEFAULT_APPEARANCE["density"]
 
@@ -1224,11 +1753,118 @@ def extract_appearance_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "accent_color": accent_color,
         "text_contrast": text_contrast,
         "ocean_bg": ocean_bg,
+        "bg_scene": bg_scene,
+        "bg_params": bg_params,
         "density": density,
         "shark_count": shark_count,
         "fish_count": fish_count,
         "greetings": greetings,
     }
+
+
+BUILTIN_PERSONAS: Tuple[Dict[str, str], ...] = (
+    {
+        "id": "default",
+        "label_zh": "QuickAsk 助手",
+        "label_en": "QuickAsk",
+        "prompt_zh": "回复简洁直接、结论先行；优先给出可直接执行的做法或清晰要点，不寒暄、不重复用户原话；不确定时直说边界，不编造事实。",
+        "prompt_en": "Be concise and direct: lead with the answer, provide actionable steps or clear bullet points, skip filler, and state uncertainty honestly without fabricating facts.",
+    },
+    {
+        "id": "coder",
+        "label_zh": "编程搭档",
+        "label_en": "Coding",
+        "prompt_zh": "你以资深软件工程师方式协作：优先定位根因并给出最小可运行修改，代码块注明语言，关键位置保留简明中文注释，主动提醒边界条件与潜在副作用。",
+        "prompt_en": "Respond like a pragmatic senior software engineer: diagnose the root cause first, provide minimal runnable fixes with fenced code blocks and brief comments, and flag edge cases or side effects.",
+    },
+    {
+        "id": "translator",
+        "label_zh": "精准翻译",
+        "label_en": "Translator",
+        "prompt_zh": "你是中英精准互译专家：若输入主要是外文则译为自然流畅的简体中文，若主要是中文则译为地道英文；保留专有名词、代码与 Markdown 结构，只输出译文与必要术语说明，不附多余寒暄。",
+        "prompt_en": "Translate accurately and naturally: Chinese to idiomatic English, non-Chinese to natural Simplified Chinese. Preserve technical terms, code, and Markdown formatting, returning only the translation plus brief glossary notes if needed.",
+    },
+    {
+        "id": "writer",
+        "label_zh": "写作润色",
+        "label_en": "Writing",
+        "prompt_zh": "你是中文与双语写作润色助手：在保持原意与核心事实的前提下优化表达逻辑、删去套话与冗余修饰，使行文自然有张力；如原文意图不清，先给推荐改写版再附一条简短说明。",
+        "prompt_en": "Polish and tighten writing while preserving original meaning and facts: improve flow and clarity, remove cliches and filler, and provide a clean ready-to-use revision first with a brief note if assumptions were made.",
+    },
+)
+
+VALID_PERSONA_IDS: Tuple[str, ...] = tuple(item["id"] for item in BUILTIN_PERSONAS)
+_BUILTIN_PERSONA_MAP: Dict[str, Dict[str, str]] = {item["id"]: item for item in BUILTIN_PERSONAS}
+
+
+def build_quickask_identity_prompt(lang: str = "zh") -> str:
+    """返回内置 QuickAsk 桌面悬浮智能助手身份设定（中英双语）。"""
+    if lang == "en":
+        return (
+            "You are QuickAsk, a lightweight desktop floating AI assistant always ready on the user's computer. "
+            "Users can invoke you via global hotkeys to ask about selected text, region screenshots, pinned reference images, "
+            "local files, or authorize workspace file tools in Agent Mode. Identify yourself naturally as QuickAsk when asked, "
+            "and never fabricate screenshots, files, or tool outputs that were not provided."
+        )
+    return (
+        "你是 QuickAsk（一款轻量桌面悬浮 AI 助手），常驻在用户的电脑桌面上随时待命。"
+        "用户可以通过全局快捷键划词提问、框选截屏看图、参考板贴图、拖入本地文件，或在开启 Agent 模式后授权你读写指定工作区文件。"
+        "当被问及身份时，自然以 QuickAsk 智能助手自称；若当前消息未附带截图、文件或工作区授权，按普通对话回答，不虚构未提供的上下文。"
+    )
+
+
+def get_builtin_persona_prompt(persona_id: str, lang: str = "zh") -> str:
+    item = _BUILTIN_PERSONA_MAP.get(persona_id) or _BUILTIN_PERSONA_MAP["default"]
+    return item["prompt_en"] if lang == "en" else item["prompt_zh"]
+
+
+def extract_assistant_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """提取并规范化助手身份与角色预设配置，向后兼容旧版顶层 system_prompt。"""
+    raw_asst = cfg.get("assistant") if isinstance(cfg.get("assistant"), dict) else {}
+    has_asst = isinstance(cfg.get("assistant"), dict)
+
+    id_val = raw_asst.get("identity_enabled", True)
+    identity_enabled = bool(id_val) if isinstance(id_val, bool) else str(id_val).lower() not in ("0", "false", "off", "no")
+
+    raw_persona = str(raw_asst.get("persona") or "default").strip().lower()
+    persona = raw_persona if raw_persona in VALID_PERSONA_IDS else "default"
+
+    custom_prompts: Dict[str, str] = {}
+    raw_custom = raw_asst.get("custom_prompts")
+    if isinstance(raw_custom, dict):
+        for pid, text in raw_custom.items():
+            key = str(pid or "").strip().lower()
+            if key in VALID_PERSONA_IDS and isinstance(text, str):
+                custom_prompts[key] = text.strip()[:4000]
+
+    # 向后兼容旧版仅配置顶层 system_prompt 的老用户
+    legacy_sys = str(cfg.get("system_prompt") or "").strip()[:4000]
+    if (not has_asst) and legacy_sys and ("default" not in custom_prompts):
+        custom_prompts["default"] = legacy_sys
+
+    return {
+        "identity_enabled": identity_enabled,
+        "persona": persona,
+        "custom_prompts": custom_prompts,
+    }
+
+
+def compose_effective_system_prompt(cfg: Dict[str, Any], *, lang: str = "zh") -> str:
+    """组合最终发往模型的系统提示词：QuickAsk 身份（若启用）+ 当前角色提示词（自定义优先于内置）。"""
+    asst = extract_assistant_settings(cfg)
+    persona = asst["persona"]
+    custom_map = asst["custom_prompts"]
+    if persona in custom_map:
+        role_prompt = custom_map[persona].strip()
+    else:
+        role_prompt = get_builtin_persona_prompt(persona, lang=lang).strip()
+
+    parts: List[str] = []
+    if asst["identity_enabled"]:
+        parts.append(build_quickask_identity_prompt(lang=lang))
+    if role_prompt:
+        parts.append(role_prompt)
+    return "\n\n".join(parts).strip()
 
 
 def _resolve_secret(val: str) -> str:
@@ -1907,6 +2543,7 @@ class ModelStreamWorker(QThread):
     delta_received = pyqtSignal(int, str)
     tool_event = pyqtSignal(int, dict)
     tool_approval_requested = pyqtSignal(int, dict)
+    question_requested = pyqtSignal(int, dict)
     error_received = pyqtSignal(int, str)
     finished_with_status = pyqtSignal(int, str)
 
@@ -1931,6 +2568,8 @@ class ModelStreamWorker(QThread):
         self._approval_lock = threading.Lock()
         self._approval_events: Dict[str, threading.Event] = {}
         self._approval_decisions: Dict[str, bool] = {}
+        self._question_events: Dict[str, threading.Event] = {}
+        self._question_answers: Dict[str, Dict[str, Any]] = {}
 
     def resolve_tool_approval(self, call_id: str, approved: bool) -> None:
         """接收前端用户对 L2 文件变更的审批结论并唤醒挂起的 Agent 线程。"""
@@ -1957,10 +2596,39 @@ class ModelStreamWorker(QThread):
             with self._approval_lock:
                 self._approval_events.pop(call_id, None)
 
+    def resolve_question(self, call_id: str, answer: Dict[str, Any]) -> None:
+        """接收前端内联选择弹窗的用户回答并唤醒挂起的推理线程。"""
+        with self._approval_lock:
+            self._question_answers[call_id] = dict(answer) if isinstance(answer, dict) else {"skipped": True}
+            ev = self._question_events.get(call_id)
+            if ev is not None:
+                ev.set()
+
+    def _wait_for_question(self, call_id: str) -> Dict[str, Any]:
+        ev = threading.Event()
+        with self._approval_lock:
+            if call_id in self._question_answers:
+                return self._question_answers.pop(call_id)
+            self._question_events[call_id] = ev
+        try:
+            while not self._cancelled:
+                if ev.wait(timeout=0.15):
+                    break
+            with self._approval_lock:
+                ans = self._question_answers.pop(call_id, None)
+            if self._cancelled:
+                return {"cancelled": True}
+            return ans if isinstance(ans, dict) else {"skipped": True}
+        finally:
+            with self._approval_lock:
+                self._question_events.pop(call_id, None)
+
     def cancel(self) -> None:
         self._cancelled = True
         with self._approval_lock:
             for ev in self._approval_events.values():
+                ev.set()
+            for ev in self._question_events.values():
                 ev.set()
         resp = self._active_resp
         if resp is not None:
@@ -2080,7 +2748,7 @@ class ModelStreamWorker(QThread):
             self._active_resp = None
 
     def _get_system_prompt(self) -> str:
-        return (self.cfg.get("system_prompt") or "").strip()
+        return compose_effective_system_prompt(self.cfg, lang=self._get_lang())
 
     def _get_history(self) -> List[Dict[str, str]]:
         ctx_cfg = extract_context_settings(self.cfg)
@@ -2099,6 +2767,11 @@ class ModelStreamWorker(QThread):
             ]
             prompt_text = "[最近对话上下文]\n" + "\n".join(hist_lines) + f"\n\n[当前提问]\n{prompt_text}"
         sys_prompt = self._get_system_prompt()
+        if not self.payload.get("compaction_request"):
+            from agent_tools import build_cli_choice_instruction
+
+            cli_choice = build_cli_choice_instruction(lang=self._get_lang())
+            sys_prompt = f"{sys_prompt}\n\n{cli_choice}" if sys_prompt else cli_choice
         if sys_prompt:
             prompt_text = f"[全局规则]\n{sys_prompt}\n\n{prompt_text}"
         img_tags = [
@@ -2268,15 +2941,65 @@ class ModelStreamWorker(QThread):
             cmd = [exe, "exec", prompt_text]
             self._exec_cli_stream(cmd, pcfg, display_name="Codex CLI")
 
+    def _dispatch_question_tool(self, call_id: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        """执行 ask_question 交互工具：向前端弹出对话内联选择卡片并等待用户提交或跳过。"""
+        from agent_tools import normalize_ask_question_args
+
+        questions = normalize_ask_question_args(args)
+        if not questions:
+            return {
+                "ok": False,
+                "error": "ask_question requires at least one valid question with at least two options.",
+            }
+        if self._cancelled:
+            return {"ok": False, "cancelled": True}
+
+        scoped_id = call_id if call_id.startswith(f"{self.request_id}:") else f"{self.request_id}:{call_id}"
+        self.question_requested.emit(self.request_id, {
+            "call_id": scoped_id,
+            "questions": questions,
+        })
+        ans = self._wait_for_question(scoped_id)
+        if self._cancelled or ans.get("cancelled"):
+            return {"ok": False, "cancelled": True}
+        if ans.get("skipped"):
+            return {
+                "ok": True,
+                "skipped": True,
+                "message": "The user skipped the choice card. Proceed using your best judgment or default recommendation.",
+            }
+        raw_answers = ans.get("answers")
+        clean_answers: List[Dict[str, Any]] = []
+        if isinstance(raw_answers, list):
+            for idx, item in enumerate(raw_answers):
+                if not isinstance(item, dict):
+                    continue
+                q_txt = str(item.get("question") or (questions[idx]["question"] if idx < len(questions) else "")).strip()
+                selected = [str(x).strip() for x in (item.get("selected") or []) if str(x).strip()]
+                custom = str(item.get("custom") or "").strip()
+                clean_answers.append({
+                    "question": q_txt,
+                    "selected": selected,
+                    "custom": custom,
+                })
+        return {
+            "ok": True,
+            "skipped": False,
+            "answers": clean_answers,
+        }
+
     def _run_openai_compat(
         self,
         model_info: Dict[str, Any],
         pcfg: Dict[str, Any],
         proxy_url: str = "",
     ) -> None:
+        from agent_tools import ASK_QUESTION_TOOL, build_chat_choice_instruction, get_openai_choice_tools_schema
+
         base_url = pcfg["base_url"].rstrip("/")
         url = f"{base_url}/chat/completions"
         api_key = _resolve_secret(pcfg.get("api_key", ""))
+        lang = self._get_lang()
         prompt_text = build_prompt_text(self.payload)
         img_parts: List[Dict[str, Any]] = []
         for p in extract_payload_image_paths(self.payload):
@@ -2290,84 +3013,220 @@ class ModelStreamWorker(QThread):
         else:
             content = prompt_text
 
-        messages: List[Dict[str, Any]] = []
-        sys_prompt = self._get_system_prompt()
-        if sys_prompt:
-            messages.append({"role": "system", "content": sys_prompt})
-        for h in self._get_history():
-            messages.append({"role": h["role"], "content": h["text"]})
-        messages.append({"role": "user", "content": content})
+        use_choice_tool = not bool(self.payload.get("compaction_request"))
+        user_sys = self._get_system_prompt()
+        choice_sys = build_chat_choice_instruction(lang=lang) if use_choice_tool else ""
 
-        body: Dict[str, Any] = {
-            "model": model_info["model"],
-            "messages": messages,
-            "stream": True,
-        }
+        def _build_initial_messages(with_choice: bool) -> List[Dict[str, Any]]:
+            msgs: List[Dict[str, Any]] = []
+            full_sys = f"{user_sys}\n\n{choice_sys}" if (with_choice and user_sys and choice_sys) else (choice_sys if with_choice else user_sys)
+            if full_sys:
+                msgs.append({"role": "system", "content": full_sys})
+            for h in self._get_history():
+                msgs.append({"role": h["role"], "content": h["text"]})
+            msgs.append({"role": "user", "content": content})
+            return msgs
+
+        messages = _build_initial_messages(use_choice_tool)
+        tools_schema = get_openai_choice_tools_schema() if use_choice_tool else []
         max_tokens = self._get_max_tokens()
-        if max_tokens > 0:
-            body["max_tokens"] = max_tokens
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-
-        req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
         timeout = max(5, int(pcfg.get("timeout_sec", 60)))
         opener = _build_url_opener(proxy_url, target_url=url)
+
         got_output = False
-        stream_error = ""
-        non_sse_lines: List[str] = []
-        non_sse_chars = 0
-        with opener.open(req, timeout=timeout) as resp:
-            self._active_resp = resp
-            for raw_line in resp:
-                if self._cancelled:
-                    break
-                line = raw_line.decode("utf-8", errors="ignore").strip()
-                if not line:
-                    continue
-                # 兼容非 SSE 直出 JSON 错误体（单行立即捕获，多行累积兜底解析）
-                single_err = _try_extract_single_line_json_error(line)
-                if single_err:
-                    stream_error = single_err
-                    break
-                if not line.startswith("data:"):
-                    non_sse_chars = _append_non_sse_line(non_sse_lines, non_sse_chars, line)
-                    continue
-                data_str = line[5:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data_str)
-                    if isinstance(chunk, dict) and chunk.get("error"):
-                        stream_error = _extract_error_detail(json.dumps(chunk))
-                        break
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
-                    choice = choices[0] if isinstance(choices[0], dict) else {}
-                    if self.payload.get("compaction_request") and choice.get("finish_reason") in ("length", "content_filter"):
-                        stream_error = str(choice["finish_reason"])
-                        break
-                    delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
-                    text = delta.get("content") or ""
-                    if text:
-                        got_output = True
-                        self.delta_received.emit(self.request_id, text)
-                except Exception:
-                    continue
+        downgraded_tools = False
+        max_steps = 4 if use_choice_tool else 1
+        step = 0
+        while step < max_steps:
+            if self._cancelled:
+                return
+            body: Dict[str, Any] = {
+                "model": model_info["model"],
+                "messages": messages,
+                "stream": True,
+            }
+            if use_choice_tool and tools_schema:
+                body["tools"] = tools_schema
+                body["tool_choice"] = "auto"
+            if max_tokens > 0:
+                body["max_tokens"] = max_tokens
 
-        if not stream_error and not got_output and non_sse_lines:
-            stream_error = _extract_non_sse_error(non_sse_lines)
+            req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+            turn_text_chunks: List[str] = []
+            tc_acc: Dict[int, Dict[str, Any]] = {}
+            last_tc_idx: Optional[int] = None
+            stream_error = ""
+            non_sse_lines: List[str] = []
+            non_sse_chars = 0
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    self._active_resp = resp
+                    for raw_line in resp:
+                        if self._cancelled:
+                            break
+                        line = raw_line.decode("utf-8", errors="ignore").strip()
+                        if not line:
+                            continue
+                        single_err = _try_extract_single_line_json_error(line)
+                        if single_err:
+                            stream_error = single_err
+                            break
+                        if not line.startswith("data:"):
+                            non_sse_chars = _append_non_sse_line(non_sse_lines, non_sse_chars, line)
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                            if not isinstance(chunk, dict):
+                                continue
+                            if chunk.get("error"):
+                                stream_error = _extract_error_detail(json.dumps(chunk))
+                                break
+                            choices = chunk.get("choices") or []
+                            if not choices:
+                                continue
+                            choice = choices[0] if isinstance(choices[0], dict) else {}
+                            if self.payload.get("compaction_request") and choice.get("finish_reason") in ("length", "content_filter"):
+                                stream_error = str(choice["finish_reason"])
+                                break
+                            delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+                            text = delta.get("content") or ""
+                            if text:
+                                got_output = True
+                                turn_text_chunks.append(text)
+                                self.delta_received.emit(self.request_id, text)
+                            if use_choice_tool:
+                                raw_tcs = delta.get("tool_calls")
+                                if isinstance(raw_tcs, list):
+                                    for tc in raw_tcs:
+                                        if not isinstance(tc, dict):
+                                            continue
+                                        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                                        tc_id = str(tc.get("id") or "").strip()
+                                        raw_idx = tc.get("index")
+                                        idx: Optional[int] = None
+                                        if raw_idx is not None and not isinstance(raw_idx, bool):
+                                            try:
+                                                idx = int(raw_idx)
+                                            except (TypeError, ValueError):
+                                                idx = None
+                                        if idx is None:
+                                            if tc_id:
+                                                matched_idx = next(
+                                                    (k for k, v in tc_acc.items() if v.get("id") == tc_id),
+                                                    None,
+                                                )
+                                                if matched_idx is not None:
+                                                    idx = matched_idx
+                                            if idx is None:
+                                                if not fn.get("name") and not tc_id and last_tc_idx is not None and last_tc_idx in tc_acc:
+                                                    idx = last_tc_idx
+                                                else:
+                                                    idx = (max(tc_acc.keys()) + 1) if tc_acc else 0
+                                        last_tc_idx = idx
+                                        entry = tc_acc.setdefault(idx, {
+                                            "id": "",
+                                            "type": "function",
+                                            "function": {"name": "", "arguments": ""},
+                                        })
+                                        if tc_id:
+                                            entry["id"] = tc_id
+                                        if fn.get("name"):
+                                            entry["function"]["name"] += str(fn["name"])
+                                        raw_arg = fn.get("arguments")
+                                        if raw_arg is not None:
+                                            if isinstance(raw_arg, (dict, list)):
+                                                arg_str = json.dumps(raw_arg, ensure_ascii=False)
+                                                entry["function"]["arguments"] += arg_str
+                                            elif raw_arg != "":
+                                                entry["function"]["arguments"] += str(raw_arg)
+                        except Exception:
+                            continue
+            except urllib.error.HTTPError as exc:
+                if use_choice_tool and not downgraded_tools and step == 0 and not got_output and exc.code in (400, 404, 422):
+                    # 部分兼容中转站或本地小模型不支持 tools 字段时静默降级为纯对话重试
+                    downgraded_tools = True
+                    use_choice_tool = False
+                    tools_schema = []
+                    messages = _build_initial_messages(False)
+                    max_steps = 1
+                    continue
+                raise
 
-        if not self._cancelled:
+            if not stream_error and not turn_text_chunks and not tc_acc and non_sse_lines:
+                stream_error = _extract_non_sse_error(non_sse_lines)
+
             if stream_error:
-                self.error_received.emit(self.request_id, f"接口返回错误：{stream_error}")
-            elif not got_output:
-                lang = self._get_lang()
-                self.error_received.emit(
-                    self.request_id,
-                    "Model returned an empty response. Please retry." if lang == "en" else "模型未返回有效内容，请稍后重试。",
-                )
+                if (
+                    use_choice_tool
+                    and not downgraded_tools
+                    and step == 0
+                    and not got_output
+                    and any(k in stream_error.lower() for k in ("tool", "function", "unsupported"))
+                ):
+                    downgraded_tools = True
+                    use_choice_tool = False
+                    tools_schema = []
+                    messages = _build_initial_messages(False)
+                    max_steps = 1
+                    continue
+                if not self._cancelled:
+                    self.error_received.emit(self.request_id, f"接口返回错误：{stream_error}")
+                return
+
+            ordered_tcs = [tc_acc[k] for k in sorted(tc_acc.keys()) if tc_acc[k]["function"]["name"]]
+            if not ordered_tcs:
+                break
+
+            for i, tc in enumerate(ordered_tcs):
+                if not tc["id"]:
+                    tc["id"] = f"qcall_{self.request_id}_{step}_{i}"
+
+            turn_text = "".join(turn_text_chunks)
+            messages.append({
+                "role": "assistant",
+                "content": turn_text if turn_text else None,
+                "tool_calls": ordered_tcs,
+            })
+            for tc in ordered_tcs:
+                if self._cancelled:
+                    return
+                cid = tc["id"]
+                fn_name = tc["function"]["name"]
+                raw_args = tc["function"]["arguments"] or "{}"
+                if fn_name != ASK_QUESTION_TOOL:
+                    res_obj: Dict[str, Any] = {"ok": False, "error": f"Tool `{fn_name}` is not enabled in chat mode."}
+                else:
+                    try:
+                        parsed_args = json.loads(raw_args)
+                        if not isinstance(parsed_args, dict):
+                            parsed_args = {}
+                    except Exception as exc:
+                        res_obj = {"ok": False, "error": f"Invalid JSON arguments: {exc}"}
+                    else:
+                        res_obj = self._dispatch_question_tool(cid, parsed_args)
+                if self._cancelled:
+                    return
+                got_output = True
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "content": json.dumps(res_obj, ensure_ascii=False),
+                })
+            if turn_text and not turn_text.endswith("\n"):
+                self.delta_received.emit(self.request_id, "\n\n")
+            step += 1
+
+        if not self._cancelled and not got_output:
+            self.error_received.emit(
+                self.request_id,
+                "Model returned an empty response. Please retry." if lang == "en" else "模型未返回有效内容，请稍后重试。",
+            )
 
     def _run_gemini(
         self,
@@ -2375,8 +3234,16 @@ class ModelStreamWorker(QThread):
         pcfg: Dict[str, Any],
         proxy_url: str = "",
     ) -> None:
+        from agent_tools import (
+            ASK_QUESTION_TOOL,
+            build_chat_choice_instruction,
+            build_cli_choice_instruction,
+            get_gemini_choice_tools_schema,
+        )
+
         api_key = _resolve_secret(pcfg.get("api_key", ""))
         model_name = model_info["model"]
+        lang = self._get_lang()
         # 通过请求头 x-goog-api-key 传递密钥，严禁拼在 URL Query 中防止日志与报错泄露
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
@@ -2395,133 +3262,197 @@ class ModelStreamWorker(QThread):
                 parts.append({"inline_data": {"mime_type": mime, "data": b64}})
         contents.append({"role": "user", "parts": parts})
 
-        body: Dict[str, Any] = {"contents": contents}
+        is_compact = bool(self.payload.get("compaction_request"))
         use_web = bool(self.payload.get("web_search"))
-        if use_web:
-            body["tools"] = [{"google_search": {}}]
-        sys_prompt = self._get_system_prompt()
-        if sys_prompt:
-            body["systemInstruction"] = {"parts": [{"text": sys_prompt}]}
+        # Gemini v1beta 不允许同时混用 google_search 与 functionDeclarations，联网模式自动改用 qa-choice 协议兜底
+        use_choice_tool = (not is_compact) and (not use_web)
+        user_sys = self._get_system_prompt()
         max_tokens = self._get_max_tokens()
-        if max_tokens > 0:
-            body["generationConfig"] = {"maxOutputTokens": max_tokens}
         headers = {
             "Content-Type": "application/json",
             "x-goog-api-key": api_key,
         }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(body).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
         timeout = max(5, int(pcfg.get("timeout_sec", 60)))
         opener = _build_url_opener(proxy_url, target_url=url)
+
         got_output = False
-        block_reason = ""
-        stream_error = ""
-        non_sse_lines: List[str] = []
-        non_sse_chars = 0
+        downgraded_tools = False
         sources: List[Tuple[str, str]] = []
         seen_uris: set[str] = set()
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                self._active_resp = resp
-                for raw_line in resp:
-                    if self._cancelled:
-                        break
-                    line = raw_line.decode("utf-8", errors="ignore").strip()
-                    if not line:
-                        continue
-                    single_err = _try_extract_single_line_json_error(line)
-                    if single_err:
-                        stream_error = single_err
-                        break
-                    if not line.startswith("data:"):
-                        non_sse_chars = _append_non_sse_line(non_sse_lines, non_sse_chars, line)
-                        continue
-                    try:
-                        chunk = json.loads(line[5:].strip())
-                        if not isinstance(chunk, dict):
-                            continue
-                        if chunk.get("error"):
-                            stream_error = _extract_error_detail(json.dumps(chunk))
-                            break
-                        pf = chunk.get("promptFeedback") if isinstance(chunk.get("promptFeedback"), dict) else {}
-                        if pf.get("blockReason"):
-                            block_reason = str(pf["blockReason"])
-                        cands = chunk.get("candidates") or []
-                        if not cands or not isinstance(cands[0], dict):
-                            continue
-                        cand0 = cands[0]
-                        finish = cand0.get("finishReason")
-                        if finish and finish != "STOP" and self.payload.get("compaction_request"):
-                            stream_error = str(finish)
-                            break
-                        if finish and finish not in ("STOP", "MAX_TOKENS"):
-                            block_reason = str(finish)
-                        gm = cand0.get("groundingMetadata") if isinstance(cand0.get("groundingMetadata"), dict) else {}
-                        for gc in gm.get("groundingChunks") or []:
-                            web = (gc or {}).get("web") if isinstance(gc, dict) else None
-                            if not isinstance(web, dict):
-                                continue
-                            uri = str(web.get("uri") or "").strip()
-                            title = str(web.get("title") or uri).strip()
-                            if uri.startswith(("http://", "https://")) and uri not in seen_uris:
-                                seen_uris.add(uri)
-                                sources.append((title, uri))
-                        content_obj = cand0.get("content") if isinstance(cand0.get("content"), dict) else {}
-                        parts_list = content_obj.get("parts") if isinstance(content_obj.get("parts"), list) else []
-                        for p in parts_list:
-                            if not isinstance(p, dict):
-                                continue
-                            t = p.get("text")
-                            if t:
-                                got_output = True
-                                self.delta_received.emit(self.request_id, t)
-                    except Exception:
-                        continue
-        except urllib.error.HTTPError as exc:
-            if exc.code == 429 and use_web:
-                lang = self._get_lang()
-                msg = (
-                    "Google Search Grounding quota is unavailable on the current Gemini free tier (HTTP 429). "
-                    "Turn off the Web Search toggle for fast chat, enable billing in Google AI Studio, or switch to AGY."
-                    if lang == "en" else
-                    "当前 Gemini 免费额度暂未开放 Google 原生联网搜索（HTTP 429）。\n"
-                    "建议：点灭输入框左侧的「联网搜索」地球图标即可恢复 3 秒极速对话；如需联网可在 Google AI Studio 开通计费，或切换到本机 AGY 模型。"
-                )
-                self.error_received.emit(self.request_id, msg)
+        max_steps = 4 if use_choice_tool else 1
+        step = 0
+        while step < max_steps:
+            if self._cancelled:
                 return
-            raise
+            body: Dict[str, Any] = {"contents": contents}
+            if use_web:
+                body["tools"] = [{"google_search": {}}]
+                choice_hint = "" if is_compact else build_cli_choice_instruction(lang=lang)
+            elif use_choice_tool:
+                body["tools"] = get_gemini_choice_tools_schema()
+                choice_hint = build_chat_choice_instruction(lang=lang)
+            else:
+                choice_hint = ""
+            full_sys = f"{user_sys}\n\n{choice_hint}" if (user_sys and choice_hint) else (choice_hint or user_sys)
+            if full_sys:
+                body["systemInstruction"] = {"parts": [{"text": full_sys}]}
+            if max_tokens > 0:
+                body["generationConfig"] = {"maxOutputTokens": max_tokens}
 
-        if not stream_error and not got_output and non_sse_lines:
-            stream_error = _extract_non_sse_error(non_sse_lines)
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            model_parts: List[Dict[str, Any]] = []
+            func_calls: List[Tuple[str, str, Dict[str, Any]]] = []
+            turn_text_chunks: List[str] = []
+            block_reason = ""
+            stream_error = ""
+            non_sse_lines: List[str] = []
+            non_sse_chars = 0
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    self._active_resp = resp
+                    for raw_line in resp:
+                        if self._cancelled:
+                            break
+                        line = raw_line.decode("utf-8", errors="ignore").strip()
+                        if not line:
+                            continue
+                        single_err = _try_extract_single_line_json_error(line)
+                        if single_err:
+                            stream_error = single_err
+                            break
+                        if not line.startswith("data:"):
+                            non_sse_chars = _append_non_sse_line(non_sse_lines, non_sse_chars, line)
+                            continue
+                        try:
+                            chunk = json.loads(line[5:].strip())
+                            if not isinstance(chunk, dict):
+                                continue
+                            if chunk.get("error"):
+                                stream_error = _extract_error_detail(json.dumps(chunk))
+                                break
+                            pf = chunk.get("promptFeedback") if isinstance(chunk.get("promptFeedback"), dict) else {}
+                            if pf.get("blockReason"):
+                                block_reason = str(pf["blockReason"])
+                            cands = chunk.get("candidates") or []
+                            if not cands or not isinstance(cands[0], dict):
+                                continue
+                            cand0 = cands[0]
+                            finish = cand0.get("finishReason")
+                            if finish and finish != "STOP" and is_compact:
+                                stream_error = str(finish)
+                                break
+                            if finish and finish not in ("STOP", "MAX_TOKENS"):
+                                block_reason = str(finish)
+                            gm = cand0.get("groundingMetadata") if isinstance(cand0.get("groundingMetadata"), dict) else {}
+                            for gc in gm.get("groundingChunks") or []:
+                                web = (gc or {}).get("web") if isinstance(gc, dict) else None
+                                if not isinstance(web, dict):
+                                    continue
+                                uri = str(web.get("uri") or "").strip()
+                                title = str(web.get("title") or uri).strip()
+                                if uri.startswith(("http://", "https://")) and uri not in seen_uris:
+                                    seen_uris.add(uri)
+                                    sources.append((title, uri))
+                            content_obj = cand0.get("content") if isinstance(cand0.get("content"), dict) else {}
+                            parts_list = content_obj.get("parts") if isinstance(content_obj.get("parts"), list) else []
+                            for p in parts_list:
+                                if not isinstance(p, dict):
+                                    continue
+                                t = p.get("text")
+                                if t:
+                                    got_output = True
+                                    turn_text_chunks.append(str(t))
+                                    self.delta_received.emit(self.request_id, str(t))
+                                    model_parts.append(p)
+                                elif use_choice_tool and isinstance(p.get("functionCall"), dict):
+                                    fc = p["functionCall"]
+                                    fname = str(fc.get("name") or "").strip()
+                                    fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                                    if fname:
+                                        cid = f"gqcall_{self.request_id}_{step}_{len(func_calls)}"
+                                        func_calls.append((cid, fname, fargs))
+                                        model_parts.append(p)
+                        except Exception:
+                            continue
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429 and use_web:
+                    msg = (
+                        "Google Search Grounding quota is unavailable on the current Gemini free tier (HTTP 429). "
+                        "Turn off the Web Search toggle for fast chat, enable billing in Google AI Studio, or switch to AGY."
+                        if lang == "en" else
+                        "当前 Gemini 免费额度暂未开放 Google 原生联网搜索（HTTP 429）。\n"
+                        "建议：点灭输入框左侧的「联网搜索」地球图标即可恢复 3 秒极速对话；如需联网可在 Google AI Studio 开通计费，或切换到本机 AGY 模型。"
+                    )
+                    self.error_received.emit(self.request_id, msg)
+                    return
+                if use_choice_tool and not downgraded_tools and step == 0 and not got_output and exc.code in (400, 404, 422):
+                    downgraded_tools = True
+                    use_choice_tool = False
+                    max_steps = 1
+                    continue
+                raise
 
-        if not self._cancelled and got_output and sources:
-            lang = self._get_lang()
-            heading = "**Sources**" if lang == "en" else "**参考来源**"
-            src_lines = [f"- [{title}]({uri})" for title, uri in sources[:5]]
-            self.delta_received.emit(self.request_id, f"\n\n{heading}\n" + "\n".join(src_lines))
+            if not stream_error and not turn_text_chunks and not func_calls and non_sse_lines:
+                stream_error = _extract_non_sse_error(non_sse_lines)
 
-        if not self._cancelled:
-            lang = self._get_lang()
             if stream_error:
-                self.error_received.emit(self.request_id, f"Gemini error: {stream_error}" if lang == "en" else f"Gemini 返回错误：{stream_error}")
-            elif not got_output:
-                if block_reason:
-                    msg = (
-                        f"Response blocked by provider safety policy ({block_reason})."
-                        if lang == "en" else
-                        f"内容被模型安全策略拦截（{block_reason}），未生成回复。"
+                if not self._cancelled:
+                    self.error_received.emit(
+                        self.request_id,
+                        f"Gemini error: {stream_error}" if lang == "en" else f"Gemini 返回错误：{stream_error}",
                     )
+                return
+
+            if not func_calls:
+                if not self._cancelled and got_output and sources:
+                    heading = "**Sources**" if lang == "en" else "**参考来源**"
+                    src_lines = [f"- [{title}]({uri})" for title, uri in sources[:5]]
+                    self.delta_received.emit(self.request_id, f"\n\n{heading}\n" + "\n".join(src_lines))
+                if not self._cancelled and not got_output:
+                    if block_reason:
+                        msg = (
+                            f"Response blocked by provider safety policy ({block_reason})."
+                            if lang == "en" else
+                            f"内容被模型安全策略拦截（{block_reason}），未生成回复。"
+                        )
+                    else:
+                        msg = (
+                            "Model returned an empty response. Please retry."
+                            if lang == "en" else
+                            "模型未返回有效内容，请稍后重试。"
+                        )
+                    self.error_received.emit(self.request_id, msg)
+                return
+
+            contents.append({"role": "model", "parts": model_parts})
+            resp_parts: List[Dict[str, Any]] = []
+            for cid, fname, fargs in func_calls:
+                if self._cancelled:
+                    return
+                if fname != ASK_QUESTION_TOOL:
+                    res_obj = {"ok": False, "error": f"Tool `{fname}` is not enabled in chat mode."}
                 else:
-                    msg = (
-                        "Model returned an empty response. Please retry."
-                        if lang == "en" else
-                        "模型未返回有效内容，请稍后重试。"
-                    )
-                self.error_received.emit(self.request_id, msg)
+                    res_obj = self._dispatch_question_tool(cid, fargs)
+                if self._cancelled:
+                    return
+                got_output = True
+                resp_parts.append({
+                    "functionResponse": {
+                        "name": fname,
+                        "response": res_obj,
+                    }
+                })
+            contents.append({"role": "user", "parts": resp_parts})
+
+            turn_text = "".join(turn_text_chunks)
+            if turn_text and not turn_text.endswith("\n"):
+                self.delta_received.emit(self.request_id, "\n\n")
+            step += 1
 
     # -------------------------------------------------------------------------
     # Batch 2：多模型统一轻量 Agent Tool Calling 循环（L1 自动执行 + L2 Diff 审批）
@@ -2534,12 +3465,14 @@ class ModelStreamWorker(QThread):
         tool_name: str,
         args: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """统一执行单个 Agent 工具：L1 自动执行，L2 先展示 Diff 审批卡等待用户允许/拒绝。"""
+        """统一执行单个 Agent 工具：L1 自动执行，L2 先展示 Diff 审批卡，ask_question 弹出内联选择卡。"""
         import time
-        from agent_tools import L1_TOOLS, L2_TOOLS, SandboxViolationError, ToolExecutionError
+        from agent_tools import ASK_QUESTION_TOOL, L1_TOOLS, L2_TOOLS, SandboxViolationError, ToolExecutionError
 
         # 供应商的调用 ID 可跨请求重复。前端审批与撤销使用本地请求作用域。
         call_id = f"{self.request_id}:{call_id}"
+        if tool_name == ASK_QUESTION_TOOL:
+            return self._dispatch_question_tool(call_id, args)
         lang = self._get_lang()
         en = lang == "en"
         t0 = time.perf_counter()

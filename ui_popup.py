@@ -141,6 +141,58 @@ class _AsyncCallWorker(QThread):
         self.completed.emit(result)
 
 
+class _UpdateDownloadWorker(QThread):
+    """后台流式下载、校验并启动 Windows 静默更新脚本，实时汇报下载进度。"""
+
+    progress = pyqtSignal(int, int, int)
+    finished_result = pyqtSignal(dict)
+
+    def __init__(
+        self,
+        download_url: str,
+        asset_name: str,
+        proxy_url: str,
+        install_dir: Path,
+        lang: str = "zh",
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._download_url = download_url
+        self._asset_name = asset_name
+        self._proxy_url = proxy_url
+        self._install_dir = install_dir
+        self._lang = lang
+
+    def run(self) -> None:
+        from updater import download_and_stage_update, launch_windows_self_update
+
+        en = self._lang == "en"
+        try:
+            staging_dir, work_root = download_and_stage_update(
+                self._download_url,
+                self._asset_name,
+                proxy_url=self._proxy_url,
+                progress_cb=lambda pct, dl, total: self.progress.emit(int(pct), int(dl), int(total)),
+            )
+            launch_windows_self_update(
+                staging_dir=staging_dir,
+                install_dir=self._install_dir,
+                cleanup_dir=work_root,
+                exe_name=Path(sys.executable).name if getattr(sys, "frozen", False) else "QuickAsk.exe",
+            )
+            self.finished_result.emit({
+                "ok": True,
+                "restarting": True,
+                "message": "Update ready, restarting QuickAsk…" if en else "更新包已就绪，正在自动替换并重启…",
+            })
+        except Exception as exc:
+            self.finished_result.emit({
+                "ok": False,
+                "restarting": False,
+                "error": (f"Update failed: {exc}" if en else f"自动更新失败：{exc}"),
+            })
+
+
 class _QuickAskWebView(QWebEngineView):
     """定制精简右键菜单的 QWebEngineView：保留编辑所需复制/剪切/粘贴/全选，隐藏开发者菜单。"""
 
@@ -499,6 +551,12 @@ class _PopupBridge(QObject):
         f = max(0, min(80, int(fish_count)))
         self._popup.ocean_counts_changed.emit(s, f)
 
+    @pyqtSlot(str, str)
+    def setBackgroundScene(self, scene: str, params_json: str) -> None:
+        sc = str(scene or "ocean").strip().lower()
+        raw_params = str(params_json or "{}").strip() or "{}"
+        self._popup.bg_scene_changed.emit(sc, raw_params)
+
     @pyqtSlot()
     def pickScreenshotDir(self) -> None:
         from PyQt6.QtWidgets import QFileDialog
@@ -572,6 +630,33 @@ class _PopupBridge(QObject):
         if cid:
             self._popup.tool_undo_requested.emit(cid)
 
+    @pyqtSlot(str, str)
+    def submitQuestionAnswer(self, call_id: str, answer_json: str) -> None:
+        cid = str(call_id or "").strip()
+        if cid:
+            self._popup.question_answered.emit(cid, str(answer_json or "{}"))
+
+    @pyqtSlot(bool)
+    def checkForUpdates(self, force: bool) -> None:
+        self._popup.check_updates_async(force=bool(force))
+
+    @pyqtSlot()
+    def installAppUpdate(self) -> None:
+        self._popup.start_update_install()
+
+    @pyqtSlot(str)
+    def openReleasePage(self, url: str) -> None:
+        import webbrowser
+        from updater import GITHUB_RELEASES_PAGE, is_trusted_download_url
+
+        target = str(url or "").strip()
+        if not is_trusted_download_url(target):
+            target = GITHUB_RELEASES_PAGE
+        try:
+            webbrowser.open(target)
+        except Exception:
+            pass
+
 
 class QuickAskPopup(QWidget):
     """基于 QWebEngineView 的 60fps 无边框圆角透明悬浮提问窗。"""
@@ -599,10 +684,13 @@ class QuickAskPopup(QWidget):
     hotkey_recording_changed = pyqtSignal(bool)
     auto_start_changed = pyqtSignal(bool)
     ocean_counts_changed = pyqtSignal(int, int)
+    bg_scene_changed = pyqtSignal(str, str)
     agent_mode_changed = pyqtSignal(bool)
     workspace_dir_changed = pyqtSignal(str)
     tool_approval_decided = pyqtSignal(str, bool)
     tool_undo_requested = pyqtSignal(str)
+    question_answered = pyqtSignal(str, str)
+    update_restart_requested = pyqtSignal()
 
     def __init__(
         self,
@@ -627,6 +715,8 @@ class QuickAskPopup(QWidget):
         self._hotkey_probe_cb: Optional[Callable[[str, str, str], Dict[str, Any]]] = None
         self._hotkey_conflicts: List[str] = []
         self._async_workers: List[_AsyncCallWorker] = []
+        self._latest_update_info: Optional[Dict[str, Any]] = None
+        self._update_dl_worker: Optional[_UpdateDownloadWorker] = None
         self._closing = False
         self._last_deactivated_at: float = 0.0
         self._user_resized = False
@@ -1156,6 +1246,95 @@ class QuickAskPopup(QWidget):
             lambda res: res and self._run_js(fn_name, res),
         )
 
+    def check_updates_async(self, *, force: bool = False) -> None:
+        from i18n import resolve_lang
+        from updater import check_for_updates
+
+        cfg_snap = json.loads(json.dumps(self.cfg))
+        lang = resolve_lang(cfg_snap)
+        cfg_dir = self._config_path.parent if self._config_path else Path.home() / ".quickask"
+
+        def _on_done(res: Any) -> None:
+            if not isinstance(res, dict):
+                if force:
+                    self._run_js("onUpdateStatus", {
+                        "ok": False,
+                        "manual": True,
+                        "error": "Update check failed." if lang == "en" else "检查更新失败，请稍后重试。",
+                    })
+                return
+            if res.get("skipped") and not force:
+                return
+            res_payload = dict(res)
+            res_payload["manual"] = bool(force)
+            self._latest_update_info = res_payload
+            if self._web_ready:
+                self._run_js("onUpdateStatus", res_payload)
+
+        self._run_async(
+            lambda: check_for_updates(cfg_snap, cfg_dir, lang=lang, force=force),
+            _on_done,
+        )
+
+    def start_update_install(self) -> None:
+        import webbrowser
+        from i18n import resolve_lang
+        from updater import GITHUB_RELEASES_PAGE, get_install_dir, is_trusted_download_url
+
+        lang = resolve_lang(self.cfg)
+        en = lang == "en"
+        info = self._latest_update_info or {}
+        if self._update_dl_worker is not None and self._update_dl_worker.isRunning():
+            return
+
+        if not info.get("can_auto_install"):
+            target = str(info.get("download_url") or info.get("release_url") or GITHUB_RELEASES_PAGE).strip()
+            if not is_trusted_download_url(target):
+                target = GITHUB_RELEASES_PAGE
+            try:
+                webbrowser.open(target)
+            except Exception:
+                pass
+            msg = (
+                "Opened GitHub Releases page (source/non-Windows builds update manually)."
+                if en else
+                "已打开 GitHub 发布页（源码运行或非 Windows 打包版请手动覆盖更新）。"
+            )
+            self._run_js("onUpdateInstallResult", {"ok": True, "restarting": False, "message": msg})
+            return
+
+        dl_url = str(info.get("download_url") or "").strip()
+        asset_name = str(info.get("asset_name") or "QuickAsk-Windows-x64.zip").strip()
+        proxy_url = str(((self.cfg.get("agy") or {}).get("proxy") or "")).strip()
+        install_dir = get_install_dir()
+
+        worker = _UpdateDownloadWorker(
+            download_url=dl_url,
+            asset_name=asset_name,
+            proxy_url=proxy_url,
+            install_dir=install_dir,
+            lang=lang,
+            parent=self,
+        )
+        self._update_dl_worker = worker
+        worker.progress.connect(lambda pct, dl, total: self._run_js("onUpdateProgress", {
+            "percent": pct,
+            "downloaded": dl,
+            "total": total,
+        }))
+
+        def _on_finished(res: Dict[str, Any]) -> None:
+            self._update_dl_worker = None
+            worker.deleteLater()
+            if self._closing:
+                return
+            self._run_js("onUpdateInstallResult", res)
+            if res.get("ok") and res.get("restarting"):
+                QTimer.singleShot(450, self.update_restart_requested.emit)
+
+        worker.finished_result.connect(_on_finished)
+        worker.start()
+
     def show_workspace_menu(self, anchor: QPoint) -> None:
         from agent_tools import recent_workspace_dirs
         from i18n import resolve_lang, t
@@ -1188,11 +1367,14 @@ class QuickAskPopup(QWidget):
         from i18n import resolve_lang
         from platform_utils import is_auto_start_enabled, is_keyring_available
         from providers import (
+            BUILTIN_PERSONAS,
             extract_appearance_settings,
+            extract_assistant_settings,
             extract_context_settings,
             find_unreadable_keyring_providers,
             resolve_available_models,
         )
+        from updater import APP_VERSION, is_frozen_app
 
         self._web_ready = True
         lang = resolve_lang(self.cfg)
@@ -1205,10 +1387,14 @@ class QuickAskPopup(QWidget):
         )
         ctx_cfg = extract_context_settings(self.cfg)
         app_cfg = extract_appearance_settings(self.cfg)
+        asst_cfg = extract_assistant_settings(self.cfg)
         hotkeys = self.cfg.get("hotkeys") or {}
         capture_cfg = self.cfg.get("capture") or {}
         agent_cfg = self.cfg.get("agent") or {}
         init_payload = {
+            "app_version": APP_VERSION,
+            "is_frozen": is_frozen_app(),
+            "personas": list(BUILTIN_PERSONAS),
             "models": models,
             "default_model": default_model,
             "theme": self.cfg["ui"].get("theme", "dark"),
@@ -1224,6 +1410,7 @@ class QuickAskPopup(QWidget):
             "hotkey_conflicts": self._hotkey_conflicts,
             "settings": {
                 "system_prompt": self.cfg.get("system_prompt", ""),
+                "assistant": asst_cfg,
                 "history_turns": ctx_cfg["history_turns"],
                 "memory_enabled": (self.cfg.get("context") or {}).get("memory_enabled") is True,
                 "max_tokens": ctx_cfg["max_tokens"],
@@ -1242,6 +1429,8 @@ class QuickAskPopup(QWidget):
                 "accent_color": app_cfg["accent_color"],
                 "text_contrast": app_cfg["text_contrast"],
                 "ocean_bg": app_cfg["ocean_bg"],
+                "bg_scene": app_cfg["bg_scene"],
+                "bg_params": app_cfg["bg_params"],
                 "density": app_cfg["density"],
                 "shark_count": app_cfg["shark_count"],
                 "fish_count": app_cfg["fish_count"],
@@ -1249,6 +1438,8 @@ class QuickAskPopup(QWidget):
             },
         }
         self._run_js("initConfig", init_payload)
+        if self._latest_update_info is not None:
+            self._run_js("onUpdateStatus", self._latest_update_info)
         # 冷启动零阻塞：先渲染首屏，再后台异步探测真实网络状态并静默更新
         self.check_network_async(show_toast=False)
         if self._pending_opens:
@@ -1430,6 +1621,9 @@ class QuickAskPopup(QWidget):
 
     def emit_tool_undo_result(self, res: Dict[str, Any]) -> None:
         self._run_js("onToolUndoResult", res)
+
+    def emit_question_request(self, req: Dict[str, Any]) -> None:
+        self._run_js("onQuestionRequested", req)
 
     def append_error(self, error_text: str) -> None:
         self._run_js("appendError", error_text)

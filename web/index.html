@@ -67,6 +67,7 @@
             <circle cx="12" cy="12" r="3"/>
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
           </svg>
+          <span class="update-dot" id="settingsUpdateDot" aria-hidden="true"></span>
         </button>
         <button class="icon-btn top-left-sub" id="btnHistory" type="button" aria-label="历史对话" data-active="false" data-tip="历史对话" data-tip-pos="bottom" data-tip-align="left">
           <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -335,9 +336,28 @@
               </div>
             </div>
 
+            <div class="settings-row-card">
+              <div class="settings-row-meta">
+                <span class="settings-row-title" id="identityTitle" data-i18n="qa_identity_title">QuickAsk 助手身份</span>
+                <span class="settings-row-sub" data-i18n="qa_identity_sub">让模型知晓 QuickAsk 身份及划词、截屏与文件能力</span>
+              </div>
+              <button class="qa-switch" id="btnQaIdentity" type="button" role="switch" aria-labelledby="identityTitle" aria-checked="true" data-checked="true">
+                <span class="qa-switch-thumb" aria-hidden="true"></span>
+              </button>
+            </div>
+
             <div class="settings-field">
-              <div class="settings-label-row"><span data-i18n="sys_prompt_label">全局规则（System Prompt）</span></div>
-              <textarea class="settings-textarea" id="inpSysPrompt" placeholder="例如：回答极度精炼、直奔结论、使用简体中文…"></textarea>
+              <div class="settings-label-row">
+                <span data-i18n="persona_section_label">助手角色与行为规则</span>
+                <button class="hotkey-reset" id="btnResetPersona" type="button" data-i18n="persona_reset" style="display:none;">恢复默认</button>
+              </div>
+              <div class="preset-pills persona-pills" id="personaPills">
+                <button class="preset-pill active" type="button" data-persona="default">QuickAsk 助手</button>
+                <button class="preset-pill" type="button" data-persona="coder">编程搭档</button>
+                <button class="preset-pill" type="button" data-persona="translator">精准翻译</button>
+                <button class="preset-pill" type="button" data-persona="writer">写作润色</button>
+              </div>
+              <textarea class="settings-textarea" id="inpSysPrompt" placeholder="可直接微调当前角色的回复习惯与约束，留空则不附加角色规则…"></textarea>
             </div>
 
             <div class="settings-field">
@@ -373,6 +393,40 @@
                 <input class="settings-input settings-num-input" id="inpRetentionDays" type="number" min="0" max="365" step="1" value="7" />
               </div>
               <div class="field-error-msg" id="formErrorMsg"></div>
+            </div>
+
+            <div class="update-card" id="updateCard">
+              <div class="update-card-head">
+                <div class="settings-row-meta">
+                  <div class="update-title-row">
+                    <span class="settings-row-title" data-i18n="update_title">版本与自动更新</span>
+                    <span class="update-ver-pill" id="valAppVersion">v1.2.0</span>
+                  </div>
+                  <span class="settings-row-sub" id="valUpdateStatus" data-i18n="update_idle_sub">启动时自动检查 GitHub 新版本（每 6 小时一次）</span>
+                </div>
+                <button class="settings-ghost-btn update-check-btn" id="btnCheckUpdate" type="button" data-state="idle">
+                  <svg class="qa-test-spin" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+                    <path d="M12 3a9 9 0 1 1-9 9"/>
+                  </svg>
+                  <span id="updateCheckBtnText" data-i18n="update_check_btn">检查更新</span>
+                </button>
+              </div>
+              <div class="update-detail" id="updateDetailBox">
+                <div class="update-notes" id="updateNotes"></div>
+                <div class="update-progress-wrap" id="updateProgressWrap">
+                  <div class="update-progress-track">
+                    <div class="update-progress-fill" id="updateProgressFill"></div>
+                  </div>
+                  <span class="update-progress-text" id="updateProgressText">0%</span>
+                </div>
+                <div class="update-actions">
+                  <span class="update-err-msg" id="updateErrorMsg"></span>
+                  <div class="update-action-btns">
+                    <button class="settings-ghost-btn" id="btnOpenRelease" type="button" data-i18n="update_release_btn">查看发布页</button>
+                    <button class="settings-ghost-btn qa-primary-btn" id="btnInstallUpdate" type="button" data-i18n="update_install_btn">一键更新并重启</button>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -471,12 +525,20 @@
 
             <div class="settings-row-card">
               <div class="settings-row-meta">
-                <span class="settings-row-title" data-i18n="app_ocean_title">动态深海背景</span>
+                <span class="settings-row-title" data-i18n="app_ocean_title">互动动态背景</span>
                 <span class="settings-row-sub" data-i18n="app_ocean_sub">关闭后切换为静谧纯玻璃背景，更省电</span>
               </div>
               <button class="qa-switch" id="btnOceanBg" type="button" role="switch" aria-checked="true" data-checked="true">
                 <span class="qa-switch-thumb" aria-hidden="true"></span>
               </button>
+            </div>
+
+            <div class="settings-row-card settings-row-stack" id="bgSceneSettingsRow">
+              <div class="settings-row-meta">
+                <span class="settings-row-title" data-i18n="app_bg_scene_title">背景板主题</span>
+                <span class="settings-row-sub" data-i18n="app_bg_scene_sub">高互动动态画布，也可在左下角随时切换调参</span>
+              </div>
+              <div class="settings-bg-scenes" id="bgSceneSettingList"></div>
             </div>
 
             <div class="settings-field">
@@ -564,11 +626,11 @@
                 </div>
               </div>
               <div class="settings-mini-field" id="qaKeyWrap">
-                <div class="settings-label-row">
-                  <span data-i18n="qa_key_label">API Key（或 env:OPENAI_API_KEY）</span>
+                <div class="settings-label-row qa-key-label-row">
+                  <span data-i18n="qa_key_label">API Key（自动识别主流厂商，或填 env:变量名）</span>
                   <span class="qa-detected-tag" id="qaDetectedTag"></span>
                 </div>
-                <input class="settings-input" id="inpQaApiKey" type="password" placeholder="粘贴任意 API Key，自动识别服务商…" />
+                <input class="settings-input" id="inpQaApiKey" type="password" placeholder="sk-... 或 env:OPENAI_API_KEY" />
               </div>
               <div class="qa-fetched-box" id="qaFetchedBox">
                 <div class="qa-fetched-head" id="qaFetchedStatus"></div>
@@ -614,27 +676,31 @@
     </div>
 
     <div class="toast" id="toast"></div>
-    <!-- 左下角克制隐形小鱼彩蛋按钮与超迷你鱼群控制浮层 -->
+    <!-- 左下角克制隐形互动背景板切换与调参浮层 -->
     <div class="ocean-dock" id="oceanDock">
-      <div class="ocean-popover" id="oceanPopover" role="dialog" aria-label="Ocean creatures">
-        <div class="ocean-pop-row">
-          <span class="ocean-pop-label" id="lblOceanSharks">鲨鱼</span>
-          <div class="ocean-stepper">
-            <button class="ocean-step-btn" id="btnSharkMinus" type="button" aria-label="Decrease sharks">−</button>
-            <span class="ocean-pop-num" id="valSharkCount">2</span>
-            <button class="ocean-step-btn" id="btnSharkPlus" type="button" aria-label="Increase sharks">+</button>
+      <div class="ocean-popover" id="oceanPopover" role="dialog" aria-label="Interactive backdrop">
+        <div class="bg-scene-tabs" id="bgSceneDockTabs"></div>
+        <div class="bg-scene-controls" id="bgOceanControls">
+          <div class="ocean-pop-row">
+            <span class="ocean-pop-label" id="lblOceanSharks">鲨鱼</span>
+            <div class="ocean-stepper">
+              <button class="ocean-step-btn" id="btnSharkMinus" type="button" aria-label="Decrease sharks">−</button>
+              <span class="ocean-pop-num" id="valSharkCount">2</span>
+              <button class="ocean-step-btn" id="btnSharkPlus" type="button" aria-label="Increase sharks">+</button>
+            </div>
+          </div>
+          <div class="ocean-pop-row ocean-pop-slider-row">
+            <div class="ocean-pop-head">
+              <span class="ocean-pop-label" id="lblOceanFish">小鱼群</span>
+              <span class="ocean-pop-num" id="valFishCount">36</span>
+            </div>
+            <input class="qa-range ocean-mini-range" id="inpFishCount" type="range" min="0" max="80" step="1" value="36" />
           </div>
         </div>
-        <div class="ocean-pop-row ocean-pop-slider-row">
-          <div class="ocean-pop-head">
-            <span class="ocean-pop-label" id="lblOceanFish">小鱼群</span>
-            <span class="ocean-pop-num" id="valFishCount">36</span>
-          </div>
-          <input class="qa-range ocean-mini-range" id="inpFishCount" type="range" min="0" max="80" step="1" value="36" />
-        </div>
+        <div class="bg-scene-controls" id="bgSceneCustomControls" style="display:none"></div>
       </div>
-      <button class="ocean-trigger" id="btnOceanDock" type="button" data-open="false" data-tip="鱼群数量" data-tip-align="left" aria-label="调节鱼群数量">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <button class="ocean-trigger" id="btnOceanDock" type="button" data-open="false" data-tip="互动背景" data-tip-align="left" aria-label="切换与调节互动背景">
+        <svg id="oceanDockIcon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M6.5 12c2.8-4 7.5-5.2 12.5-2.6.8.4.8 1.5 0 2-5 2.6-9.7 1.4-12.5-2.6z"/>
           <path d="M6.5 12L3 9.2v5.6L6.5 12z"/>
           <circle cx="15.8" cy="11.2" r="0.8" fill="currentColor" stroke="none"/>
@@ -647,6 +713,7 @@
 
 <script src="./liquid-glass.js"></script>
 <script src="./ocean.js"></script>
+<script src="./backgrounds.js"></script>
 <script src="./markdown.js"></script>
 <script src="./i18n.js"></script>
 <script src="./app.js"></script>

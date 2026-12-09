@@ -2528,6 +2528,388 @@ class TestQuickAskSuite(unittest.TestCase):
         self.assertEqual(qa_app.hotkey_spec_to_pynput("Cmd+F1"), "<cmd>+<f1>")
         self.assertEqual(qa_app.hotkey_spec_to_pynput("Ctrl+Option+9"), "<ctrl>+<alt>+9")
 
+    def test_multi_vendor_key_detection_and_sk_probe_privacy(self):
+        # 1. 全量专属前缀/格式识别（向后兼容 detect_provider_from_key + 元数据 detect_provider_profile_from_key）
+        self.assertEqual(providers.detect_provider_from_key("sk-svcacct-abc123456"), "openai")
+        self.assertEqual(providers.detect_provider_from_key("sk-admin-abc123456"), "openai")
+        self.assertEqual(providers.detect_provider_from_key("gsk_demo1234567890"), "custom")
+        self.assertEqual(providers.detect_provider_from_key("xai-demo1234567890"), "custom")
+        self.assertEqual(providers.detect_provider_from_key("pplx-demo1234567890"), "custom")
+        self.assertEqual(providers.detect_provider_from_key("csk-demo1234567890"), "custom")
+        self.assertEqual(providers.detect_provider_from_key("fw_demo1234567890"), "custom")
+        self.assertEqual(providers.detect_provider_from_key("0123456789abcdef0123456789abcdef.AbCdEf0123456789"), "custom")
+        self.assertEqual(providers.detect_provider_from_key("sk-ant-api03-demo"), "")
+        self.assertEqual(providers.detect_provider_from_key("sk-0123456789abcdef0123456789abcdef"), "")
+
+        ant = providers.detect_provider_profile_from_key("sk-ant-api03-demo")
+        self.assertIsNotNone(ant)
+        self.assertTrue(ant["unsupported"])
+        self.assertEqual(ant["vendor"], "anthropic")
+
+        groq_p = providers.detect_provider_profile_from_key("gsk_demo1234567890")
+        self.assertEqual(groq_p["vendor"], "groq")
+        self.assertEqual(groq_p["base_url"], "https://api.groq.com/openai/v1")
+
+        zhipu_p = providers.detect_provider_profile_from_key("0123456789abcdef0123456789abcdef.AbCdEf0123456789")
+        self.assertEqual(zhipu_p["vendor"], "zhipu")
+        self.assertEqual(zhipu_p["base_url"], "https://open.bigmodel.cn/api/paas/v4")
+
+        import urllib.error
+        from unittest.mock import patch
+
+        class _FakeResp:
+            def __init__(self, payload_dict):
+                self._raw = json.dumps(payload_dict).encode("utf-8")
+            def read(self):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def _make_router_opener(routes, call_log):
+            class _RouterOpener:
+                def open(self, req, timeout=12):
+                    url = req.full_url
+                    call_log.append(url)
+                    if url in routes:
+                        val = routes[url]
+                        if isinstance(val, Exception):
+                            raise val
+                        return _FakeResp(val)
+                    raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+            return _RouterOpener()
+
+        # 2. OpenAI 默认通道输入 DeepSeek 32 位 hex Key → 自动并发探测命中 DeepSeek
+        ds_key = "sk-0123456789abcdef0123456789abcdef"
+        calls_ds = []
+        opener_ds = _make_router_opener(
+            {
+                "https://api.deepseek.com/v1/models": {
+                    "data": [{"id": "deepseek-reasoner"}, {"id": "deepseek-chat"}]
+                }
+            },
+            calls_ds,
+        )
+        with patch.object(providers, "_build_url_opener", return_value=opener_ds):
+            res_ds = providers.test_and_fetch_provider_models(
+                {},
+                {"preset": "openai", "base_url": "https://api.openai.com/v1", "api_key": ds_key},
+                lang="zh",
+            )
+        self.assertTrue(res_ds["ok"])
+        self.assertEqual(res_ds["detected_preset"], "deepseek")
+        self.assertEqual(res_ds["detected_base_url"], "https://api.deepseek.com/v1")
+        self.assertEqual(res_ds["recommended_id"], "deepseek-chat")
+        self.assertIn("DeepSeek", res_ds["message"])
+
+        # 3. 阿里云百炼同为 32 位 hex Key → DeepSeek 401，DashScope 200，准确命中阿里云百炼（不误判 DeepSeek）
+        calls_ali = []
+        opener_ali = _make_router_opener(
+            {
+                "https://dashscope.aliyuncs.com/compatible-mode/v1/models": {
+                    "data": [{"id": "qwen-turbo"}, {"id": "qwen-plus"}, {"id": "qwen-max"}]
+                }
+            },
+            calls_ali,
+        )
+        with patch.object(providers, "_build_url_opener", return_value=opener_ali):
+            res_ali = providers.test_and_fetch_provider_models(
+                {},
+                {"preset": "openai", "base_url": "https://api.openai.com/v1", "api_key": ds_key},
+                lang="zh",
+            )
+        self.assertTrue(res_ali["ok"])
+        self.assertEqual(res_ali["detected_preset"], "custom")
+        self.assertEqual(res_ali["detected_vendor"], "dashscope")
+        self.assertEqual(res_ali["detected_base_url"], "https://dashscope.aliyuncs.com/compatible-mode/v1")
+        self.assertEqual(res_ali["recommended_id"], "qwen-plus")
+
+        # 4. Kimi 通用 48 位 sk- Key → OpenAI 主通道 401 后自动回退探测命中 Moonshot
+        kimi_key = "sk-" + "AbCdEfGh12345678" * 3
+        calls_kimi = []
+        opener_kimi = _make_router_opener(
+            {
+                "https://api.moonshot.cn/v1/models": {
+                    "data": [{"id": "moonshot-v1-32k"}, {"id": "kimi-k2"}]
+                }
+            },
+            calls_kimi,
+        )
+        with patch.object(providers, "_build_url_opener", return_value=opener_kimi):
+            res_kimi = providers.test_and_fetch_provider_models(
+                {},
+                {"preset": "openai", "base_url": "https://api.openai.com/v1", "api_key": kimi_key},
+                lang="zh",
+            )
+        self.assertTrue(res_kimi["ok"])
+        self.assertEqual(res_kimi["detected_preset"], "custom")
+        self.assertEqual(res_kimi["detected_vendor"], "moonshot")
+        self.assertEqual(res_kimi["detected_base_url"], "https://api.moonshot.cn/v1")
+        self.assertEqual(res_kimi["recommended_id"], "kimi-k2")
+
+        # 5. Groq gsk_ 专属前缀 → 在 OpenAI 预设下直接切到 Groq 官方端点，仅请求 1 次
+        calls_groq = []
+        opener_groq = _make_router_opener(
+            {
+                "https://api.groq.com/openai/v1/models": {
+                    "data": [{"id": "llama-3.1-8b-instant"}, {"id": "llama-3.3-70b-versatile"}]
+                }
+            },
+            calls_groq,
+        )
+        with patch.object(providers, "_build_url_opener", return_value=opener_groq):
+            res_groq = providers.test_and_fetch_provider_models(
+                {},
+                {"preset": "openai", "base_url": "https://api.openai.com/v1", "api_key": "gsk_demo1234567890"},
+                lang="zh",
+            )
+        self.assertTrue(res_groq["ok"])
+        self.assertEqual(res_groq["detected_preset"], "custom")
+        self.assertEqual(res_groq["detected_base_url"], "https://api.groq.com/openai/v1")
+        self.assertEqual(res_groq["recommended_id"], "llama-3.3-70b-versatile")
+        self.assertEqual(calls_groq, ["https://api.groq.com/openai/v1/models"])
+
+        # 6. Anthropic sk-ant- → 默认预设下直接阻断不发网络请求；Custom 自定义中转站地址下放行
+        calls_ant = []
+        opener_ant = _make_router_opener(
+            {"https://proxy.example.com/v1/models": {"data": [{"id": "claude-sonnet-4"}]}},
+            calls_ant,
+        )
+        with patch.object(providers, "_build_url_opener", return_value=opener_ant):
+            res_ant_block = providers.test_and_fetch_provider_models(
+                {},
+                {"preset": "openai", "base_url": "https://api.openai.com/v1", "api_key": "sk-ant-api03-demo"},
+                lang="zh",
+            )
+            self.assertFalse(res_ant_block["ok"])
+            self.assertEqual(calls_ant, [])
+            self.assertIn("Anthropic", res_ant_block["error"])
+
+            res_ant_proxy = providers.test_and_fetch_provider_models(
+                {},
+                {"preset": "custom", "base_url": "https://proxy.example.com/v1", "api_key": "sk-ant-api03-demo"},
+                lang="zh",
+            )
+            self.assertTrue(res_ant_proxy["ok"])
+            self.assertEqual(calls_ant, ["https://proxy.example.com/v1/models"])
+
+        # 7. 隐私边界：Custom 或手填第三方自定义 Base URL 测通失败时，绝不把 Key 外发给任何其他厂商
+        calls_priv = []
+        opener_priv = _make_router_opener({}, calls_priv)
+        with patch.object(providers, "_build_url_opener", return_value=opener_priv):
+            res_priv1 = providers.test_and_fetch_provider_models(
+                {},
+                {"preset": "custom", "base_url": "https://my-relay.example.com/v1", "api_key": ds_key},
+                lang="zh",
+            )
+            self.assertFalse(res_priv1["ok"])
+            self.assertEqual(calls_priv, ["https://my-relay.example.com/v1/models"])
+
+            calls_priv.clear()
+            res_priv2 = providers.test_and_fetch_provider_models(
+                {},
+                {"preset": "openai", "base_url": "https://my-relay.example.com/v1", "api_key": ds_key},
+                lang="zh",
+            )
+            self.assertFalse(res_priv2["ok"])
+            self.assertEqual(calls_priv, ["https://my-relay.example.com/v1/models"])
+
+        # 8. 扩展厂商友好命名 + 前端关键逻辑存在性
+        pname, plabel = providers._resolve_custom_provider_name(
+            {}, "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus", ds_key
+        )
+        self.assertTrue(pname.startswith("custom_"))
+        self.assertEqual(plabel, "DashScope (Qwen)")
+
+        web_dir = ui_popup.WEB_INDEX_PATH.parent
+        app_js = (web_dir / "app.js").read_text(encoding="utf-8")
+        for tok in ("detectKeyProfile", "hasUserCustomBaseUrl", "detected_base_url", "gsk_", "sk-ant-", "xai-"):
+            self.assertIn(tok, app_js)
+
+    def test_assistant_identity_and_persona_prompts(self):
+        # 1. 默认空配置自动带上 QuickAsk 桌面助手身份 + 默认角色提示词
+        default_zh = providers.compose_effective_system_prompt({}, lang="zh")
+        self.assertIn("QuickAsk", default_zh)
+        self.assertIn("划词", default_zh)
+        self.assertIn("结论先行", default_zh)
+
+        default_en = providers.compose_effective_system_prompt({}, lang="en")
+        self.assertIn("QuickAsk", default_en)
+        self.assertIn("concise", default_en.lower())
+
+        # 2. 切换内置角色（编程 / 翻译 / 写作）
+        coder_zh = providers.compose_effective_system_prompt(
+            {"assistant": {"identity_enabled": True, "persona": "coder", "custom_prompts": {}}},
+            lang="zh",
+        )
+        self.assertIn("QuickAsk", coder_zh)
+        self.assertIn("资深软件工程师", coder_zh)
+
+        trans_zh = providers.compose_effective_system_prompt(
+            {"assistant": {"identity_enabled": False, "persona": "translator", "custom_prompts": {}}},
+            lang="zh",
+        )
+        self.assertNotIn("常驻在用户的电脑桌面上", trans_zh)
+        self.assertIn("中英精准互译", trans_zh)
+
+        # 3. 用户自定义改写与显式留空（关闭身份 + 清空角色 = 纯裸模型）
+        custom_cfg = {
+            "assistant": {
+                "identity_enabled": True,
+                "persona": "writer",
+                "custom_prompts": {"writer": "只用鲁迅风格润色"},
+            }
+        }
+        writer_custom = providers.compose_effective_system_prompt(custom_cfg, lang="zh")
+        self.assertIn("QuickAsk", writer_custom)
+        self.assertIn("只用鲁迅风格润色", writer_custom)
+
+        raw_model_cfg = {
+            "assistant": {
+                "identity_enabled": False,
+                "persona": "default",
+                "custom_prompts": {"default": ""},
+            }
+        }
+        self.assertEqual(providers.compose_effective_system_prompt(raw_model_cfg, lang="zh"), "")
+
+        # 4. 老版本顶层 system_prompt 自动向后兼容不丢规则
+        legacy = providers.compose_effective_system_prompt({"system_prompt": "仅用三句话作答"}, lang="zh")
+        self.assertIn("QuickAsk", legacy)
+        self.assertIn("仅用三句话作答", legacy)
+
+        # 5. ModelStreamWorker 继承统一组合后的系统提示词，ConversationCompactWorker 仍保持摘要专用指令
+        worker = providers.ModelStreamWorker({}, {"prompt": "hi"})
+        self.assertIn("QuickAsk", worker._get_system_prompt())
+        compactor = providers.ConversationCompactWorker({}, "gpt-4o-mini", "user: hi", "", request_id=1)
+        self.assertNotIn("划词", compactor._get_system_prompt())
+
+    def test_updater_version_check_security_and_staging(self):
+        import shutil
+        import zipfile
+        from unittest.mock import patch
+        import updater
+
+        # 1. 语义化版本号解析与比较
+        self.assertTrue(updater.is_newer_version("v1.2.1", "1.2.0"))
+        self.assertTrue(updater.is_newer_version("1.10.0", "1.2.9"))
+        self.assertTrue(updater.is_newer_version("1.2.0", "1.2.0-beta.1"))
+        self.assertFalse(updater.is_newer_version("1.2.0", "1.2.0"))
+        self.assertFalse(updater.is_newer_version("v1.1.9", "1.2.0"))
+        self.assertFalse(updater.is_newer_version("invalid", "1.2.0"))
+
+        # 2. GitHub 官方下载域名白名单校验（含阻断 HTTP 与第三方域名）
+        self.assertTrue(updater.is_trusted_download_url("https://github.com/longgangda/QuickAsk/releases/download/v1.3.0/QuickAsk-Windows-x64.zip"))
+        self.assertTrue(updater.is_trusted_download_url("https://objects.githubusercontent.com/github-production-release-asset/123"))
+        self.assertFalse(updater.is_trusted_download_url("http://github.com/longgangda/QuickAsk/releases"))
+        self.assertFalse(updater.is_trusted_download_url("https://evil.example.com/QuickAsk-Windows-x64.zip"))
+
+        # 3. 各平台资产匹配
+        assets = [
+            {"name": "QuickAsk-Windows-x64.zip", "browser_download_url": "https://github.com/longgangda/QuickAsk/releases/download/v1.3.0/QuickAsk-Windows-x64.zip", "size": 1024},
+            {"name": "QuickAsk-macOS-arm64.zip", "browser_download_url": "https://github.com/longgangda/QuickAsk/releases/download/v1.3.0/QuickAsk-macOS-arm64.zip", "size": 2048},
+            {"name": "QuickAsk-Linux-x64.tar.gz", "browser_download_url": "https://github.com/longgangda/QuickAsk/releases/download/v1.3.0/QuickAsk-Linux-x64.tar.gz", "size": 3072},
+        ]
+        self.assertEqual(updater.select_release_asset(assets, platform_name="win32")["name"], "QuickAsk-Windows-x64.zip")
+        self.assertEqual(updater.select_release_asset(assets, platform_name="darwin")["name"], "QuickAsk-macOS-arm64.zip")
+        self.assertEqual(updater.select_release_asset(assets, platform_name="linux")["name"], "QuickAsk-Linux-x64.tar.gz")
+
+        # 4. 6 小时冷却 + Mock GitHub Release API 检查
+        class _FakeResp:
+            def __init__(self, payload_bytes, headers=None):
+                self._buf = payload_bytes
+                self._pos = 0
+                self.headers = headers or {"Content-Length": str(len(payload_bytes))}
+            def read(self, n=-1):
+                if n is None or n < 0:
+                    chunk = self._buf[self._pos:]
+                    self._pos = len(self._buf)
+                    return chunk
+                chunk = self._buf[self._pos:self._pos + n]
+                self._pos += len(chunk)
+                return chunk
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class _FakeOpener:
+            def __init__(self, payload_bytes):
+                self._payload = payload_bytes
+            def open(self, req, timeout=12):
+                return _FakeResp(self._payload)
+
+        fake_release = json.dumps({
+            "tag_name": "v1.3.0",
+            "name": "QuickAsk v1.3.0",
+            "body": "- Auto update\n- Persona presets",
+            "html_url": "https://github.com/longgangda/QuickAsk/releases/tag/v1.3.0",
+            "assets": assets,
+        }).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp)
+            self.assertTrue(updater.should_auto_check_update(cfg_dir))
+            with patch.object(updater, "_build_update_opener", return_value=_FakeOpener(fake_release)), \
+                 patch.object(updater, "is_frozen_app", return_value=True):
+                res = updater.check_for_updates({}, cfg_dir, lang="zh", force=False, current_version="1.2.0")
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["skipped"])
+            self.assertTrue(res["has_update"])
+            self.assertEqual(res["latest_version"], "1.3.0")
+            self.assertEqual(res["asset_name"], "QuickAsk-Windows-x64.zip")
+            self.assertEqual(res["can_auto_install"], sys.platform == "win32")
+
+            # 刚检查完，非强制自动检查应命中 6 小时冷却跳过
+            self.assertFalse(updater.should_auto_check_update(cfg_dir))
+            res_skip = updater.check_for_updates({}, cfg_dir, lang="zh", force=False, current_version="1.2.0")
+            self.assertTrue(res_skip["skipped"])
+
+            # 5. 非白名单 URL 下载必须直接被拦截
+            with self.assertRaises(ValueError):
+                updater.download_and_stage_update("https://evil.example.com/pkg.zip")
+
+            # 6. 安全解压剥离外层 QuickAsk/ 目录 + Zip Slip 拦截
+            good_zip_path = cfg_dir / "good.zip"
+            with zipfile.ZipFile(good_zip_path, "w") as zf:
+                zf.writestr("QuickAsk/QuickAsk.exe", b"MZ-fake-exe")
+                zf.writestr("QuickAsk/web/index.html", "<html></html>")
+            good_bytes = good_zip_path.read_bytes()
+            progress_events = []
+            with patch.object(updater, "_build_update_opener", return_value=_FakeOpener(good_bytes)):
+                stage_dir, work_root = updater.download_and_stage_update(
+                    "https://github.com/longgangda/QuickAsk/releases/download/v1.3.0/QuickAsk-Windows-x64.zip",
+                    "QuickAsk-Windows-x64.zip",
+                    progress_cb=lambda pct, dl, total: progress_events.append(pct),
+                )
+            try:
+                self.assertTrue((stage_dir / "QuickAsk.exe").is_file())
+                self.assertTrue((stage_dir / "web" / "index.html").is_file())
+                self.assertIn(100, progress_events)
+            finally:
+                shutil.rmtree(work_root, ignore_errors=True)
+
+            bad_zip_path = cfg_dir / "evil.zip"
+            with zipfile.ZipFile(bad_zip_path, "w") as zf:
+                zf.writestr("../escape.txt", "pwn")
+            with self.assertRaises(ValueError):
+                updater._safe_extract_zip(bad_zip_path, cfg_dir / "out")
+
+            # 7. Windows 自替换脚本必须严格排除用户配置文件且不带 /MIR
+            ps1 = updater.build_windows_updater_script(
+                staging_dir=cfg_dir / "stage",
+                install_dir=cfg_dir / "app's dir",
+                exe_name="QuickAsk.exe",
+                current_pid=12345,
+                cleanup_dir=cfg_dir / "clean",
+            )
+            self.assertIn("config.json", ps1)
+            self.assertIn("memory.md", ps1)
+            self.assertIn("backups", ps1)
+            self.assertNotIn("/MIR", ps1)
+            self.assertIn("app''s dir", ps1)
+
 
 if __name__ == "__main__":
     unittest.main()

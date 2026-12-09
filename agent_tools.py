@@ -44,7 +44,9 @@ MAX_DIFF_LINES = 160
 
 L1_TOOLS = frozenset({"list_dir", "search_files", "read_file"})
 L2_TOOLS = frozenset({"write_file", "patch_file"})
-ALL_AGENT_TOOLS = L1_TOOLS | L2_TOOLS
+ASK_QUESTION_TOOL = "ask_question"
+INTERACTIVE_TOOLS = frozenset({ASK_QUESTION_TOOL})
+ALL_AGENT_TOOLS = L1_TOOLS | L2_TOOLS | INTERACTIVE_TOOLS
 MAX_RECENT_WORKSPACES = 5
 
 
@@ -907,8 +909,99 @@ _TOOL_DEFS: List[Dict[str, Any]] = [
 ]
 
 
-def get_openai_tools_schema() -> List[Dict[str, Any]]:
-    """导出 OpenAI Chat Completions 兼容工具定义（适用 OpenAI / DeepSeek / OpenRouter / Ollama）。"""
+_ASK_QUESTION_DEF: Dict[str, Any] = {
+    "name": ASK_QUESTION_TOOL,
+    "description": (
+        "Present one or more structured multiple-choice questions to the user in an inline interactive card "
+        "and wait for their selection before continuing. Use this only when there is a meaningful decision, "
+        "direction choice, or ambiguity to clarify — never for trivial yes/no or rhetorical questions."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "questions": {
+                "type": "array",
+                "description": "Ordered list of 1 to 5 concise questions to ask the user.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "question": {
+                            "type": "string",
+                            "description": "Clear, concise question text (without 'select all that apply').",
+                        },
+                        "options": {
+                            "type": "array",
+                            "description": (
+                                "2 to 6 unnumbered answer choices (do NOT include an 'Other' option; "
+                                "the UI adds numbering and a custom 'Other' input automatically). "
+                                "Put the recommended option first prefixed with '(Recommended) '."
+                            ),
+                            "items": {"type": "string"},
+                        },
+                        "is_multi_select": {
+                            "type": "boolean",
+                            "description": "Whether the user can pick multiple options. Defaults to false.",
+                        },
+                    },
+                    "required": ["question", "options"],
+                },
+            },
+        },
+        "required": ["questions"],
+    },
+}
+
+
+def normalize_ask_question_args(args: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """校验并规范化 ask_question 参数，剥离模型多余序号与自带 Other 项。"""
+    import re
+
+    raw_qs = args.get("questions") if isinstance(args, dict) else None
+    if not isinstance(raw_qs, list):
+        # 容错：部分小模型可能直接传单题顶层字段
+        if isinstance(args, dict) and isinstance(args.get("question"), str) and isinstance(args.get("options"), list):
+            raw_qs = [args]
+        else:
+            return []
+
+    prefix_re = re.compile(r"^(?:[A-Za-z]|[1-9]\d?)\s*[\.\)\-、:：]\s*")
+    other_re = re.compile(r"^(?:other(?:\s*\(.*\))?|其他(?:[（(].*[）)])?|自定义(?:输入)?)$", re.IGNORECASE)
+
+    normalized: List[Dict[str, Any]] = []
+    for item in raw_qs[:6]:
+        if not isinstance(item, dict):
+            continue
+        q_text = str(item.get("question") or "").strip()
+        raw_opts = item.get("options")
+        if not q_text or not isinstance(raw_opts, list):
+            continue
+        opts: List[str] = []
+        seen_lower: set[str] = set()
+        for raw_opt in raw_opts:
+            opt = str(raw_opt or "").strip()
+            if not opt:
+                continue
+            opt = prefix_re.sub("", opt).strip()
+            if not opt or other_re.match(opt):
+                continue
+            key = opt.lower()
+            if key in seen_lower:
+                continue
+            seen_lower.add(key)
+            opts.append(opt[:220])
+            if len(opts) >= 8:
+                break
+        if len(opts) < 2:
+            continue
+        normalized.append({
+            "question": q_text[:300],
+            "options": opts,
+            "is_multi_select": bool(item.get("is_multi_select", False)),
+        })
+    return normalized
+
+
+def _format_openai_tools(defs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [
         {
             "type": "function",
@@ -918,8 +1011,19 @@ def get_openai_tools_schema() -> List[Dict[str, Any]]:
                 "parameters": td["parameters"],
             },
         }
-        for td in _TOOL_DEFS
+        for td in defs
     ]
+
+
+def get_openai_tools_schema(*, include_ask_question: bool = True) -> List[Dict[str, Any]]:
+    """导出 OpenAI Chat Completions 兼容工具定义（适用 OpenAI / DeepSeek / OpenRouter / Ollama）。"""
+    defs = [*_TOOL_DEFS, _ASK_QUESTION_DEF] if include_ask_question else list(_TOOL_DEFS)
+    return _format_openai_tools(defs)
+
+
+def get_openai_choice_tools_schema() -> List[Dict[str, Any]]:
+    """仅导出 ask_question 工具，用于普通对话模式中的交互式选择题弹窗。"""
+    return _format_openai_tools([_ASK_QUESTION_DEF])
 
 
 def _to_gemini_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
@@ -938,22 +1042,70 @@ def _to_gemini_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
         out["description"] = schema["description"]
     if "properties" in schema and isinstance(schema["properties"], dict):
         out["properties"] = {k: _to_gemini_schema(v) for k, v in schema["properties"].items()}
+    if "items" in schema and isinstance(schema["items"], dict):
+        out["items"] = _to_gemini_schema(schema["items"])
     if "required" in schema and schema["required"]:
         out["required"] = list(schema["required"])
     return out
 
 
-def get_gemini_tools_schema() -> List[Dict[str, Any]]:
-    """导出 Google Gemini v1beta functionDeclarations 工具定义。"""
+def _format_gemini_tools(defs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     decls = [
         {
             "name": td["name"],
             "description": td["description"],
             "parameters": _to_gemini_schema(td["parameters"]),
         }
-        for td in _TOOL_DEFS
+        for td in defs
     ]
     return [{"functionDeclarations": decls}]
+
+
+def get_gemini_tools_schema(*, include_ask_question: bool = True) -> List[Dict[str, Any]]:
+    """导出 Google Gemini v1beta functionDeclarations 工具定义。"""
+    defs = [*_TOOL_DEFS, _ASK_QUESTION_DEF] if include_ask_question else list(_TOOL_DEFS)
+    return _format_gemini_tools(defs)
+
+
+def get_gemini_choice_tools_schema() -> List[Dict[str, Any]]:
+    """仅导出 Gemini 版 ask_question 工具，用于普通对话模式。"""
+    return _format_gemini_tools([_ASK_QUESTION_DEF])
+
+
+def build_chat_choice_instruction(lang: str = "zh") -> str:
+    """普通 API 对话的轻量选择弹窗提示：仅在有明确分支/需求澄清时调用 ask_question。"""
+    if lang == "en":
+        return (
+            "Interactive choice tool: You have the `ask_question` tool to present an inline multiple-choice card "
+            "when the user's request has meaningful ambiguity, multiple directions, or needs a preference pick. "
+            "Put the recommended choice first with `(Recommended) ` prefix, do not number options, and do not add an 'Other' option. "
+            "If the user's intent is already clear, answer directly without calling `ask_question`."
+        )
+    return (
+        "交互选择卡片能力：当你遇到需求存在明显歧义、需要用户确认方向/方案偏好或主动让你出选择题时，可调用 `ask_question` 工具弹出内联选择卡片等待用户选择。"
+        "选项不加编号、不写“其他”（界面自动提供），推荐项放第一条并以 `(Recommended) ` 开头。"
+        "如果用户意图已经明确，请直接回答，不要滥用选择卡片。"
+    )
+
+
+def build_cli_choice_instruction(lang: str = "zh") -> str:
+    """本地 CLI 通道（无工具回调）的轻量 qa-choice 协议说明，前端将渲染成同款内联选择卡片。"""
+    if lang == "en":
+        return (
+            "When you genuinely need the user to choose between options or clarify direction, append a single fenced JSON block "
+            "with language `qa-choice` at the end of your reply:\n"
+            "```qa-choice\n"
+            "{\"questions\":[{\"question\":\"...\",\"options\":[\"(Recommended) Option A\",\"Option B\"],\"is_multi_select\":false}]}\n"
+            "```\n"
+            "Rules: omit option numbers and 'Other' (UI adds both). Only emit this block when a choice is truly needed."
+        )
+    return (
+        "仅当确实需要用户做方向选择、偏好确认或用户要求出选择题时，可在回复末尾附带一个 `qa-choice` JSON 代码块，界面会自动渲染为可点击选择卡片：\n"
+        "```qa-choice\n"
+        "{\"questions\":[{\"question\":\"你想优先解决哪一项？\",\"options\":[\"(Recommended) 方案一\",\"方案二\"],\"is_multi_select\":false}]}\n"
+        "```\n"
+        "规则：选项不写序号、不写“其他”（界面自动补齐）；意图明确时直接回答，不要输出此代码块。"
+    )
 
 
 def build_agent_system_instruction(workspace_dir: str, lang: str = "zh") -> str:
@@ -965,7 +1117,8 @@ def build_agent_system_instruction(workspace_dir: str, lang: str = "zh") -> str:
             "1. Always inspect files (list_dir / search_files / read_file) before editing; never guess file contents.\n"
             "2. Prefer minimal targeted edits via patch_file over rewriting whole files with write_file.\n"
             "3. File edits require explicit user approval via an inline diff card. If the user denies a change, respect the decision and adjust or explain concisely.\n"
-            "4. Never attempt to access paths outside the workspace. Keep final answers concise and direct."
+            "4. When a task has meaningful design ambiguity or multiple valid directions, call `ask_question` to present an inline multiple-choice card (put recommended option first with `(Recommended) `, no numbers or 'Other').\n"
+            "5. Never attempt to access paths outside the workspace. Keep final answers concise and direct."
         )
     return (
         f"你当前处于 QuickAsk Agent 模式，可使用工具操作已授权工作区目录内的文件：{workspace_dir}\n"
@@ -973,5 +1126,6 @@ def build_agent_system_instruction(workspace_dir: str, lang: str = "zh") -> str:
         "1. 修改任何文件前先调用 list_dir / search_files / read_file 核实真实内容，绝不凭空臆测。\n"
         "2. 局部修改优先使用 patch_file；仅新建文件或大幅重写时使用 write_file。\n"
         "3. 所有写入都会以 Diff 审批卡交给用户确认；如果用户拒绝某次修改，请尊重决定并简洁说明或提出替代方案。\n"
-        "4. 严禁尝试访问工作区之外的路径。最终回答保持简洁清晰、直奔结论。"
+        "4. 当需求存在明显歧义、方案分支或需要用户拍板时，可调用 `ask_question` 弹出内联选择卡片（推荐项放第一条并加 `(Recommended) ` 前缀，不加编号和“其他”）。\n"
+        "5. 严禁尝试访问工作区之外的路径。最终回答保持简洁清晰、直奔结论。"
     )

@@ -2,7 +2,10 @@
 (() => {
   'use strict';
   const { SmoothOcean } = window.QuickAskOcean;
-  const { escapeHtml, highlightCode, formatInline, renderMarkdown, renderTextLines } = window.QuickAskMarkdown;
+  const BgMod = window.QuickAskBackgrounds || {};
+  const InteractiveBackgroundManager = BgMod.InteractiveBackgroundManager || SmoothOcean;
+  const BG_SCENE_CATALOG = Array.isArray(BgMod.SCENE_CATALOG) ? BgMod.SCENE_CATALOG : [];
+  const { escapeHtml, highlightCode, formatInline, renderMarkdown, renderTextLines, extractChoiceBlocks } = window.QuickAskMarkdown;
   const { I18N, SLASH_COMMANDS, QA_PRESETS, DEFAULT_GREETINGS, formatNetLabelForLang } = window.QuickAskI18N;
 
   // Chromium 83（QtWebEngine 5.15）兼容键盘焦点指示：Tab 键显露高定焦点环，鼠标点击零残影
@@ -51,7 +54,7 @@
   }
 
   const sharkCanvas = document.getElementById('sharkCanvas');
-  const ocean = new SmoothOcean(sharkCanvas, 'dark');
+  const ocean = new InteractiveBackgroundManager(sharkCanvas, 'dark');
 
   let bridge = null;
   const state = {
@@ -73,6 +76,45 @@
     historyTurns: 6,
     maxTokens: 0,
     systemPrompt: '',
+    appVersion: '1.2.0',
+    isFrozen: false,
+    personas: [
+      {
+        id: 'default',
+        label_zh: 'QuickAsk 助手',
+        label_en: 'QuickAsk',
+        prompt_zh: '回复简洁直接、结论先行；优先给出可直接执行的做法或清晰要点，不寒暄、不重复用户原话；不确定时直说边界，不编造事实。',
+        prompt_en: 'Be concise and direct: lead with the answer, provide actionable steps or clear bullet points, skip filler, and state uncertainty honestly without fabricating facts.',
+      },
+      {
+        id: 'coder',
+        label_zh: '编程搭档',
+        label_en: 'Coding',
+        prompt_zh: '你以资深软件工程师方式协作：优先定位根因并给出最小可运行修改，代码块注明语言，关键位置保留简明中文注释，主动提醒边界条件与潜在副作用。',
+        prompt_en: 'Respond like a pragmatic senior software engineer: diagnose the root cause first, provide minimal runnable fixes with fenced code blocks and brief comments, and flag edge cases or side effects.',
+      },
+      {
+        id: 'translator',
+        label_zh: '精准翻译',
+        label_en: 'Translator',
+        prompt_zh: '你是中英精准互译专家：若输入主要是外文则译为自然流畅的简体中文，若主要是中文则译为地道英文；保留专有名词、代码与 Markdown 结构，只输出译文与必要术语说明，不附多余寒暄。',
+        prompt_en: 'Translate accurately and naturally: Chinese to idiomatic English, non-Chinese to natural Simplified Chinese. Preserve technical terms, code, and Markdown formatting, returning only the translation plus brief glossary notes if needed.',
+      },
+      {
+        id: 'writer',
+        label_zh: '写作润色',
+        label_en: 'Writing',
+        prompt_zh: '你是中文与双语写作润色助手：在保持原意与核心事实的前提下优化表达逻辑、删去套话与冗余修饰，使行文自然有张力；如原文意图不清，先给推荐改写版再附一条简短说明。',
+        prompt_en: 'Polish and tighten writing while preserving original meaning and facts: improve flow and clarity, remove cliches and filler, and provide a clean ready-to-use revision first with a brief note if assumptions were made.',
+      },
+    ],
+    assistant: {
+      identity_enabled: true,
+      persona: 'default',
+      custom_prompts: {},
+    },
+    updateInfo: null,
+    updateDownloading: false,
     hotkeySmart: 'Alt+Q',
     hotkeyRegion: 'Alt+Shift+Q',
     recordingRole: '',
@@ -97,6 +139,13 @@
       accent_color: '#38BDF8',
       text_contrast: 'standard',
       ocean_bg: true,
+      bg_scene: 'ocean',
+      bg_params: {
+        matrix: { density: 52, wave: 68 },
+        gravity: { count: 64, link: 58 },
+        firefly: { count: 48, wind: 62 },
+        rain: { density: 52, wind: 10 },
+      },
       density: 'comfortable',
       shark_count: 2,
       fish_count: 36,
@@ -404,8 +453,315 @@
     row.appendChild(toolsEl);
     renderToolStepsInto(toolsEl, m.toolSteps || []);
     row.appendChild(aiEl);
+    const choicesEl = document.createElement('div');
+    choicesEl.className = 'msg-choices';
+    row.appendChild(choicesEl);
     updateAssistantNode(aiEl, m, idx, state.busy && idx === state.messages.length - 1);
     return row;
+  }
+
+  // ---- 对话内联选择弹窗卡片（仿 Antigravity：API 原生暂停回传 + CLI qa-choice 兜底） ----
+  function parseChoiceOptionMeta(rawOpt) {
+    const s = String(rawOpt || '').trim();
+    const m = s.match(/^(?:\(Recommended\)|\[Recommended\]|（推荐）|\(推荐\))\s*(.+)$/i);
+    if (m && m[1]) {
+      return { recommended: true, label: m[1].trim(), raw: s };
+    }
+    return { recommended: false, label: s, raw: s };
+  }
+
+  function createChoiceCardModel({ id, callId, mode, questions }) {
+    const qs = Array.isArray(questions) ? questions : [];
+    return {
+      id: id || ('choice_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6)),
+      call_id: callId || '',
+      mode: mode === 'cli' ? 'cli' : 'tool',
+      questions: qs,
+      activeIdx: 0,
+      status: 'pending',
+      drafts: qs.map(() => ({ selected: [], otherActive: false, custom: '' })),
+      answers: [],
+    };
+  }
+
+  function hasChoiceCardDraftValue(card, qIdx) {
+    const d = card && card.drafts && card.drafts[qIdx];
+    if (!d) return false;
+    return (Array.isArray(d.selected) && d.selected.length > 0) || (d.otherActive && String(d.custom || '').trim().length > 0);
+  }
+
+  function hasAnyChoiceCardSelection(card) {
+    if (!card || !Array.isArray(card.questions)) return false;
+    for (let i = 0; i < card.questions.length; i++) {
+      if (hasChoiceCardDraftValue(card, i)) return true;
+    }
+    return false;
+  }
+
+  function syncCliChoiceCards(msg, msgIdx, blocks) {
+    if (!Array.isArray(blocks) || !blocks.length) return;
+    if (!Array.isArray(msg.choiceCards)) msg.choiceCards = [];
+    for (let i = 0; i < blocks.length; i++) {
+      const blk = blocks[i];
+      const cid = `cli_${msgIdx}_${blk.index}`;
+      const existing = msg.choiceCards.find((c) => c && c.id === cid);
+      if (!existing) {
+        msg.choiceCards.push(createChoiceCardModel({
+          id: cid,
+          callId: '',
+          mode: 'cli',
+          questions: blk.questions,
+        }));
+      }
+    }
+  }
+
+  function renderChoiceCardsInto(container, cards, msgIdx, hasOpenChoice = false) {
+    if (!container) return;
+    const list = Array.isArray(cards) ? cards : [];
+    const en = state.lang === 'en';
+    if (!list.length && !hasOpenChoice) {
+      container.innerHTML = '';
+      return;
+    }
+    const htmlParts = list.map((card) => {
+      const status = card.status || 'pending';
+      const qs = Array.isArray(card.questions) ? card.questions : [];
+      if (!qs.length) return '';
+
+      if (status === 'submitted' || status === 'skipped') {
+        const ico = status === 'submitted'
+          ? '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg>'
+          : '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/></svg>';
+        let linesHtml = '';
+        if (status === 'skipped') {
+          linesHtml = `<div class="qa-choice-summary-line"><span class="qa-choice-summary-q">${en ? 'Skipped choice card' : '已跳过本次选择'}</span></div>`;
+        } else {
+          const ansList = Array.isArray(card.answers) ? card.answers : [];
+          linesHtml = ansList.map((a, idx) => {
+            const picked = [];
+            if (Array.isArray(a.selected)) {
+              picked.push(...a.selected.map((s) => parseChoiceOptionMeta(s).label));
+            }
+            if (a.custom) picked.push(a.custom);
+            const valTxt = picked.length ? picked.join(en ? ', ' : '、') : (en ? '(Unanswered)' : '（未作答）');
+            const qLabel = qs.length > 1 ? `Q${idx + 1}: ` : `${a.question || ''} `;
+            return `<div class="qa-choice-summary-line"><span class="qa-choice-summary-q">${escapeHtml(qLabel)}</span><span class="qa-choice-summary-a">${escapeHtml(valTxt)}</span></div>`;
+          }).join('');
+        }
+        return `
+          <div class="qa-choice-card" data-status="${escapeHtml(status)}" data-card-id="${escapeHtml(card.id)}" data-msg-idx="${msgIdx}">
+            <div class="qa-choice-summary">
+              <span class="qa-choice-summary-ico" aria-hidden="true">${ico}</span>
+              <div class="qa-choice-summary-body">${linesHtml}</div>
+            </div>
+          </div>`;
+      }
+
+      const activeIdx = Math.max(0, Math.min(qs.length - 1, Number(card.activeIdx || 0)));
+      card.activeIdx = activeIdx;
+      const curQ = qs[activeIdx];
+      const draft = (card.drafts && card.drafts[activeIdx]) || { selected: [], otherActive: false, custom: '' };
+      const isMulti = !!curQ.is_multi_select;
+      const isLastQ = activeIdx === qs.length - 1;
+
+      const pagerHtml = qs.length > 1
+        ? `<div class="qa-choice-pager">
+            <button class="qa-choice-page-btn" type="button" data-choice-action="prev" data-card-id="${escapeHtml(card.id)}" data-msg-idx="${msgIdx}" ${activeIdx <= 0 ? 'disabled' : ''} aria-label="${en ? 'Previous' : '上一题'}">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+            </button>
+            <span class="qa-choice-page-num">${activeIdx + 1} / ${qs.length}</span>
+            <button class="qa-choice-page-btn" type="button" data-choice-action="next" data-card-id="${escapeHtml(card.id)}" data-msg-idx="${msgIdx}" ${isLastQ ? 'disabled' : ''} aria-label="${en ? 'Next' : '下一题'}">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+            </button>
+          </div>`
+        : '';
+
+      const optsHtml = curQ.options.map((rawOpt, optIdx) => {
+        const meta = parseChoiceOptionMeta(rawOpt);
+        const isSel = Array.isArray(draft.selected) && draft.selected.includes(rawOpt);
+        const recHtml = meta.recommended
+          ? `<span class="qa-choice-rec">${en ? 'Recommended' : '推荐'}</span>`
+          : '';
+        const idxInner = isSel
+          ? '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg>'
+          : String(optIdx + 1);
+        return `
+          <button class="qa-choice-opt ${isSel ? 'selected' : ''}" type="button" data-choice-action="toggle-opt" data-card-id="${escapeHtml(card.id)}" data-msg-idx="${msgIdx}" data-opt-idx="${optIdx}">
+            <span class="qa-choice-idx" aria-hidden="true">${idxInner}</span>
+            <span class="qa-choice-opt-main">${recHtml}${escapeHtml(meta.label)}</span>
+          </button>`;
+      }).join('');
+
+      const otherIdxNum = curQ.options.length + 1;
+      const otherActive = !!draft.otherActive;
+      const otherIdxInner = otherActive
+        ? '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg>'
+        : String(otherIdxNum);
+      const otherInputHtml = otherActive
+        ? `<div class="qa-choice-other-input-box">
+            <input class="qa-choice-other-input" type="text" data-choice-other-input="true" data-card-id="${escapeHtml(card.id)}" data-msg-idx="${msgIdx}" value="${escapeHtml(draft.custom || '')}" placeholder="${en ? 'Type your own answer…' : '输入你的补充或自定义选项…'}" />
+          </div>`
+        : '';
+
+      const canSubmitNow = isLastQ ? hasAnyChoiceCardSelection(card) : true;
+      const primaryLabel = isLastQ
+        ? (en ? 'Submit' : '确认提交')
+        : (en ? 'Next' : '下一题');
+
+      return `
+        <div class="qa-choice-card" data-status="pending" data-card-id="${escapeHtml(card.id)}" data-msg-idx="${msgIdx}">
+          <div class="qa-choice-head">
+            <div class="qa-choice-head-left">
+              <span class="qa-choice-ico" aria-hidden="true">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4" width="18" height="16" rx="3"/>
+                  <path d="M8 9h8M8 13h5"/>
+                </svg>
+              </span>
+              <span class="qa-choice-title">${en ? 'Clarify Choice' : '请选择方向'}</span>
+              ${isMulti ? `<span class="qa-choice-mode-pill">${en ? 'Multi-select' : '可多选'}</span>` : ''}
+            </div>
+            ${pagerHtml}
+          </div>
+          <div class="qa-choice-body">
+            <div class="qa-choice-question">${escapeHtml(curQ.question)}</div>
+            <div class="qa-choice-list">
+              ${optsHtml}
+              <div class="qa-choice-other-wrap">
+                <button class="qa-choice-opt ${otherActive ? 'selected' : ''}" type="button" data-choice-action="toggle-other" data-card-id="${escapeHtml(card.id)}" data-msg-idx="${msgIdx}">
+                  <span class="qa-choice-idx" aria-hidden="true">${otherIdxInner}</span>
+                  <span class="qa-choice-opt-main">${en ? 'Other (custom input)' : '其他（自定义输入）'}</span>
+                </button>
+                ${otherInputHtml}
+              </div>
+            </div>
+          </div>
+          <div class="qa-choice-foot">
+            <span class="qa-choice-hint">${en ? '1-9 pick · Enter confirm · Esc skip' : '数字键快选 · Enter 确认 · Esc 跳过'}</span>
+            <div class="qa-choice-actions">
+              <button class="qa-choice-btn" type="button" data-choice-action="skip" data-card-id="${escapeHtml(card.id)}" data-msg-idx="${msgIdx}">${en ? 'Skip' : '跳过'}</button>
+              <button class="qa-choice-btn primary" type="button" data-choice-action="${isLastQ ? 'submit' : 'next'}" data-card-id="${escapeHtml(card.id)}" data-msg-idx="${msgIdx}" ${canSubmitNow ? '' : 'disabled'}>${primaryLabel}</button>
+            </div>
+          </div>
+        </div>`;
+    });
+
+    if (hasOpenChoice) {
+      htmlParts.push(`
+        <div class="qa-choice-skeleton">
+          <svg class="penumbra-arc" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3a9 9 0 1 1-9 9" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+          <span>${en ? 'Preparing interactive options…' : '正在整理选择项…'}</span>
+        </div>`);
+    }
+    container.innerHTML = htmlParts.join('');
+  }
+
+  function refreshChoiceCardsDomForIndex(msgIdx, focusOtherCardId = '') {
+    let row = elChat.querySelector(`.msg-row[data-msg-idx="${msgIdx}"]`);
+    const msg = state.messages[msgIdx];
+    if (!msg) return;
+    if (!row) {
+      renderChat();
+      row = elChat.querySelector(`.msg-row[data-msg-idx="${msgIdx}"]`);
+    }
+    if (!row) return;
+    let choicesEl = row.querySelector('.msg-choices');
+    if (!choicesEl) {
+      choicesEl = document.createElement('div');
+      choicesEl.className = 'msg-choices';
+      const actBar = row.querySelector('.msg-actions');
+      if (actBar) row.insertBefore(choicesEl, actBar);
+      else row.appendChild(choicesEl);
+    }
+    renderChoiceCardsInto(choicesEl, msg.choiceCards || [], msgIdx, !!msg._hasOpenChoice);
+    if (focusOtherCardId) {
+      const inp = choicesEl.querySelector(`.qa-choice-other-input[data-card-id="${CSS.escape(focusOtherCardId)}"]`);
+      if (inp) {
+        inp.focus();
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      }
+    }
+    scrollChatToBottom();
+  }
+
+  function findChoiceCardRef(cardId, hintMsgIdx) {
+    if (Number.isInteger(hintMsgIdx) && state.messages[hintMsgIdx]) {
+      const cards = state.messages[hintMsgIdx].choiceCards || [];
+      const found = cards.find((c) => c && c.id === cardId);
+      if (found) return { card: found, msgIdx: hintMsgIdx };
+    }
+    for (let i = state.messages.length - 1; i >= 0; i--) {
+      const cards = state.messages[i] && state.messages[i].choiceCards;
+      if (!Array.isArray(cards)) continue;
+      const found = cards.find((c) => c && c.id === cardId);
+      if (found) return { card: found, msgIdx: i };
+    }
+    return null;
+  }
+
+  function getActivePendingChoiceCard() {
+    for (let i = state.messages.length - 1; i >= 0; i--) {
+      const cards = state.messages[i] && state.messages[i].choiceCards;
+      if (!Array.isArray(cards)) continue;
+      for (let j = cards.length - 1; j >= 0; j--) {
+        if (cards[j] && cards[j].status === 'pending') {
+          return { card: cards[j], msgIdx: i };
+        }
+      }
+    }
+    return null;
+  }
+
+  function formatCliChoiceReply(answers, en) {
+    if (!Array.isArray(answers) || !answers.length) return '';
+    if (answers.length === 1) {
+      const a = answers[0];
+      const parts = [];
+      if (Array.isArray(a.selected)) {
+        parts.push(...a.selected.map((s) => parseChoiceOptionMeta(s).label));
+      }
+      if (a.custom) parts.push(a.custom);
+      const joined = parts.join(en ? ', ' : '、');
+      return en ? `I choose: ${joined}` : `我选择：${joined}`;
+    }
+    return answers.map((a, idx) => {
+      const parts = [];
+      if (Array.isArray(a.selected)) {
+        parts.push(...a.selected.map((s) => parseChoiceOptionMeta(s).label));
+      }
+      if (a.custom) parts.push(a.custom);
+      const joined = parts.join(en ? ', ' : '、') || (en ? '(Skipped)' : '（跳过）');
+      return `${idx + 1}. ${a.question} -> ${joined}`;
+    }).join('\n');
+  }
+
+  function finalizeChoiceCard(card, msgIdx, skipped) {
+    if (!card || card.status !== 'pending') return;
+    const en = state.lang === 'en';
+    const qs = Array.isArray(card.questions) ? card.questions : [];
+    const answers = qs.map((q, idx) => {
+      const d = (card.drafts && card.drafts[idx]) || { selected: [], otherActive: false, custom: '' };
+      return {
+        question: q.question,
+        selected: Array.isArray(d.selected) ? d.selected.slice() : [],
+        custom: d.otherActive ? String(d.custom || '').trim() : '',
+      };
+    });
+    card.answers = answers;
+    card.status = skipped ? 'skipped' : 'submitted';
+    refreshChoiceCardsDomForIndex(msgIdx);
+    persistCurrentSession();
+
+    if (card.mode === 'tool') {
+      if (bridge && bridge.submitQuestionAnswer && card.call_id) {
+        const payload = skipped ? { skipped: true } : { skipped: false, answers };
+        bridge.submitQuestionAnswer(card.call_id, JSON.stringify(payload));
+      }
+    } else if (!skipped && !state.busy) {
+      const replyText = formatCliChoiceReply(answers, en);
+      if (replyText) submitPrompt(replyText, false);
+    }
   }
 
   function renderDiffLinesHtml(diffText) {
@@ -677,6 +1033,17 @@
         ctxSummary: m.ctxSummary || '',
         isError: !!m.isError,
         thoughtSec: m.thoughtSec || '',
+        choiceCards: Array.isArray(m.choiceCards)
+          ? m.choiceCards
+            .filter((c) => c && (c.status === 'submitted' || c.status === 'skipped'))
+            .map((c) => ({
+              id: c.id,
+              mode: c.mode,
+              status: c.status,
+              questions: c.questions,
+              answers: c.answers || [],
+            }))
+          : [],
       })),
     };
   }
@@ -863,13 +1230,33 @@
   function updateAssistantNode(aiEl, m, idx, isStreaming) {
     const codeOut = [];
     state.codeBlocksByMsg[idx] = codeOut;
+    const extracted = typeof extractChoiceBlocks === 'function'
+      ? extractChoiceBlocks(m.text, isStreaming)
+      : { cleanText: m.text || '', blocks: [], hasOpenChoice: false };
+    m._hasOpenChoice = !!extracted.hasOpenChoice;
+    if (extracted.blocks.length) {
+      syncCliChoiceCards(m, idx, extracted.blocks);
+    }
     const hasPendingApproval = Array.isArray(m.toolSteps)
       && m.toolSteps.some((s) => s && s.kind === 'diff' && s.status === 'pending');
-    const showDot = isStreaming && !(hasPendingApproval && !m.text);
+    const hasPendingChoice = Array.isArray(m.choiceCards)
+      && m.choiceCards.some((c) => c && c.status === 'pending');
+    const showDot = isStreaming && !((hasPendingApproval || hasPendingChoice) && !extracted.cleanText);
     const dot = showDot ? '<span class="stream-dot" aria-hidden="true"></span>' : '';
-    aiEl.innerHTML = renderMarkdown(m.text, idx, codeOut, isStreaming) + dot;
+    aiEl.innerHTML = renderMarkdown(extracted.cleanText, idx, codeOut, isStreaming) + dot;
     const row = aiEl.parentElement;
     if (!row) return;
+    let choicesEl = row.querySelector('.msg-choices');
+    if (!choicesEl) {
+      choicesEl = document.createElement('div');
+      choicesEl.className = 'msg-choices';
+      aiEl.insertAdjacentElement('afterend', choicesEl);
+    }
+    // 若用户正在选择卡片的自定义输入框打字，避免流式重绘抢走光标焦点
+    const activeInputInChoices = document.activeElement && choicesEl.contains(document.activeElement);
+    if (!activeInputInChoices) {
+      renderChoiceCardsInto(choicesEl, m.choiceCards || [], idx, m._hasOpenChoice);
+    }
     let actBar = row.querySelector('.msg-actions');
     if (isStreaming || !m.text) {
       if (actBar) actBar.remove();
@@ -1577,13 +1964,75 @@
     }
     if (e.key === 'Escape') {
       e.preventDefault();
+      const pendingChoice = getActivePendingChoiceCard();
       if (elCmdMenu.classList.contains('open')) closeCmdMenu();
       else if (elOceanPopover && elOceanPopover.classList.contains('open')) closeOceanPopover();
       else if (state.historyOpen) closeHistoryDrawer();
       else if (elSettingsBackdrop.classList.contains('open')) closeSettings(true);
       else if (elModelMenu.classList.contains('open')) closeModelMenu();
+      else if (pendingChoice) finalizeChoiceCard(pendingChoice.card, pendingChoice.msgIdx, true);
       else if (state.busy) stopCurrentGeneration(true);
       else if (bridge) bridge.closePopup();
+      return;
+    }
+    // 当存在活跃的内联选择卡片且焦点不在文本输入框中时，支持数字键 1-9 快选与 Enter 确认
+    const ae = document.activeElement;
+    const inOtherChoiceInput = !!(ae && ae.classList && ae.classList.contains('qa-choice-other-input'));
+    const inTextEditor = !!(ae && (ae.tagName === 'TEXTAREA' || (ae.tagName === 'INPUT' && !inOtherChoiceInput)));
+    if (!inTextEditor && !elSettingsBackdrop.classList.contains('open') && !state.historyOpen) {
+      const pending = getActivePendingChoiceCard();
+      if (pending) {
+        const { card, msgIdx } = pending;
+        const qs = card.questions || [];
+        const curIdx = Math.max(0, Math.min(qs.length - 1, Number(card.activeIdx || 0)));
+        const curQ = qs[curIdx];
+        const draft = card.drafts && card.drafts[curIdx];
+        if (inOtherChoiceInput) {
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            if (curIdx < qs.length - 1) {
+              card.activeIdx = curIdx + 1;
+              refreshChoiceCardsDomForIndex(msgIdx);
+            } else if (hasAnyChoiceCardSelection(card)) {
+              finalizeChoiceCard(card, msgIdx, false);
+            }
+          }
+          return;
+        }
+        if (!e.ctrlKey && !e.metaKey && !e.altKey && /^[1-9]$/.test(e.key) && curQ && draft) {
+          const num = parseInt(e.key, 10);
+          if (num <= curQ.options.length) {
+            e.preventDefault();
+            const val = curQ.options[num - 1];
+            if (curQ.is_multi_select) {
+              const pos = draft.selected.indexOf(val);
+              if (pos >= 0) draft.selected.splice(pos, 1);
+              else draft.selected.push(val);
+            } else {
+              draft.selected = [val];
+              draft.otherActive = false;
+            }
+            refreshChoiceCardsDomForIndex(msgIdx);
+            return;
+          }
+          if (num === curQ.options.length + 1) {
+            e.preventDefault();
+            draft.otherActive = !draft.otherActive;
+            if (!curQ.is_multi_select && draft.otherActive) draft.selected = [];
+            refreshChoiceCardsDomForIndex(msgIdx, draft.otherActive ? card.id : '');
+            return;
+          }
+        }
+        if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+          e.preventDefault();
+          if (curIdx < qs.length - 1) {
+            card.activeIdx = curIdx + 1;
+            refreshChoiceCardsDomForIndex(msgIdx);
+          } else if (hasAnyChoiceCardSelection(card)) {
+            finalizeChoiceCard(card, msgIdx, false);
+          }
+        }
+      }
     }
   });
 
@@ -1616,7 +2065,78 @@
     });
   }
 
+  elChat.addEventListener('input', (e) => {
+    const inp = e.target.closest('.qa-choice-other-input');
+    if (!inp) return;
+    const cardId = inp.dataset.cardId || '';
+    const hintIdx = parseInt(inp.dataset.msgIdx, 10);
+    const ref = findChoiceCardRef(cardId, isNaN(hintIdx) ? -1 : hintIdx);
+    if (!ref || ref.card.status !== 'pending') return;
+    const { card } = ref;
+    const curIdx = Math.max(0, Math.min((card.questions || []).length - 1, Number(card.activeIdx || 0)));
+    const draft = card.drafts && card.drafts[curIdx];
+    if (!draft) return;
+    draft.custom = inp.value;
+    draft.otherActive = true;
+    const cardEl = inp.closest('.qa-choice-card');
+    if (cardEl) {
+      const submitBtn = cardEl.querySelector('.qa-choice-btn.primary[data-choice-action="submit"]');
+      if (submitBtn) submitBtn.disabled = !hasAnyChoiceCardSelection(card);
+    }
+  });
+
   elChat.addEventListener('click', (e) => {
+    const choiceEl = e.target.closest('[data-choice-action]');
+    if (choiceEl) {
+      const action = choiceEl.dataset.choiceAction;
+      const cardId = choiceEl.dataset.cardId || '';
+      const hintIdx = parseInt(choiceEl.dataset.msgIdx, 10);
+      const ref = findChoiceCardRef(cardId, isNaN(hintIdx) ? -1 : hintIdx);
+      if (!ref || ref.card.status !== 'pending') return;
+      const { card, msgIdx } = ref;
+      const qs = card.questions || [];
+      const curIdx = Math.max(0, Math.min(qs.length - 1, Number(card.activeIdx || 0)));
+      const curQ = qs[curIdx];
+      const draft = card.drafts && card.drafts[curIdx];
+      if (action === 'toggle-opt' && curQ && draft) {
+        const optIdx = parseInt(choiceEl.dataset.optIdx, 10);
+        const val = curQ.options[optIdx];
+        if (val !== undefined) {
+          if (curQ.is_multi_select) {
+            const pos = draft.selected.indexOf(val);
+            if (pos >= 0) draft.selected.splice(pos, 1);
+            else draft.selected.push(val);
+          } else {
+            draft.selected = [val];
+            draft.otherActive = false;
+          }
+          refreshChoiceCardsDomForIndex(msgIdx);
+        }
+      } else if (action === 'toggle-other' && curQ && draft) {
+        draft.otherActive = !draft.otherActive;
+        if (!curQ.is_multi_select && draft.otherActive) {
+          draft.selected = [];
+        }
+        refreshChoiceCardsDomForIndex(msgIdx, draft.otherActive ? card.id : '');
+      } else if (action === 'prev') {
+        if (curIdx > 0) {
+          card.activeIdx = curIdx - 1;
+          refreshChoiceCardsDomForIndex(msgIdx);
+        }
+      } else if (action === 'next') {
+        if (curIdx < qs.length - 1) {
+          card.activeIdx = curIdx + 1;
+          refreshChoiceCardsDomForIndex(msgIdx);
+        }
+      } else if (action === 'skip') {
+        finalizeChoiceCard(card, msgIdx, true);
+      } else if (action === 'submit') {
+        if (hasAnyChoiceCardSelection(card)) {
+          finalizeChoiceCard(card, msgIdx, false);
+        }
+      }
+      return;
+    }
     const toolBtn = e.target.closest('.tool-act-btn');
     if (toolBtn) {
       const action = toolBtn.dataset.toolAction;
@@ -1787,13 +2307,124 @@
     elBtnModel.dataset.open = open ? 'true' : 'false';
   });
   const elBtnOceanDock = document.getElementById('btnOceanDock');
+  const elOceanDockIcon = document.getElementById('oceanDockIcon');
   const elOceanPopover = document.getElementById('oceanPopover');
+  const elBgSceneDockTabs = document.getElementById('bgSceneDockTabs');
+  const elBgOceanControls = document.getElementById('bgOceanControls');
+  const elBgSceneCustomControls = document.getElementById('bgSceneCustomControls');
+  const elBgSceneSettingList = document.getElementById('bgSceneSettingList');
   const elBtnSharkMinus = document.getElementById('btnSharkMinus');
   const elBtnSharkPlus = document.getElementById('btnSharkPlus');
   const elValSharkCount = document.getElementById('valSharkCount');
   const elInpFishCount = document.getElementById('inpFishCount');
   const elValFishCount = document.getElementById('valFishCount');
   let oceanSaveTimer = 0;
+  let bgSceneSaveTimer = 0;
+
+  function cloneBgParams(raw) {
+    const base = {
+      matrix: { density: 52, wave: 68 },
+      gravity: { count: 64, link: 58 },
+      firefly: { count: 48, wind: 62 },
+      rain: { density: 52, wind: 10 },
+    };
+    const src = (raw && typeof raw === 'object') ? raw : {};
+    Object.keys(base).forEach((k) => {
+      if (src[k] && typeof src[k] === 'object') {
+        base[k] = Object.assign({}, base[k], src[k]);
+      }
+    });
+    return base;
+  }
+
+  function getAvailableBgScenes() {
+    if (ocean && typeof ocean.getAvailableScenes === 'function') {
+      return ocean.getAvailableScenes();
+    }
+    return BG_SCENE_CATALOG;
+  }
+
+  function renderBgSceneSelectors() {
+    const scenes = getAvailableBgScenes();
+    const en = state.lang === 'en';
+    const cur = state.appearance.bg_scene || 'ocean';
+    if (elBgSceneDockTabs) {
+      elBgSceneDockTabs.innerHTML = scenes.map((sc) => {
+        const active = sc.id === cur;
+        const lbl = en ? sc.labelEn : sc.labelZh;
+        return `<button class="bg-scene-tab ${active ? 'active' : ''}" type="button" data-bg-scene="${escapeHtml(sc.id)}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${sc.icon || ''}</svg><span>${escapeHtml(lbl)}</span></button>`;
+      }).join('');
+    }
+    if (elBgSceneSettingList) {
+      elBgSceneSettingList.innerHTML = scenes.map((sc) => {
+        const active = sc.id === cur;
+        const lbl = en ? sc.labelEn : sc.labelZh;
+        return `<button class="settings-bg-chip ${active ? 'active' : ''}" type="button" data-settings-bg-scene="${escapeHtml(sc.id)}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${sc.icon || ''}</svg><span>${escapeHtml(lbl)}</span></button>`;
+      }).join('');
+    }
+    const activeMeta = scenes.find((s) => s.id === cur) || scenes[0];
+    if (activeMeta && elOceanDockIcon && activeMeta.icon) {
+      elOceanDockIcon.innerHTML = activeMeta.icon;
+    }
+    if (elBtnOceanDock && activeMeta) {
+      elBtnOceanDock.dataset.tip = en ? `Backdrop: ${activeMeta.labelEn}` : `互动背景：${activeMeta.labelZh}`;
+    }
+    if (elBgOceanControls && elBgSceneCustomControls) {
+      if (cur === 'ocean' || !activeMeta) {
+        elBgOceanControls.style.display = '';
+        elBgSceneCustomControls.style.display = 'none';
+        elBgSceneCustomControls.innerHTML = '';
+      } else {
+        elBgOceanControls.style.display = 'none';
+        elBgSceneCustomControls.style.display = '';
+        const paramsObj = (state.appearance.bg_params && state.appearance.bg_params[cur]) || {};
+        elBgSceneCustomControls.innerHTML = (activeMeta.controls || []).map((ctrl) => {
+          const val = paramsObj[ctrl.key] !== undefined ? paramsObj[ctrl.key] : ctrl.min;
+          const lbl = en ? ctrl.labelEn : ctrl.labelZh;
+          return `
+            <div class="ocean-pop-row ocean-pop-slider-row">
+              <div class="ocean-pop-head">
+                <span class="ocean-pop-label">${escapeHtml(lbl)}</span>
+                <span class="ocean-pop-num" data-bg-param-val="${escapeHtml(ctrl.key)}">${escapeHtml(val)}</span>
+              </div>
+              <input class="qa-range ocean-mini-range" type="range" data-bg-param-scene="${escapeHtml(cur)}" data-bg-param-key="${escapeHtml(ctrl.key)}" min="${ctrl.min}" max="${ctrl.max}" step="1" value="${val}" />
+            </div>`;
+        }).join('');
+      }
+    }
+  }
+
+  function persistBackgroundSceneDebounced() {
+    if (!bridge || !bridge.setBackgroundScene) return;
+    clearTimeout(bgSceneSaveTimer);
+    bgSceneSaveTimer = setTimeout(() => {
+      bridge.setBackgroundScene(
+        state.appearance.bg_scene || 'ocean',
+        JSON.stringify(state.appearance.bg_params || {})
+      );
+    }, 180);
+  }
+
+  function syncBackgroundSceneUI(sceneId, bgParams, persist = false) {
+    const scenes = getAvailableBgScenes();
+    const rawId = String(sceneId || 'ocean').trim().toLowerCase();
+    const validId = scenes.some((s) => s.id === rawId) ? rawId : 'ocean';
+    const nextParams = cloneBgParams(bgParams || state.appearance.bg_params);
+    state.appearance.bg_scene = validId;
+    state.appearance.bg_params = nextParams;
+    if (state.savedSettings && persist) {
+      state.savedSettings.bg_scene = validId;
+      state.savedSettings.bg_params = cloneBgParams(nextParams);
+    }
+    if (ocean && typeof ocean.setSceneParams === 'function') {
+      Object.keys(nextParams).forEach((k) => ocean.setSceneParams(k, nextParams[k]));
+    }
+    if (ocean && typeof ocean.setScene === 'function') {
+      ocean.setScene(validId);
+    }
+    renderBgSceneSelectors();
+    if (persist) persistBackgroundSceneDebounced();
+  }
 
   function closeOceanPopover() {
     if (elOceanPopover) elOceanPopover.classList.remove('open');
@@ -1831,8 +2462,45 @@
     elBtnOceanDock.addEventListener('click', (e) => {
       e.stopPropagation();
       const open = elOceanPopover && !elOceanPopover.classList.contains('open');
+      if (open) renderBgSceneSelectors();
       if (elOceanPopover) elOceanPopover.classList.toggle('open', !!open);
       elBtnOceanDock.dataset.open = open ? 'true' : 'false';
+    });
+  }
+  if (elBgSceneDockTabs) {
+    elBgSceneDockTabs.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-bg-scene]');
+      if (!btn) return;
+      syncBackgroundSceneUI(btn.dataset.bgScene, state.appearance.bg_params, true);
+    });
+  }
+  if (elBgSceneCustomControls) {
+    elBgSceneCustomControls.addEventListener('input', (e) => {
+      const inp = e.target.closest('input[data-bg-param-key]');
+      if (!inp) return;
+      const sc = inp.dataset.bgParamScene || state.appearance.bg_scene || 'ocean';
+      const key = inp.dataset.bgParamKey;
+      const val = parseInt(inp.value, 10);
+      if (!key || isNaN(val)) return;
+      if (!state.appearance.bg_params) state.appearance.bg_params = cloneBgParams();
+      if (!state.appearance.bg_params[sc]) state.appearance.bg_params[sc] = {};
+      state.appearance.bg_params[sc][key] = val;
+      if (state.savedSettings) {
+        state.savedSettings.bg_params = cloneBgParams(state.appearance.bg_params);
+      }
+      const numEl = elBgSceneCustomControls.querySelector(`[data-bg-param-val="${CSS.escape(key)}"]`);
+      if (numEl) numEl.textContent = String(val);
+      if (ocean && typeof ocean.setSceneParams === 'function') {
+        ocean.setSceneParams(sc, { [key]: val });
+      }
+      persistBackgroundSceneDebounced();
+    });
+  }
+  if (elBgSceneSettingList) {
+    elBgSceneSettingList.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-settings-bg-scene]');
+      if (!btn) return;
+      applyAppearance({ bg_scene: btn.dataset.settingsBgScene });
     });
   }
   if (elBtnSharkMinus) {
@@ -2169,7 +2837,24 @@
 
   const elSettingsBackdrop = document.getElementById('settingsBackdrop');
   const elSettingsScroll = document.querySelector('.settings-scroll');
+  const elSettingsUpdateDot = document.getElementById('settingsUpdateDot');
+  const elBtnQaIdentity = document.getElementById('btnQaIdentity');
+  const elPersonaPills = document.getElementById('personaPills');
+  const elBtnResetPersona = document.getElementById('btnResetPersona');
   const elInpSysPrompt = document.getElementById('inpSysPrompt');
+  const elUpdateCard = document.getElementById('updateCard');
+  const elValAppVersion = document.getElementById('valAppVersion');
+  const elValUpdateStatus = document.getElementById('valUpdateStatus');
+  const elBtnCheckUpdate = document.getElementById('btnCheckUpdate');
+  const elUpdateCheckBtnText = document.getElementById('updateCheckBtnText');
+  const elUpdateDetailBox = document.getElementById('updateDetailBox');
+  const elUpdateNotes = document.getElementById('updateNotes');
+  const elUpdateProgressWrap = document.getElementById('updateProgressWrap');
+  const elUpdateProgressFill = document.getElementById('updateProgressFill');
+  const elUpdateProgressText = document.getElementById('updateProgressText');
+  const elUpdateErrorMsg = document.getElementById('updateErrorMsg');
+  const elBtnOpenRelease = document.getElementById('btnOpenRelease');
+  const elBtnInstallUpdate = document.getElementById('btnInstallUpdate');
   const elInpHistoryTurns = document.getElementById('inpHistoryTurns');
   const elBtnMemoryEnabled = document.getElementById('btnMemoryEnabled');
   const elInpMaxTokens = document.getElementById('inpMaxTokens');
@@ -2224,6 +2909,13 @@
     accent_color: '#38BDF8',
     text_contrast: 'standard',
     ocean_bg: true,
+    bg_scene: 'ocean',
+    bg_params: {
+      matrix: { density: 52, wave: 68 },
+      gravity: { count: 64, link: 58 },
+      firefly: { count: 48, wind: 62 },
+      rain: { density: 52, wind: 10 },
+    },
     density: 'comfortable',
     shark_count: 2,
     fish_count: 36,
@@ -2380,6 +3072,8 @@
     const contrast = (src.text_contrast === 'soft' || src.text_contrast === 'high') ? src.text_contrast : 'standard';
     const density = src.density === 'compact' ? 'compact' : 'comfortable';
     const oceanBg = src.ocean_bg !== false;
+    const bgScene = String(src.bg_scene || 'ocean').trim().toLowerCase();
+    const bgParams = cloneBgParams(src.bg_params);
     const sharkCount = Math.max(0, Math.min(5, Number.isFinite(Number(src.shark_count)) ? parseInt(src.shark_count, 10) : 2));
     const fishCount = Math.max(0, Math.min(80, Number.isFinite(Number(src.fish_count)) ? parseInt(src.fish_count, 10) : 36));
     const greetings = Array.isArray(src.greetings)
@@ -2392,6 +3086,8 @@
       accent_color: rgb.hex,
       text_contrast: contrast,
       ocean_bg: oceanBg,
+      bg_scene: bgScene,
+      bg_params: bgParams,
       density,
       shark_count: sharkCount,
       fish_count: fishCount,
@@ -2401,6 +3097,7 @@
       elInpGreetings.value = greetings.join('\n');
     }
     syncOceanCountsUI(sharkCount, fishCount, false);
+    syncBackgroundSceneUI(bgScene, bgParams, false);
 
     const root = document.documentElement;
     const isLight = root.dataset.theme === 'light';
@@ -2890,8 +3587,10 @@
       if (dict[k]) el.textContent = dict[k];
     });
     elInpSysPrompt.placeholder = code === 'en'
-      ? 'e.g., Be concise, direct, and answer in English…'
-      : '例如：回答极度精炼、直奔结论、使用简体中文…';
+      ? 'Customize rules for this persona, or leave empty for none…'
+      : '可直接微调当前角色的回复习惯与约束，留空则不附加角色规则…';
+    renderPersonaUI();
+    renderUpdateCard();
     const btnJson = document.getElementById('btnOpenJson');
     if (btnJson) btnJson.dataset.tip = code === 'en' ? 'Edit config.json' : '编辑 config.json';
     if (elBtnCheckNet) elBtnCheckNet.dataset.tip = code === 'en' ? 'Re-evaluate' : '重新评估';
@@ -2929,7 +3628,7 @@
     const elLblFish = document.getElementById('lblOceanFish');
     if (elLblSharks) elLblSharks.textContent = code === 'en' ? 'Sharks' : '鲨鱼';
     if (elLblFish) elLblFish.textContent = code === 'en' ? 'Fish' : '小鱼群';
-    if (elBtnOceanDock) elBtnOceanDock.dataset.tip = code === 'en' ? 'Fish & sharks' : '鱼群数量';
+    renderBgSceneSelectors();
     const elAccentHexBtn = document.getElementById('valAccentHex');
     if (elAccentHexBtn) elAccentHexBtn.title = code === 'en' ? 'Toggle color picker' : '展开调色板';
     const elAccentWrap = document.getElementById('accentCustomWrap');
@@ -3034,9 +3733,134 @@
     if (el) el.addEventListener('input', () => validateSettingsForm());
   });
 
+  function cloneAssistantSettings(src) {
+    const raw = (src && typeof src === 'object') ? src : {};
+    const custom = {};
+    if (raw.custom_prompts && typeof raw.custom_prompts === 'object') {
+      Object.keys(raw.custom_prompts).forEach((k) => {
+        if (typeof raw.custom_prompts[k] === 'string') {
+          custom[k] = raw.custom_prompts[k];
+        }
+      });
+    }
+    return {
+      identity_enabled: raw.identity_enabled !== false,
+      persona: String(raw.persona || 'default').toLowerCase(),
+      custom_prompts: custom,
+    };
+  }
+
+  function getPersonaMeta(personaId) {
+    const list = Array.isArray(state.personas) && state.personas.length ? state.personas : [];
+    return list.find((p) => p.id === personaId) || list[0] || {
+      id: 'default', label_zh: 'QuickAsk 助手', label_en: 'QuickAsk', prompt_zh: '', prompt_en: '',
+    };
+  }
+
+  function getBuiltinPersonaText(personaId) {
+    const meta = getPersonaMeta(personaId);
+    return state.lang === 'en' ? (meta.prompt_en || '') : (meta.prompt_zh || '');
+  }
+
+  function renderPersonaUI() {
+    const asst = state.assistant || { identity_enabled: true, persona: 'default', custom_prompts: {} };
+    const pid = asst.persona || 'default';
+    const en = state.lang === 'en';
+    if (elBtnQaIdentity) {
+      const checked = String(asst.identity_enabled !== false);
+      elBtnQaIdentity.dataset.checked = checked;
+      elBtnQaIdentity.setAttribute('aria-checked', checked);
+    }
+    if (elPersonaPills) {
+      elPersonaPills.querySelectorAll('.preset-pill').forEach((btn) => {
+        const id = btn.dataset.persona || 'default';
+        const meta = getPersonaMeta(id);
+        btn.textContent = en ? (meta.label_en || id) : (meta.label_zh || id);
+        btn.classList.toggle('active', id === pid);
+      });
+    }
+    const hasCustom = Object.prototype.hasOwnProperty.call(asst.custom_prompts || {}, pid);
+    const val = hasCustom ? asst.custom_prompts[pid] : getBuiltinPersonaText(pid);
+    if (elInpSysPrompt && elInpSysPrompt.value !== val) {
+      elInpSysPrompt.value = val;
+    }
+    if (elBtnResetPersona) {
+      elBtnResetPersona.style.display = hasCustom ? '' : 'none';
+    }
+  }
+
+  function setUpdateCheckState(st) {
+    if (!elBtnCheckUpdate) return;
+    elBtnCheckUpdate.dataset.state = st;
+    if (elUpdateCheckBtnText) {
+      const en = state.lang === 'en';
+      if (st === 'loading') elUpdateCheckBtnText.textContent = en ? 'Checking…' : '检查中…';
+      else elUpdateCheckBtnText.textContent = I18N[state.lang || 'zh'].update_check_btn;
+    }
+  }
+
+  function renderUpdateCard() {
+    const en = state.lang === 'en';
+    const ver = state.appVersion || '1.2.0';
+    if (elValAppVersion) elValAppVersion.textContent = `v${ver}`;
+    const info = state.updateInfo;
+    const hasUpdate = Boolean(info && info.ok && info.has_update);
+
+    if (elSettingsUpdateDot) {
+      elSettingsUpdateDot.classList.toggle('visible', hasUpdate);
+    }
+    if (elUpdateCard) {
+      elUpdateCard.classList.toggle('has-update', hasUpdate);
+    }
+    if (elUpdateDetailBox) {
+      elUpdateDetailBox.classList.toggle('visible', hasUpdate);
+    }
+    if (elValUpdateStatus) {
+      if (!info) {
+        elValUpdateStatus.textContent = I18N[state.lang || 'zh'].update_idle_sub;
+      } else if (!info.ok) {
+        elValUpdateStatus.textContent = info.error || (en ? 'Update check failed' : '检查更新失败');
+      } else if (hasUpdate) {
+        elValUpdateStatus.textContent = en
+          ? `New version v${info.latest_version} available`
+          : `发现新版本 v${info.latest_version}，可一键更新`;
+      } else {
+        elValUpdateStatus.textContent = en
+          ? `Up to date (v${ver})`
+          : `已是最新版本（v${ver}）`;
+      }
+    }
+    if (hasUpdate) {
+      if (elUpdateNotes) {
+        const notes = String(info.release_notes || '').trim();
+        elUpdateNotes.textContent = notes || (en ? `QuickAsk v${info.latest_version} is ready.` : `QuickAsk v${info.latest_version} 已发布，建议更新以获取最新修复与改进。`);
+      }
+      if (elBtnInstallUpdate) {
+        if (state.updateDownloading) {
+          elBtnInstallUpdate.disabled = true;
+          elBtnInstallUpdate.textContent = en ? 'Downloading…' : '下载更新中…';
+        } else {
+          elBtnInstallUpdate.disabled = false;
+          elBtnInstallUpdate.textContent = info.can_auto_install
+            ? (en ? 'Update & Restart' : '一键更新并重启')
+            : (en ? 'Download Update' : '前往下载新版');
+        }
+      }
+    }
+  }
+
   function applySettingsToForm(s, recordSnapshot = true) {
     if (!s) return;
     state.systemPrompt = s.system_prompt || '';
+    if (s.assistant && typeof s.assistant === 'object') {
+      state.assistant = cloneAssistantSettings(s.assistant);
+    } else {
+      state.assistant = {
+        identity_enabled: true,
+        persona: 'default',
+        custom_prompts: state.systemPrompt ? { default: state.systemPrompt } : {},
+      };
+    }
     state.historyTurns = Number.isFinite(Number(s.history_turns)) ? Number(s.history_turns) : 6;
     state.maxTokens = Number.isFinite(Number(s.max_tokens)) ? Number(s.max_tokens) : 0;
     state.retentionDays = Number.isFinite(Number(s.retention_days)) ? Number(s.retention_days) : 7;
@@ -3044,7 +3868,6 @@
     state.hotkeyRegion = s.hotkey_region || 'Alt+Shift+Q';
     state.hotkeyErrors = {};
 
-    elInpSysPrompt.value = state.systemPrompt;
     if (elInpHistoryTurns) elInpHistoryTurns.value = String(state.historyTurns);
     const memoryEnabled = String(s.memory_enabled === true);
     elBtnMemoryEnabled.dataset.checked = memoryEnabled;
@@ -3058,12 +3881,16 @@
     clearFormValidationUI();
 
     applyLang(s.lang || 'zh');
+    renderPersonaUI();
+    renderUpdateCard();
     applyAppearance({
       opacity: s.opacity,
       font_size: s.font_size,
       accent_color: s.accent_color,
       text_contrast: s.text_contrast,
       ocean_bg: s.ocean_bg,
+      bg_scene: s.bg_scene,
+      bg_params: s.bg_params,
       density: s.density,
       shark_count: s.shark_count,
       fish_count: s.fish_count,
@@ -3083,6 +3910,7 @@
     if (recordSnapshot) {
       state.savedSettings = {
         system_prompt: state.systemPrompt,
+        assistant: cloneAssistantSettings(state.assistant),
         history_turns: state.historyTurns,
         memory_enabled: s.memory_enabled === true,
         max_tokens: state.maxTokens,
@@ -3097,6 +3925,8 @@
         accent_color: state.appearance.accent_color,
         text_contrast: state.appearance.text_contrast,
         ocean_bg: state.appearance.ocean_bg,
+        bg_scene: state.appearance.bg_scene,
+        bg_params: cloneBgParams(state.appearance.bg_params),
         density: state.appearance.density,
         shark_count: state.appearance.shark_count,
         fish_count: state.appearance.fish_count,
@@ -3286,6 +4116,84 @@
   document.getElementById('btnOpenMemory').addEventListener('click', () => {
     if (bridge && bridge.openMemory) bridge.openMemory();
   });
+  if (elBtnQaIdentity) {
+    elBtnQaIdentity.addEventListener('click', () => {
+      const next = elBtnQaIdentity.dataset.checked !== 'true';
+      state.assistant.identity_enabled = next;
+      const val = String(next);
+      elBtnQaIdentity.dataset.checked = val;
+      elBtnQaIdentity.setAttribute('aria-checked', val);
+    });
+  }
+  if (elPersonaPills) {
+    elPersonaPills.addEventListener('click', (e) => {
+      const btn = e.target.closest('.preset-pill');
+      if (!btn) return;
+      const nextId = btn.dataset.persona || 'default';
+      if (nextId === state.assistant.persona) return;
+      state.assistant.persona = nextId;
+      renderPersonaUI();
+    });
+  }
+  if (elInpSysPrompt) {
+    elInpSysPrompt.addEventListener('input', () => {
+      const pid = (state.assistant && state.assistant.persona) || 'default';
+      const curText = elInpSysPrompt.value.trim();
+      const builtin = getBuiltinPersonaText(pid).trim();
+      if (!state.assistant.custom_prompts) state.assistant.custom_prompts = {};
+      if (curText === builtin) {
+        delete state.assistant.custom_prompts[pid];
+      } else {
+        state.assistant.custom_prompts[pid] = curText;
+      }
+      if (elBtnResetPersona) {
+        elBtnResetPersona.style.display = Object.prototype.hasOwnProperty.call(state.assistant.custom_prompts, pid) ? '' : 'none';
+      }
+    });
+  }
+  if (elBtnResetPersona) {
+    elBtnResetPersona.addEventListener('click', () => {
+      const pid = (state.assistant && state.assistant.persona) || 'default';
+      if (state.assistant && state.assistant.custom_prompts) {
+        delete state.assistant.custom_prompts[pid];
+      }
+      renderPersonaUI();
+    });
+  }
+  if (elBtnCheckUpdate) {
+    elBtnCheckUpdate.addEventListener('click', () => {
+      if (elUpdateErrorMsg) elUpdateErrorMsg.textContent = '';
+      setUpdateCheckState('loading');
+      if (bridge && bridge.checkForUpdates) {
+        bridge.checkForUpdates(true);
+      } else {
+        setTimeout(() => setUpdateCheckState('idle'), 300);
+      }
+    });
+  }
+  if (elBtnOpenRelease) {
+    elBtnOpenRelease.addEventListener('click', () => {
+      const url = (state.updateInfo && state.updateInfo.release_url) || '';
+      if (bridge && bridge.openReleasePage) bridge.openReleasePage(url);
+    });
+  }
+  if (elBtnInstallUpdate) {
+    elBtnInstallUpdate.addEventListener('click', () => {
+      if (state.updateDownloading) return;
+      if (elUpdateErrorMsg) elUpdateErrorMsg.textContent = '';
+      const canAuto = Boolean(state.updateInfo && state.updateInfo.can_auto_install);
+      if (canAuto) {
+        state.updateDownloading = true;
+        if (elUpdateProgressWrap) elUpdateProgressWrap.classList.add('visible');
+        if (elUpdateProgressFill) elUpdateProgressFill.style.width = '0%';
+        if (elUpdateProgressText) elUpdateProgressText.textContent = '0%';
+        renderUpdateCard();
+      }
+      if (bridge && bridge.installAppUpdate) {
+        bridge.installAppUpdate();
+      }
+    });
+  }
   document.getElementById('btnOpenJson').addEventListener('click', () => {
     if (bridge && bridge.openConfig) bridge.openConfig();
   });
@@ -3355,6 +4263,20 @@
     syncQuickAddPresetUI(resetValues);
   }
 
+  function setQaDetectedTag(text, mode = 'ok') {
+    if (!elQaDetectedTag) return;
+    const msg = String(text || '').trim();
+    elQaDetectedTag.textContent = msg;
+    elQaDetectedTag.title = msg;
+    elQaDetectedTag.classList.remove('visible', 'hint', 'warn');
+    if (msg) {
+      elQaDetectedTag.classList.add('visible');
+      if (mode === 'hint' || mode === 'warn') {
+        elQaDetectedTag.classList.add(mode);
+      }
+    }
+  }
+
   function syncQuickAddPresetUI(resetValues = false) {
     const p = QA_PRESETS[qaCurrentPreset] || QA_PRESETS.openai;
     if (elQaBaseUrlWrap) elQaBaseUrlWrap.style.display = p.showUrl ? 'flex' : 'none';
@@ -3365,47 +4287,191 @@
       if (elInpQaBaseUrl) elInpQaBaseUrl.value = p.url;
       if (elInpQaApiKey) elInpQaApiKey.value = '';
       if (elQaErrorMsg) elQaErrorMsg.textContent = '';
-      if (elQaDetectedTag) {
-        elQaDetectedTag.textContent = '';
-        elQaDetectedTag.classList.remove('visible');
-      }
+      setQaDetectedTag('');
       clearQaFetchedUI();
     }
   }
 
-  function detectKeyPreset(rawKey) {
+  const QA_KEY_PROFILES = [
+    {
+      vendor: 'gemini',
+      preset: 'gemini',
+      labelZh: 'Gemini',
+      labelEn: 'Gemini',
+      url: '',
+      model: 'gemini-3.5-flash-lite',
+      match: (k) => k.startsWith('AIza') || k.startsWith('AQ.'),
+    },
+    {
+      vendor: 'openrouter',
+      preset: 'openrouter',
+      labelZh: 'OpenRouter',
+      labelEn: 'OpenRouter',
+      url: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-4o-mini',
+      match: (k) => k.startsWith('sk-or-'),
+    },
+    {
+      vendor: 'anthropic',
+      preset: '',
+      labelZh: 'Anthropic (Claude)',
+      labelEn: 'Anthropic (Claude)',
+      url: '',
+      model: '',
+      unsupported: true,
+      match: (k) => k.startsWith('sk-ant-'),
+    },
+    {
+      vendor: 'openai',
+      preset: 'openai',
+      labelZh: 'OpenAI',
+      labelEn: 'OpenAI',
+      url: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+      match: (k) => k.startsWith('sk-proj-') || k.startsWith('sk-svcacct-') || k.startsWith('sk-admin-'),
+    },
+    {
+      vendor: 'groq',
+      preset: 'custom',
+      labelZh: 'Groq',
+      labelEn: 'Groq',
+      url: 'https://api.groq.com/openai/v1',
+      model: 'llama-3.3-70b-versatile',
+      match: (k) => k.startsWith('gsk_'),
+    },
+    {
+      vendor: 'xai',
+      preset: 'custom',
+      labelZh: 'xAI (Grok)',
+      labelEn: 'xAI (Grok)',
+      url: 'https://api.x.ai/v1',
+      model: 'grok-3-mini',
+      match: (k) => k.startsWith('xai-'),
+    },
+    {
+      vendor: 'perplexity',
+      preset: 'custom',
+      labelZh: 'Perplexity',
+      labelEn: 'Perplexity',
+      url: 'https://api.perplexity.ai',
+      model: 'sonar',
+      match: (k) => k.startsWith('pplx-'),
+    },
+    {
+      vendor: 'cerebras',
+      preset: 'custom',
+      labelZh: 'Cerebras',
+      labelEn: 'Cerebras',
+      url: 'https://api.cerebras.ai/v1',
+      model: 'llama-3.3-70b',
+      match: (k) => k.startsWith('csk-'),
+    },
+    {
+      vendor: 'fireworks',
+      preset: 'custom',
+      labelZh: 'Fireworks',
+      labelEn: 'Fireworks',
+      url: 'https://api.fireworks.ai/inference/v1',
+      model: 'accounts/fireworks/models/deepseek-v3',
+      match: (k) => k.startsWith('fw_'),
+    },
+    {
+      vendor: 'zhipu',
+      preset: 'custom',
+      labelZh: '智谱 GLM',
+      labelEn: 'Zhipu GLM',
+      url: 'https://open.bigmodel.cn/api/paas/v4',
+      model: 'glm-4-flash',
+      match: (k) => /^[0-9a-fA-F]{32}\.[A-Za-z0-9]{16}$/.test(k),
+    },
+  ];
+
+  const KNOWN_OFFICIAL_URLS = new Set([
+    'https://api.openai.com/v1',
+    'https://api.deepseek.com/v1',
+    'https://openrouter.ai/api/v1',
+    ...QA_KEY_PROFILES.map((p) => p.url).filter(Boolean),
+  ].map((u) => u.replace(/\/+$/, '').toLowerCase()));
+
+  function detectKeyProfile(rawKey) {
     const k = String(rawKey || '').trim();
-    if (!k || k.startsWith('env:') || k.startsWith('keyring:')) return '';
-    if (k.startsWith('AIza') || k.startsWith('AQ.')) return 'gemini';
-    if (k.startsWith('sk-or-')) return 'openrouter';
-    if (k.startsWith('sk-proj-')) return 'openai';
-    return '';
+    if (!k || k.startsWith('env:') || k.startsWith('keyring:')) return null;
+    for (const item of QA_KEY_PROFILES) {
+      if (item.match(k)) return item;
+    }
+    return null;
+  }
+
+  function hasUserCustomBaseUrl() {
+    if (qaCurrentPreset !== 'custom') return false;
+    const cur = (elInpQaBaseUrl ? elInpQaBaseUrl.value.trim() : '').replace(/\/+$/, '').toLowerCase();
+    return Boolean(cur && !KNOWN_OFFICIAL_URLS.has(cur));
   }
 
   if (elInpQaApiKey) {
     elInpQaApiKey.addEventListener('input', () => {
       const val = elInpQaApiKey.value.trim();
-      const detected = detectKeyPreset(val);
+      const profile = detectKeyProfile(val);
       const en = state.lang === 'en';
-      if (detected) {
-        const names = { gemini: 'Gemini', openrouter: 'OpenRouter', openai: 'OpenAI' };
-        if (qaCurrentPreset !== detected) {
+      if (profile && profile.unsupported) {
+        if (!hasUserCustomBaseUrl()) {
+          setQaDetectedTag(
+            en
+              ? 'Claude native API unsupported — use OpenRouter or Custom proxy'
+              : '暂不支持 Claude 原生接口，建议用 OpenRouter 或 Custom 中转',
+            'warn'
+          );
+        } else {
+          setQaDetectedTag('');
+        }
+        return;
+      }
+      if (profile) {
+        // 用户在 Custom 下手动填了自己的中转地址时，绝不覆盖用户配置
+        if (hasUserCustomBaseUrl()) {
+          setQaDetectedTag('');
+          return;
+        }
+        const label = en ? profile.labelEn : profile.labelZh;
+        const targetUrl = profile.url || '';
+        const curUrl = (elInpQaBaseUrl ? elInpQaBaseUrl.value.trim() : '').replace(/\/+$/, '').toLowerCase();
+        const needSwitch = qaCurrentPreset !== profile.preset || (targetUrl && curUrl !== targetUrl.toLowerCase());
+        if (needSwitch) {
           const prevKey = val;
-          selectQaPreset(detected, false);
-          const p = QA_PRESETS[detected];
-          if (elInpQaModel && p) elInpQaModel.value = p.model;
-          if (elInpQaBaseUrl && p) elInpQaBaseUrl.value = p.url;
+          selectQaPreset(profile.preset, false);
+          if (elInpQaModel && profile.model) elInpQaModel.value = profile.model;
+          if (elInpQaBaseUrl) elInpQaBaseUrl.value = targetUrl;
           elInpQaApiKey.value = prevKey;
           clearQaFetchedUI();
         }
-        if (elQaDetectedTag) {
-          elQaDetectedTag.textContent = en ? `Auto-detected: ${names[detected]}` : `已自动识别为 ${names[detected]}`;
-          elQaDetectedTag.classList.add('visible');
-        }
-      } else if (elQaDetectedTag) {
-        elQaDetectedTag.textContent = '';
-        elQaDetectedTag.classList.remove('visible');
+        setQaDetectedTag(en ? `Auto-detected: ${label}` : `已自动识别为 ${label}`, 'ok');
+        return;
       }
+      if (!val || val.startsWith('env:') || val.startsWith('keyring:')) {
+        setQaDetectedTag('');
+        return;
+      }
+      // 通用 sk- Key（DeepSeek / 阿里云百炼 / Kimi / 硅基流动 / OpenAI 旧版）无法仅靠前缀唯一区分
+      if (val.startsWith('sk-') && val.length >= 12 && (qaCurrentPreset === 'openai' || qaCurrentPreset === 'deepseek')) {
+        const isHex32 = /^sk-[0-9a-f]{32}$/.test(val);
+        if (isHex32 && qaCurrentPreset !== 'deepseek') {
+          setQaDetectedTag(
+            en
+              ? 'Matches DeepSeek / DashScope — click Test to detect'
+              : '常见于 DeepSeek / 阿里云百炼，点「测通」自动识别',
+            'hint'
+          );
+        } else {
+          setQaDetectedTag(
+            en
+              ? 'Generic sk- key — click Test to auto-detect provider'
+              : '通用 sk- Key，点「测通」自动识别主流厂商',
+            'hint'
+          );
+        }
+        return;
+      }
+      setQaDetectedTag('');
     });
   }
 
@@ -3490,6 +4556,7 @@
     if (bridge && bridge.saveSettings) {
       bridge.saveSettings(JSON.stringify({
         system_prompt: elInpSysPrompt.value.trim(),
+        assistant: cloneAssistantSettings(state.assistant),
         history_turns: isNaN(turns) ? 6 : turns,
         memory_enabled: elBtnMemoryEnabled.dataset.checked === 'true',
         max_tokens: isNaN(tokens) ? 0 : tokens,
@@ -3504,6 +4571,8 @@
         accent_color: state.appearance.accent_color,
         text_contrast: state.appearance.text_contrast,
         ocean_bg: state.appearance.ocean_bg,
+        bg_scene: state.appearance.bg_scene,
+        bg_params: cloneBgParams(state.appearance.bg_params),
         density: state.appearance.density,
         shark_count: state.appearance.shark_count,
         fish_count: state.appearance.fish_count,
@@ -3523,6 +4592,11 @@
 
   window.QuickAskUI = {
     initConfig(cfg) {
+      if (cfg.app_version) state.appVersion = String(cfg.app_version);
+      state.isFrozen = !!cfg.is_frozen;
+      if (Array.isArray(cfg.personas) && cfg.personas.length) {
+        state.personas = cfg.personas;
+      }
       state.models = cfg.models || [];
       state.currentModel = cfg.default_model || (state.models[0] && state.models[0].id) || '';
       state.keyringAvailable = !!cfg.keyring_available;
@@ -3555,6 +4629,50 @@
           ? `Hotkey conflict: ${cfg.hotkey_conflicts.join(', ')}`
           : `热键被占用：${cfg.hotkey_conflicts.join('、')}，请在设置中修改`);
       }
+      renderUpdateCard();
+    },
+    onUpdateStatus(res) {
+      setUpdateCheckState('idle');
+      if (!res) return;
+      state.updateInfo = res;
+      renderUpdateCard();
+      const en = state.lang === 'en';
+      if (res.manual) {
+        if (!res.ok) {
+          showToast(res.error || (en ? 'Update check failed' : '检查更新失败'));
+        } else if (res.has_update) {
+          showToast(en ? `New version v${res.latest_version} available` : `发现新版本 v${res.latest_version}`);
+        } else {
+          showToast(en ? `Already on the latest version (v${state.appVersion})` : `当前已是最新版本（v${state.appVersion}）`);
+        }
+      }
+    },
+    onUpdateProgress(p) {
+      if (!p) return;
+      const pct = Math.max(0, Math.min(100, Number(p.percent) || 0));
+      state.updateDownloading = true;
+      if (elUpdateProgressWrap) elUpdateProgressWrap.classList.add('visible');
+      if (elUpdateProgressFill) elUpdateProgressFill.style.width = `${pct}%`;
+      if (elUpdateProgressText) elUpdateProgressText.textContent = `${pct}%`;
+      renderUpdateCard();
+    },
+    onUpdateInstallResult(res) {
+      state.updateDownloading = false;
+      if (!res) {
+        renderUpdateCard();
+        return;
+      }
+      if (!res.ok) {
+        if (elUpdateProgressWrap) elUpdateProgressWrap.classList.remove('visible');
+        if (elUpdateErrorMsg) elUpdateErrorMsg.textContent = res.error || (state.lang === 'en' ? 'Update failed' : '更新失败');
+        renderUpdateCard();
+        return;
+      }
+      if (res.message) showToast(res.message);
+      if (!res.restarting) {
+        if (elUpdateProgressWrap) elUpdateProgressWrap.classList.remove('visible');
+      }
+      renderUpdateCard();
     },
     onDisplayMetricsChanged() {
       if (ocean) {
@@ -3628,10 +4746,7 @@
       }
       if (elQaErrorMsg) elQaErrorMsg.textContent = '';
       if (elInpQaApiKey) elInpQaApiKey.value = '';
-      if (elQaDetectedTag) {
-        elQaDetectedTag.textContent = '';
-        elQaDetectedTag.classList.remove('visible');
-      }
+      setQaDetectedTag('');
       clearQaFetchedUI();
       if (Array.isArray(res.models)) state.models = res.models;
       if (res.default_model) state.currentModel = res.default_model;
@@ -3652,10 +4767,25 @@
       }
       setQaTestBtnState('ok');
       if (elQaErrorMsg) elQaErrorMsg.textContent = '';
-      if (res.detected_preset && res.detected_preset !== qaCurrentPreset) {
+      const en = state.lang === 'en';
+      const targetPreset = res.detected_preset || qaCurrentPreset;
+      const targetUrl = typeof res.detected_base_url === 'string'
+        ? res.detected_base_url
+        : ((QA_PRESETS[targetPreset] && QA_PRESETS[targetPreset].url) || '');
+      const curUrl = elInpQaBaseUrl ? elInpQaBaseUrl.value.trim() : '';
+      const didSwitch = targetPreset !== qaCurrentPreset
+        || (targetUrl && targetUrl.replace(/\/+$/, '').toLowerCase() !== curUrl.replace(/\/+$/, '').toLowerCase());
+      if (didSwitch) {
         const keepKey = elInpQaApiKey ? elInpQaApiKey.value : '';
-        selectQaPreset(res.detected_preset, false);
+        selectQaPreset(targetPreset, false);
+        if (elInpQaBaseUrl) elInpQaBaseUrl.value = targetUrl;
         if (elInpQaApiKey) elInpQaApiKey.value = keepKey;
+      }
+      if (res.detected_label && (didSwitch || (elQaDetectedTag && elQaDetectedTag.classList.contains('hint')))) {
+        setQaDetectedTag(
+          en ? `Auto-detected: ${res.detected_label}` : `已自动识别为 ${res.detected_label}`,
+          'ok'
+        );
       }
       const list = Array.isArray(res.models) ? res.models : [];
       if (res.recommended_id && elInpQaModel) {
@@ -3973,6 +5103,22 @@
       }
       refreshToolStepsDomForIndex(msgIdx);
     },
+    onQuestionRequested(req) {
+      if (!req || !req.call_id || !Array.isArray(req.questions) || !req.questions.length) return;
+      const msgIdx = ensureActiveAssistantMessage();
+      const msg = state.messages[msgIdx];
+      const cards = msg.choiceCards || (msg.choiceCards = []);
+      let existing = cards.find((c) => c && c.call_id === req.call_id);
+      if (!existing) {
+        cards.push(createChoiceCardModel({
+          id: `tool_${req.call_id}`,
+          callId: req.call_id,
+          mode: 'tool',
+          questions: req.questions,
+        }));
+      }
+      refreshChoiceCardsDomForIndex(msgIdx);
+    },
     onToolUndoResult(res) {
       if (!res) return;
       if (!res.ok) {
@@ -4039,7 +5185,11 @@
       }
     },
     getOceanMetrics() {
-      return { time: ocean.time, frames: ocean.frameCount };
+      if (ocean && typeof ocean.getMetrics === 'function') return ocean.getMetrics();
+      return { scene: state.appearance.bg_scene || 'ocean', time: ocean.time, frames: ocean.frameCount };
+    },
+    setBackgroundScenePreview(sceneId, params) {
+      syncBackgroundSceneUI(sceneId, params || state.appearance.bg_params, false);
     }
   };
 

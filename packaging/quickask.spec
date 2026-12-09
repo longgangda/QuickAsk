@@ -35,6 +35,7 @@ hiddenimports = [
     "refboard_store",
     "pin_window",
     "refboard_window",
+    "updater",
 ]
 
 if IS_WIN:
@@ -121,7 +122,7 @@ if IS_MAC:
         info_plist={
             "CFBundleName": "QuickAsk",
             "CFBundleDisplayName": "QuickAsk",
-            "CFBundleShortVersionString": "1.1.0",
+            "CFBundleShortVersionString": "1.2.0",
             "NSHighResolutionCapable": True,
             "LSUIElement": True,
             "NSScreenCaptureUsageDescription": "QuickAsk needs Screen Recording permission to capture screen regions and pin screenshots.",

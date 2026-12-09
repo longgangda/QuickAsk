@@ -533,10 +533,13 @@ class QuickAskApp:
         self.popup.hotkey_recording_changed.connect(self._on_hotkey_recording_changed)
         self.popup.auto_start_changed.connect(self._on_auto_start_changed)
         self.popup.ocean_counts_changed.connect(self._on_ocean_counts_changed)
+        self.popup.bg_scene_changed.connect(self._on_bg_scene_changed)
         self.popup.agent_mode_changed.connect(self._on_agent_mode_changed)
         self.popup.workspace_dir_changed.connect(self._on_workspace_dir_changed)
         self.popup.tool_approval_decided.connect(self._on_tool_approval_decided)
         self.popup.tool_undo_requested.connect(self._on_tool_undo_requested)
+        self.popup.question_answered.connect(self._on_question_answered)
+        self.popup.update_restart_requested.connect(self._on_update_restart_requested)
         self.popup.set_hotkey_probe(self._probe_hotkey_for_ui)
         self.popup.set_topmost_ref_checker(self._has_visible_topmost_ref_window)
         app_icon = build_tray_icon()
@@ -551,6 +554,13 @@ class QuickAskApp:
         # 延迟 1.5s 静默清理过期历史截图（retention_days <= 0 则跳过）并校准过期开机自启命令
         QTimer.singleShot(1500, self._cleanup_old_screenshots)
         QTimer.singleShot(1800, self._sync_auto_start_registration)
+        # 延迟 4s 静默检查 GitHub Releases 新版本（内置 6 小时冷却，不打扰首屏启动）
+        QTimer.singleShot(4000, lambda: self.popup.check_updates_async(force=False))
+
+    def _on_update_restart_requested(self) -> None:
+        """更新脚本已分离启动：优雅释放系统热键、托盘与单实例锁并退出当前进程。"""
+        self._release_system_resources()
+        self.qt_app.quit()
 
     def _warmup_default_session(self) -> None:
         from providers import warmup_agy_session_async
@@ -1074,6 +1084,7 @@ class QuickAskApp:
         worker.delta_received.connect(self._on_worker_delta)
         worker.tool_event.connect(self._on_worker_tool_event)
         worker.tool_approval_requested.connect(self._on_worker_tool_approval)
+        worker.question_requested.connect(self._on_worker_question_requested)
         worker.error_received.connect(self._on_worker_error)
         worker.finished_with_status.connect(self._on_worker_finished_status)
         worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
@@ -1175,6 +1186,10 @@ class QuickAskApp:
         if req_id == self._active_request_id:
             self.popup.emit_tool_approval(req)
 
+    def _on_worker_question_requested(self, req_id: int, req: Dict[str, Any]) -> None:
+        if req_id == self._active_request_id:
+            self.popup.emit_question_request(req)
+
     def _on_agent_mode_changed(self, enabled: bool) -> None:
         self.cfg.setdefault("agent", {})["enabled"] = bool(enabled)
         try:
@@ -1229,6 +1244,21 @@ class QuickAskApp:
         workspace = str((self.cfg.get("agent") or {}).get("workspace_dir") or "")
         res = self.undo_manager.undo(call_id, lang=self._lang, workspace_dir=workspace)
         self.popup.emit_tool_undo_result(res)
+
+    def _on_question_answered(self, call_id: str, answer_json: str) -> None:
+        from i18n import t
+
+        try:
+            answer = json.loads(answer_json) if answer_json else {}
+            if not isinstance(answer, dict):
+                answer = {"skipped": True}
+        except Exception:
+            answer = {"skipped": True}
+        worker = self._worker
+        if worker is not None and worker.isRunning() and call_id.startswith(f"{self._active_request_id}:"):
+            worker.resolve_question(call_id, answer)
+        else:
+            self.popup.set_status(t("workspace_approval_expired", self._lang))
 
     def _on_worker_error(self, req_id: int, error_text: str) -> None:
         if req_id == self._active_request_id:
@@ -1290,6 +1320,28 @@ class QuickAskApp:
         ui_block = self.cfg.setdefault("ui", {})
         ui_block["shark_count"] = max(0, min(5, int(shark_count)))
         ui_block["fish_count"] = max(0, min(80, int(fish_count)))
+        try:
+            save_config_atomic(self.config_path, self.cfg)
+        except OSError:
+            pass
+
+    def _on_bg_scene_changed(self, scene: str, params_json: str) -> None:
+        from providers import VALID_BG_SCENES, normalize_bg_params
+
+        ui_block = self.cfg.setdefault("ui", {})
+        sc = str(scene or "ocean").strip().lower()
+        if sc in VALID_BG_SCENES:
+            ui_block["bg_scene"] = sc
+        try:
+            parsed = json.loads(params_json) if params_json else None
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            merged = dict(ui_block.get("bg_params") or {})
+            for k, v in parsed.items():
+                if isinstance(v, dict):
+                    merged[k] = {**(merged.get(k) if isinstance(merged.get(k), dict) else {}), **v}
+            ui_block["bg_params"] = normalize_bg_params(merged)
         try:
             save_config_atomic(self.config_path, self.cfg)
         except OSError:
@@ -1539,6 +1591,7 @@ class QuickAskApp:
         from providers import (
             ensure_scanned_model_config,
             extract_appearance_settings,
+            extract_assistant_settings,
             extract_context_settings,
             resolve_available_models,
         )
@@ -1589,7 +1642,14 @@ class QuickAskApp:
 
         # 2. 在深拷贝副本上构建新配置并原子落盘，失败时不污染内存状态
         candidate_cfg = json.loads(json.dumps(self.cfg))
-        if "system_prompt" in data:
+        if isinstance(data.get("assistant"), dict):
+            candidate_cfg["assistant"] = data["assistant"]
+            normalized_asst = extract_assistant_settings(candidate_cfg)
+            candidate_cfg["assistant"] = normalized_asst
+            # 同步清理老顶层 system_prompt 避免覆盖新角色配置
+            cur_pid = normalized_asst["persona"]
+            candidate_cfg["system_prompt"] = normalized_asst["custom_prompts"].get(cur_pid, "")
+        elif "system_prompt" in data:
             candidate_cfg["system_prompt"] = str(data["system_prompt"] or "").strip()
         if "proxy_label" in data:
             candidate_cfg["proxy_label"] = str(data["proxy_label"] or "").strip()
@@ -1599,7 +1659,7 @@ class QuickAskApp:
             candidate_cfg.setdefault("ui", {})["theme"] = data["theme"]
 
         ui_block = candidate_cfg.setdefault("ui", {})
-        for app_key in ("opacity", "font_size", "accent_color", "text_contrast", "ocean_bg", "density", "shark_count", "fish_count", "greetings"):
+        for app_key in ("opacity", "font_size", "accent_color", "text_contrast", "ocean_bg", "bg_scene", "bg_params", "density", "shark_count", "fish_count", "greetings"):
             if app_key in data:
                 ui_block[app_key] = data[app_key]
         normalized_app = extract_appearance_settings(candidate_cfg)
@@ -1689,6 +1749,7 @@ class QuickAskApp:
 
         ctx_vals = extract_context_settings(self.cfg)
         app_vals = extract_appearance_settings(self.cfg)
+        asst_vals = extract_assistant_settings(self.cfg)
         models = resolve_available_models(self.cfg)
         default_model = (
             self.cfg.get("default_model")
@@ -1699,6 +1760,7 @@ class QuickAskApp:
 
         self.popup._run_js("onSettingsSaved", {
             "system_prompt": self.cfg.get("system_prompt", ""),
+            "assistant": asst_vals,
             "screenshot_dir": self.cfg.get("capture", {}).get("screenshot_dir", ""),
             "retention_days": int((self.cfg.get("capture") or {}).get("retention_days", 7)),
             "lang": self._lang,
@@ -1711,6 +1773,8 @@ class QuickAskApp:
             "accent_color": app_vals["accent_color"],
             "text_contrast": app_vals["text_contrast"],
             "ocean_bg": app_vals["ocean_bg"],
+            "bg_scene": app_vals["bg_scene"],
+            "bg_params": app_vals["bg_params"],
             "density": app_vals["density"],
             "shark_count": app_vals["shark_count"],
             "fish_count": app_vals["fish_count"],
