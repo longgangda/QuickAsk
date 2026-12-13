@@ -1,0 +1,116 @@
+/* Shared controls. Keep the theme, state colours and keyboard ring from styles.css. */
+:root {
+  --control-radius: 9px;
+  --control-press: .96;
+  --control-shadow: 0 1px 3px rgba(0, 0, 0, .16);
+}
+html[data-theme="light"] { --control-shadow: 0 1px 3px rgba(15, 23, 42, .08); }
+
+button {
+  min-height: 24px;
+  min-width: 24px;
+  transition: color 130ms var(--ease-out),
+              background-color 130ms var(--ease-out),
+              border-color 130ms var(--ease-out),
+              opacity 130ms var(--ease-out);
+}
+button:disabled, button[aria-disabled="true"] {
+  opacity: .52;
+  cursor: default;
+}
+button:disabled:active { opacity: .52; }
+/* 仅用纯绘制态反馈按压，避免任意按钮点击动态创建/销毁 Chromium 合成层引发透明窗偶发丢帧。 */
+button:not(:disabled):active,
+.history-item:active,
+.model-item:active,
+.model-config-btn:active,
+.cmd-item:active {
+  transform: none !important;
+  opacity: .86;
+}
+
+/* Window controls and inline actions stay flat until hovered or selected. */
+.topbar .icon-btn {
+  color: var(--text-secondary);
+  border-radius: var(--control-radius);
+}
+.topbar .icon-btn > svg { width: 15px; height: 15px; }
+.topbar .icon-btn:hover:not(.close-btn):not([data-active="true"]) {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+  border-color: transparent;
+}
+.composer-subbar button:not(.composer-tool-item), .msg-act-btn, .tool-act-btn {
+  min-height: 28px;
+}
+.composer-subbar :is(.model-circle, .agent-mode-btn, #btnUsage, .cap-btn),
+.msg-act-btn, .tool-act-btn, .history-item-del, .qa-choice-page-btn {
+  border-radius: 8px;
+}
+.msg-actions { opacity: .88; }
+.msg-act-btn, .tool-act-btn, .model-config-btn { font-weight: 500; }
+.msg-actions, .tool-diff-actions, .qa-choice-actions { flex-wrap: wrap; }
+#btnUsage { min-width: 28px; color: var(--text-secondary); }
+#btnUsage:hover, #btnUsage[aria-expanded="true"] { color: var(--text-primary); }
+#usagePanel button, .answer-info button { color: var(--text-secondary); }
+#usagePanel button { min-height: 28px; padding: 4px 9px; background: var(--bg-hover); }
+#usagePanel button:hover { color: var(--text-primary); }
+#usagePanel { font-size: 12px; }
+
+/* Light secondary surfaces, with emphasis reserved for send and save. */
+.hero-chip, .settings-ghost-btn:not(.qa-primary-btn), .hotkey-recorder,
+.hotkey-reset, .qa-choice-btn, .preset-pill, .scan-adapt-all-btn {
+  border-radius: var(--control-radius);
+  box-shadow: var(--control-shadow);
+  font-weight: 500;
+}
+.hero-chip {
+  padding: 0 12px;
+  border-radius: 12px;
+  color: var(--text-primary);
+}
+.hero-chip > svg { width: 14px; height: 14px; color: var(--text-secondary); }
+.hero-chip:hover { transform: none; }
+.settings-ghost-btn, .hotkey-recorder, .hotkey-reset, .settings-save-btn {
+  min-height: 32px;
+  border-radius: var(--control-radius);
+}
+.settings-ghost-btn.settings-cancel-btn {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--text-secondary);
+}
+.settings-ghost-btn.settings-cancel-btn:hover { background: var(--bg-hover); }
+html[data-theme] .settings-save-btn, html[data-theme] .send-btn.ready {
+  box-shadow: var(--control-shadow);
+  font-weight: 600;
+}
+.settings-nav-item, .composer-tool-item, .model-item, .model-config-btn, .cmd-item {
+  min-height: 34px;
+  border-radius: var(--control-radius);
+  --control-press: .99;
+}
+.model-item:active, .model-config-btn:active, .cmd-item:active { background: var(--bg-hover); }
+.qa-switch { align-items: center; }
+.accent-swatch { margin-right: 7px; }
+.cp-ext-dot { margin-left: 3px; }
+.cp-ext-dot:hover, .accent-swatch:hover { transform: scale(1.05); }
+
+@media (max-height: 240px) {
+  .stage.is-empty .hero-title { display: none; }
+}
+@media (max-width: 430px) {
+  .topbar .icon-btn { width: 26px; height: 26px; }
+  .composer-subbar-left { flex: 1; }
+  .settings-ghost-btn, .hotkey-reset, .settings-save-btn { padding-inline: 8px; }
+  .hotkey-recorder { min-width: 0; padding-inline: 6px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  button, button svg, .model-item, .cmd-item, .model-config-btn {
+    transition: opacity 150ms ease-out !important;
+  }
+  button:not(:disabled):active, .accent-swatch:hover, .cp-ext-dot:hover {
+    transform: none;
+  }
+}

@@ -117,6 +117,7 @@
     updateDownloading: false,
     hotkeySmart: 'Alt+Q',
     hotkeyRegion: 'Alt+Shift+Q',
+    hotkeyToggle: 'Ctrl+Alt+Q',
     recordingRole: '',
     hotkeyErrors: {},
     savedSettings: null,
@@ -139,7 +140,7 @@
       accent_color: '#38BDF8',
       text_contrast: 'standard',
       ocean_bg: true,
-      bg_scene: 'ocean',
+      bg_scene: 'ascii',
       bg_params: {
         matrix: { density: 52, wave: 68 },
         gravity: { count: 64, link: 58 },
@@ -153,6 +154,7 @@
     },
   };
 
+  const usagePanel = window.QuickAskUsage(state, () => bridge);
   const elViewport = document.querySelector('.viewport');
   const elShell = document.getElementById('shell');
   const elStage = document.getElementById('stage');
@@ -185,6 +187,12 @@
   const elBtnAttachFile = document.getElementById('btnAttachFile');
   const elBtnScreenShare = document.getElementById('btnScreenShare');
   const elBtnWebSearch = document.getElementById('btnWebSearch');
+  const elComposerTools = document.getElementById('composerTools');
+  const elBtnComposerTools = document.getElementById('btnComposerTools');
+  const elComposerToolsPanel = document.getElementById('composerToolsPanel');
+  const elWebSearchPill = document.getElementById('webSearchPill');
+  const elWebSearchText = document.getElementById('webSearchText');
+  const elBtnWebSearchOff = document.getElementById('btnWebSearchOff');
   const elLiveSharePill = document.getElementById('liveSharePill');
   const elLiveShareText = document.getElementById('liveShareText');
   const elBtnLiveShareOff = document.getElementById('btnLiveShareOff');
@@ -457,6 +465,7 @@
     choicesEl.className = 'msg-choices';
     row.appendChild(choicesEl);
     updateAssistantNode(aiEl, m, idx, state.busy && idx === state.messages.length - 1);
+    if (m.answerInfo) usagePanel.showAnswer(row, m.answerInfo);
     return row;
   }
 
@@ -1033,6 +1042,7 @@
         ctxSummary: m.ctxSummary || '',
         isError: !!m.isError,
         thoughtSec: m.thoughtSec || '',
+        answerInfo: m.answerInfo,
         choiceCards: Array.isArray(m.choiceCards)
           ? m.choiceCards
             .filter((c) => c && (c.status === 'submitted' || c.status === 'skipped'))
@@ -1227,6 +1237,38 @@
     });
   }
 
+  // 只有最后一段纯文本追加时复用节点。代码、行内标记和段落结构变化仍交给 Markdown。
+  const streamingHtml = new WeakMap();
+  function renderStreamBody(el, html, dot) {
+    const previous = streamingHtml.get(el);
+    if (dot) streamingHtml.set(el, html);
+    else streamingHtml.delete(el);
+    if (dot && previous && html === previous) return;
+    const tail = el.lastElementChild;
+    const paragraph = tail && tail.previousElementSibling;
+    if (dot && previous && previous.endsWith('</p>') && html.endsWith('</p>')
+        && tail && tail.classList.contains('stream-dot') && paragraph && paragraph.tagName === 'P'
+        && html.startsWith(previous.slice(0, -4))) {
+      const added = html.slice(previous.length - 4, -4);
+      if (added && !/[<&]/.test(added)) {
+        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          paragraph.append(added);
+        } else {
+          const span = document.createElement('span');
+          span.className = 'stream-fragment';
+          span.textContent = added;
+          span.addEventListener('animationend', () => {
+            span.replaceWith(...span.childNodes);
+            paragraph.normalize();
+          }, { once: true });
+          paragraph.appendChild(span);
+        }
+        return;
+      }
+    }
+    el.innerHTML = html + dot;
+  }
+
   function updateAssistantNode(aiEl, m, idx, isStreaming) {
     const codeOut = [];
     state.codeBlocksByMsg[idx] = codeOut;
@@ -1243,7 +1285,7 @@
       && m.choiceCards.some((c) => c && c.status === 'pending');
     const showDot = isStreaming && !((hasPendingApproval || hasPendingChoice) && !extracted.cleanText);
     const dot = showDot ? '<span class="stream-dot" aria-hidden="true"></span>' : '';
-    aiEl.innerHTML = renderMarkdown(extracted.cleanText, idx, codeOut, isStreaming) + dot;
+    renderStreamBody(aiEl, renderMarkdown(extracted.cleanText, idx, codeOut, isStreaming), dot);
     const row = aiEl.parentElement;
     if (!row) return;
     let choicesEl = row.querySelector('.msg-choices');
@@ -1317,15 +1359,7 @@
       holder.className = 'msg-row msg-thinking-holder';
       holder.innerHTML = `
         <div class="msg-thinking-inline">
-          <svg class="penumbra-arc" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <defs>
-              <linearGradient id="arcGradInline" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stop-color="currentColor" stop-opacity="0"/>
-                <stop offset="100%" stop-color="currentColor" stop-opacity="0.9"/>
-              </linearGradient>
-            </defs>
-            <path d="M12 3a9 9 0 1 1-9 9" stroke="url(#arcGradInline)" stroke-width="2.2" stroke-linecap="round"/>
-          </svg>
+          <span class="think-grid" aria-hidden="true"></span>
           <span class="think-text"></span>
           <span class="think-elapsed"></span>
         </div>`;
@@ -1558,6 +1592,7 @@
 
   // ---- `/` 搜索引导斜杠指令菜单（1.6 锚点展开 + 25ms 交错 + 滑动高亮块） ----
   function closeCmdMenu() {
+    if (!elCmdMenu.classList.contains('open') && state.cmdFiltered.length === 0) return;
     elCmdMenu.classList.remove('open');
     state.cmdFiltered = [];
   }
@@ -1750,7 +1785,7 @@
       parts.push(state.lang === 'en' ? 'Live Screen' : '共享屏幕');
     }
     if (state.webSearch) {
-      parts.push(state.lang === 'en' ? 'Web Search' : '联网搜索');
+      parts.push(state.lang === 'en' ? 'Search requested' : '已请求搜索');
     }
     if (state.agentMode) {
       const wsName = (state.workspaceDir || '').split(/[\\/]/).filter(Boolean).pop() || '';
@@ -1841,6 +1876,7 @@
       startCompaction();
       return;
     }
+    if (!usagePanel.validQuery(text, showToast)) return;
     if (!text) {
       if (state.attachedImages.length > 1) text = state.lang === 'en' ? 'Summarize and compare these images concisely.' : '结合这几张图片用简洁中文总结重点或对比差异。';
       else if (state.attachedImages.length === 1) text = state.lang === 'en' ? 'Summarize this image concisely.' : '结合图片用简洁中文总结核心信息。';
@@ -1920,6 +1956,7 @@
 
   elBtnSend.addEventListener('click', () => submitPrompt(undefined, true));
   elInput.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
     if (elCmdMenu.classList.contains('open') && state.cmdFiltered.length) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -1964,6 +2001,7 @@
     }
     if (e.key === 'Escape') {
       e.preventDefault();
+      if (usagePanel.close()) return;
       const pendingChoice = getActivePendingChoiceCard();
       if (elCmdMenu.classList.contains('open')) closeCmdMenu();
       else if (elOceanPopover && elOceanPopover.classList.contains('open')) closeOceanPopover();
@@ -2188,7 +2226,7 @@
           }
         }
         const userText = userMsg ? (userMsg.text || '') : '';
-        if (userIdx >= 0 && userText) {
+        if (userIdx >= 0 && userText && usagePanel.validQuery(userText, showToast)) {
           const savedCtx = userMsg.retryCtx || null;
           // 弹出旧提问与不满意的旧回答（及其后续轮次），避免将旧错误/旧回复带入历史并重复堆叠气泡
           state.messages.splice(userIdx);
@@ -2297,6 +2335,7 @@
   window.addEventListener('blur', finishWindowResize);
 
   function closeModelMenu() {
+    if (!elModelMenu.classList.contains('open') && elBtnModel.dataset.open !== 'true') return;
     elModelMenu.classList.remove('open');
     elBtnModel.dataset.open = 'false';
   }
@@ -2316,7 +2355,8 @@
   const elBtnSharkMinus = document.getElementById('btnSharkMinus');
   const elBtnSharkPlus = document.getElementById('btnSharkPlus');
   const elValSharkCount = document.getElementById('valSharkCount');
-  const elInpFishCount = document.getElementById('inpFishCount');
+  const elBtnFishMinus = document.getElementById('btnFishMinus');
+  const elBtnFishPlus = document.getElementById('btnFishPlus');
   const elValFishCount = document.getElementById('valFishCount');
   let oceanSaveTimer = 0;
   let bgSceneSaveTimer = 0;
@@ -2347,7 +2387,7 @@
   function renderBgSceneSelectors() {
     const scenes = getAvailableBgScenes();
     const en = state.lang === 'en';
-    const cur = state.appearance.bg_scene || 'ocean';
+    const cur = state.appearance.bg_scene || 'ascii';
     if (elBgSceneDockTabs) {
       elBgSceneDockTabs.innerHTML = scenes.map((sc) => {
         const active = sc.id === cur;
@@ -2370,7 +2410,7 @@
       elBtnOceanDock.dataset.tip = en ? `Backdrop: ${activeMeta.labelEn}` : `互动背景：${activeMeta.labelZh}`;
     }
     if (elBgOceanControls && elBgSceneCustomControls) {
-      if (cur === 'ocean' || !activeMeta) {
+      if (cur === 'ascii' || !activeMeta) {
         elBgOceanControls.style.display = '';
         elBgSceneCustomControls.style.display = 'none';
         elBgSceneCustomControls.innerHTML = '';
@@ -2399,7 +2439,7 @@
     clearTimeout(bgSceneSaveTimer);
     bgSceneSaveTimer = setTimeout(() => {
       bridge.setBackgroundScene(
-        state.appearance.bg_scene || 'ocean',
+        state.appearance.bg_scene || 'ascii',
         JSON.stringify(state.appearance.bg_params || {})
       );
     }, 180);
@@ -2407,8 +2447,8 @@
 
   function syncBackgroundSceneUI(sceneId, bgParams, persist = false) {
     const scenes = getAvailableBgScenes();
-    const rawId = String(sceneId || 'ocean').trim().toLowerCase();
-    const validId = scenes.some((s) => s.id === rawId) ? rawId : 'ocean';
+    const rawId = String(sceneId || 'ascii').trim().toLowerCase();
+    const validId = scenes.some((s) => s.id === rawId) ? rawId : 'ascii';
     const nextParams = cloneBgParams(bgParams || state.appearance.bg_params);
     state.appearance.bg_scene = validId;
     state.appearance.bg_params = nextParams;
@@ -2427,6 +2467,7 @@
   }
 
   function closeOceanPopover() {
+    if (elOceanPopover && !elOceanPopover.classList.contains('open') && (!elBtnOceanDock || elBtnOceanDock.dataset.open !== 'true')) return;
     if (elOceanPopover) elOceanPopover.classList.remove('open');
     if (elBtnOceanDock) elBtnOceanDock.dataset.open = 'false';
   }
@@ -2444,7 +2485,8 @@
     }
     if (elValSharkCount) elValSharkCount.textContent = String(safeS);
     if (elValFishCount) elValFishCount.textContent = String(safeF);
-    if (elInpFishCount) elInpFishCount.value = String(safeF);
+    elBtnFishMinus.disabled = safeF <= 0;
+    elBtnFishPlus.disabled = safeF >= 80;
     if (elBtnSharkMinus) elBtnSharkMinus.disabled = safeS <= 0;
     if (elBtnSharkPlus) elBtnSharkPlus.disabled = safeS >= 5;
     if (ocean && typeof ocean.setCounts === 'function') {
@@ -2478,7 +2520,7 @@
     elBgSceneCustomControls.addEventListener('input', (e) => {
       const inp = e.target.closest('input[data-bg-param-key]');
       if (!inp) return;
-      const sc = inp.dataset.bgParamScene || state.appearance.bg_scene || 'ocean';
+      const sc = inp.dataset.bgParamScene || state.appearance.bg_scene || 'ascii';
       const key = inp.dataset.bgParamKey;
       const val = parseInt(inp.value, 10);
       if (!key || isNaN(val)) return;
@@ -2513,9 +2555,9 @@
       syncOceanCountsUI((state.appearance.shark_count ?? 2) + 1, state.appearance.fish_count ?? 36, true);
     });
   }
-  if (elInpFishCount) {
-    elInpFishCount.addEventListener('input', () => {
-      syncOceanCountsUI(state.appearance.shark_count ?? 2, parseInt(elInpFishCount.value, 10), true);
+  for (const [button, delta] of [[elBtnFishMinus, -1], [elBtnFishPlus, 1]]) {
+    button.addEventListener('click', () => {
+      syncOceanCountsUI(state.appearance.shark_count, state.appearance.fish_count + delta, true);
     });
   }
 
@@ -2530,6 +2572,9 @@
   });
 
   function renderModels() {
+    if (!state.models.some(m => m.id === state.currentModel)) state.currentModel = state.models[0]?.id || '';
+    syncModeToggleVisuals();
+    usagePanel.refresh();
     const en = state.lang === 'en';
     const hasModels = state.models.length > 0;
     elBtnModel.classList.toggle('is-empty', !hasModels);
@@ -2628,6 +2673,8 @@
     const nextId = item.dataset.id;
     const changed = nextId !== state.currentModel;
     state.currentModel = nextId;
+    syncModeToggleVisuals();
+    usagePanel.close();
     state.selectedModelMeta = { id: state.currentModel, label: '', source_type: 'configured' };
     if (state.savedSettings) state.savedSettings.currentModel = state.currentModel;
     closeModelMenu();
@@ -2658,10 +2705,23 @@
     ocean.setTheme(mode);
     if (typeof applyAppearance === 'function') applyAppearance(state.appearance);
   }
-  themeBtn.addEventListener('click', () => {
-    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  // 连点期间按钮仍即时响应，只将最终选择同步给窗口、托盘和配置文件。
+  let themeTimer = 0;
+  let pendingTheme = null;
+  function commitTheme() {
+    clearTimeout(themeTimer);
+    const next = pendingTheme;
+    pendingTheme = null;
+    if (!next || next === document.documentElement.dataset.theme) return;
+    elShell.classList.add('theme-switchable');
     applyTheme(next);
     if (bridge && bridge.setTheme) bridge.setTheme(next);
+  }
+  themeBtn.addEventListener('click', () => {
+    const current = pendingTheme || document.documentElement.dataset.theme;
+    pendingTheme = current === 'dark' ? 'light' : 'dark';
+    clearTimeout(themeTimer);
+    themeTimer = setTimeout(commitTheme, 260);
   });
 
   const elBtnPin = document.getElementById('btnPin');
@@ -2679,13 +2739,45 @@
   document.getElementById('btnClose').addEventListener('click', () => bridge && bridge.closePopup());
   const elBtnCapture = document.getElementById('btnCapture');
   if (elBtnCapture) elBtnCapture.addEventListener('click', () => bridge && bridge.recapture());
-  if (elBtnAttachFile) {
-    elBtnAttachFile.addEventListener('click', () => bridge && bridge.pickLocalFiles && bridge.pickLocalFiles());
+  function closeComposerTools(restoreFocus = false) {
+    if (elComposerToolsPanel.hidden) return;
+    elComposerToolsPanel.hidden = true;
+    elBtnComposerTools.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) elBtnComposerTools.focus();
   }
+  elBtnComposerTools.addEventListener('click', () => {
+    if (!elComposerToolsPanel.hidden) {
+      closeComposerTools();
+      return;
+    }
+    closeModelMenu();
+    closeCmdMenu();
+    elComposerToolsPanel.hidden = false;
+    elBtnComposerTools.setAttribute('aria-expanded', 'true');
+    elBtnAttachFile.focus();
+  });
+  elComposerTools.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !elComposerToolsPanel.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeComposerTools(true);
+    }
+  });
+  elComposerTools.addEventListener('focusout', (event) => {
+    if (event.relatedTarget && !elComposerTools.contains(event.relatedTarget)) closeComposerTools();
+  });
+  document.addEventListener('pointerdown', (event) => {
+    if (!elComposerTools.contains(event.target)) closeComposerTools();
+  });
+  elBtnAttachFile.addEventListener('click', () => {
+    closeComposerTools(true);
+    if (bridge && bridge.pickLocalFiles) bridge.pickLocalFiles();
+  });
   function syncModeToggleVisuals() {
     const en = state.lang === 'en';
     if (elBtnScreenShare) {
       elBtnScreenShare.dataset.active = state.screenShare ? 'true' : 'false';
+      elBtnScreenShare.setAttribute('aria-pressed', String(!!state.screenShare));
       elBtnScreenShare.dataset.tip = state.screenShare
         ? (en ? 'Live screen sharing ON (click to stop)' : '共享屏幕已开启（点击关闭）')
         : (en ? 'Share Screen: auto-capture live screen when asking' : '共享屏幕：开启后提问自动带入当前屏幕');
@@ -2698,12 +2790,7 @@
         ? 'Sharing live screen · current view attaches when you ask'
         : '正在共享屏幕 · 提问将自动带入当前画面';
     }
-    if (elBtnWebSearch) {
-      elBtnWebSearch.dataset.active = state.webSearch ? 'true' : 'false';
-      elBtnWebSearch.dataset.tip = state.webSearch
-        ? (en ? 'Web Search ON (click to turn off)' : '联网搜索已开启（点击关闭）')
-        : (en ? 'Web Search (off by default for faster replies)' : '联网搜索（默认关闭，查最新信息时开启）');
-    }
+    usagePanel.syncSearch(elBtnWebSearch, elWebSearchPill, elWebSearchText);
     if (elBtnAgentMode) {
       elBtnAgentMode.dataset.active = state.agentMode ? 'true' : 'false';
       elBtnAgentMode.dataset.tip = state.agentMode
@@ -2776,6 +2863,7 @@
       elBtnScreenShare.addEventListener('click', () => {
         state.screenShare = !state.screenShare;
         syncModeToggleVisuals();
+        closeComposerTools(true);
         updateInputPlaceholder();
         updateSendReady();
         showToast(state.screenShare
@@ -2787,6 +2875,7 @@
       elBtnLiveShareOff.addEventListener('click', () => {
         state.screenShare = false;
         syncModeToggleVisuals();
+        elBtnComposerTools.focus();
         updateInputPlaceholder();
         updateSendReady();
         showToast(state.lang === 'en' ? 'Screen sharing stopped' : '已关闭共享屏幕');
@@ -2796,11 +2885,16 @@
     elBtnWebSearch.addEventListener('click', () => {
       state.webSearch = !state.webSearch;
       syncModeToggleVisuals();
+      closeComposerTools(true);
       showToast(state.webSearch
         ? (state.lang === 'en' ? 'Web Search enabled' : '已开启联网搜索')
         : (state.lang === 'en' ? 'Web Search disabled' : '已关闭联网搜索'));
     });
   }
+  elBtnWebSearchOff.addEventListener('click', () => {
+    elBtnWebSearch.click();
+    elBtnComposerTools.focus();
+  });
   syncModeToggleVisuals();
   document.getElementById('btnClearCtx').addEventListener('click', () => {
     state.selectedText = '';
@@ -2862,6 +2956,17 @@
   const elInpRetentionDays = document.getElementById('inpRetentionDays');
   const elBtnRecRegion = document.getElementById('btnRecRegion');
   const elBtnRecSmart = document.getElementById('btnRecSmart');
+  const elBtnInstant = document.getElementById('btnInstant');
+  const hotkeys = {
+    hotkey_smart: [elBtnRecSmart, 'hotkeySmart', 'Alt+Q'],
+    hotkey_region: [elBtnRecRegion, 'hotkeyRegion', 'Alt+Shift+Q'],
+    hotkey_toggle: [document.getElementById('btnRecToggle'), 'hotkeyToggle', 'Ctrl+Alt+Q'],
+  };
+  function setInstant(enabled) {
+    elBtnInstant.dataset.checked = String(enabled);
+    elBtnInstant.setAttribute('aria-checked', String(enabled));
+  }
+  elBtnInstant.addEventListener('click', () => setInstant(elBtnInstant.dataset.checked !== 'true'));
   const elHotkeyErrorMsg = document.getElementById('hotkeyErrorMsg');
   const elFormErrorMsg = document.getElementById('formErrorMsg');
   const elLangSeg = document.getElementById('langSeg');
@@ -2909,7 +3014,7 @@
     accent_color: '#38BDF8',
     text_contrast: 'standard',
     ocean_bg: true,
-    bg_scene: 'ocean',
+    bg_scene: 'ascii',
     bg_params: {
       matrix: { density: 52, wave: 68 },
       gravity: { count: 64, link: 58 },
@@ -3072,7 +3177,7 @@
     const contrast = (src.text_contrast === 'soft' || src.text_contrast === 'high') ? src.text_contrast : 'standard';
     const density = src.density === 'compact' ? 'compact' : 'comfortable';
     const oceanBg = src.ocean_bg !== false;
-    const bgScene = String(src.bg_scene || 'ocean').trim().toLowerCase();
+    const bgScene = String(src.bg_scene || 'ascii').trim().toLowerCase();
     const bgParams = cloneBgParams(src.bg_params);
     const sharkCount = Math.max(0, Math.min(5, Number.isFinite(Number(src.shark_count)) ? parseInt(src.shark_count, 10) : 2));
     const fishCount = Math.max(0, Math.min(80, Number.isFinite(Number(src.fish_count)) ? parseInt(src.fish_count, 10) : 36));
@@ -3101,10 +3206,17 @@
 
     const root = document.documentElement;
     const isLight = root.dataset.theme === 'light';
-    const alpha = (opacity / 100).toFixed(2);
-    const alphaDeep = Math.min(0.99, opacity / 100 + 0.03).toFixed(2);
-    root.style.setProperty('--shell-alpha', alpha);
-    root.style.setProperty('--shell-alpha-deep', alphaDeep);
+    const isNativeFrame = root.classList.contains('native-frame');
+    if (isNativeFrame) {
+      root.style.setProperty('--shell-alpha', '1');
+      root.style.setProperty('--shell-alpha-deep', '1');
+      if (bridge && bridge.setWindowOpacity) bridge.setWindowOpacity(opacity);
+    } else {
+      const alpha = (opacity / 100).toFixed(2);
+      const alphaDeep = Math.min(0.99, opacity / 100 + 0.03).toFixed(2);
+      root.style.setProperty('--shell-alpha', alpha);
+      root.style.setProperty('--shell-alpha-deep', alphaDeep);
+    }
     root.style.setProperty('--chat-font-size', `${fontSize}px`);
     root.style.setProperty('--chat-line-height', density === 'compact' ? '1.52' : '1.72');
     const fg = adjustAccentForTheme(rgb, isLight);
@@ -3376,7 +3488,7 @@
 
   // ---- 快捷键录制器与冲突显示 ----
   function setHotkeyButtonValue(role, spec) {
-    const btn = role === 'hotkey_smart' ? elBtnRecSmart : elBtnRecRegion;
+    const btn = hotkeys[role][0];
     if (!btn) return;
     btn.dataset.value = spec;
     btn.textContent = spec;
@@ -3385,8 +3497,11 @@
 
   function renderHotkeyErrors() {
     const msgs = Object.values(state.hotkeyErrors).filter(Boolean);
-    if (elBtnRecSmart) elBtnRecSmart.classList.toggle('has-error', Boolean(state.hotkeyErrors.hotkey_smart));
-    if (elBtnRecRegion) elBtnRecRegion.classList.toggle('has-error', Boolean(state.hotkeyErrors.hotkey_region));
+    for (const [role, [btn, key]] of Object.entries(hotkeys)) {
+      const duplicate = Object.values(hotkeys).some(([, other]) => other !== key && state[key] === state[other]);
+      if (duplicate) msgs.push(state.lang === 'en' ? 'Global hotkeys must be distinct.' : '全局快捷键不能相同');
+      btn.classList.toggle('has-error', duplicate || Boolean(state.hotkeyErrors[role]));
+    }
     if (elHotkeyErrorMsg) {
       elHotkeyErrorMsg.textContent = msgs[0] || '';
       elHotkeyErrorMsg.classList.toggle('visible', msgs.length > 0);
@@ -3400,7 +3515,7 @@
     state.recordingRole = role;
     // 录制期间临时暂停系统全局热键，允许用户安全按到原快捷键不误触截屏/划词
     if (bridge && bridge.setHotkeyRecording) bridge.setHotkeyRecording(true);
-    const btn = role === 'hotkey_smart' ? elBtnRecSmart : elBtnRecRegion;
+    const btn = hotkeys[role][0];
     if (btn) {
       btn.classList.add('recording');
       btn.classList.remove('has-error');
@@ -3413,7 +3528,7 @@
     const role = state.recordingRole;
     state.recordingRole = '';
     if (bridge && bridge.setHotkeyRecording) bridge.setHotkeyRecording(false);
-    const prev = role === 'hotkey_smart' ? state.hotkeySmart : state.hotkeyRegion;
+    const prev = state[hotkeys[role][1]];
     setHotkeyButtonValue(role, prev);
   }
 
@@ -3434,7 +3549,7 @@
 
     const k = e.key;
     if (k === 'Control' || k === 'Alt' || k === 'Shift' || k === 'Meta') {
-      const btn = role === 'hotkey_smart' ? elBtnRecSmart : elBtnRecRegion;
+      const btn = hotkeys[role][0];
       if (btn && mods.length) btn.textContent = mods.join('+') + '+…';
       return;
     }
@@ -3452,29 +3567,23 @@
     const spec = mods.join('+') + '+' + mainKey;
     state.recordingRole = '';
     if (bridge && bridge.setHotkeyRecording) bridge.setHotkeyRecording(false);
-    if (role === 'hotkey_smart') state.hotkeySmart = spec;
-    else state.hotkeyRegion = spec;
-    setHotkeyButtonValue(role, spec);
-    const other = role === 'hotkey_smart' ? state.hotkeyRegion : state.hotkeySmart;
-    if (bridge && bridge.testHotkey) {
-      bridge.testHotkey(spec, role, other);
-    }
+    updateHotkey(role, spec);
   }
 
-  if (elBtnRecRegion) elBtnRecRegion.addEventListener('click', () => startHotkeyRecording('hotkey_region'));
-  if (elBtnRecSmart) elBtnRecSmart.addEventListener('click', () => startHotkeyRecording('hotkey_smart'));
-  document.getElementById('btnResetRegion').addEventListener('click', () => {
-    cancelHotkeyRecording();
-    state.hotkeyRegion = 'Alt+Shift+Q';
-    setHotkeyButtonValue('hotkey_region', 'Alt+Shift+Q');
-    if (bridge && bridge.testHotkey) bridge.testHotkey('Alt+Shift+Q', 'hotkey_region', state.hotkeySmart);
-  });
-  document.getElementById('btnResetSmart').addEventListener('click', () => {
-    cancelHotkeyRecording();
-    state.hotkeySmart = 'Alt+Q';
-    setHotkeyButtonValue('hotkey_smart', 'Alt+Q');
-    if (bridge && bridge.testHotkey) bridge.testHotkey('Alt+Q', 'hotkey_smart', state.hotkeyRegion);
-  });
+  function updateHotkey(role, spec) {
+    state[hotkeys[role][1]] = spec;
+    delete state.hotkeyErrors[role];
+    setHotkeyButtonValue(role, spec);
+    renderHotkeyErrors();
+    if (bridge && bridge.testHotkey) bridge.testHotkey(spec, role, '');
+  }
+  for (const [role, [btn, , fallback]] of Object.entries(hotkeys)) {
+    btn.addEventListener('click', () => startHotkeyRecording(role));
+    document.getElementById(btn.id.replace('Rec', 'Reset')).addEventListener('click', () => {
+      cancelHotkeyRecording();
+      updateHotkey(role, fallback);
+    });
+  }
 
   function setSaveBtnState(st) {
     if (!elBtnSaveSettings) return;
@@ -3595,7 +3704,20 @@
     if (btnJson) btnJson.dataset.tip = code === 'en' ? 'Edit config.json' : '编辑 config.json';
     if (elBtnCheckNet) elBtnCheckNet.dataset.tip = code === 'en' ? 'Re-evaluate' : '重新评估';
     if (elBtnNew) elBtnNew.dataset.tip = code === 'en' ? 'New Chat (Ctrl+N)' : '新开对话 (Ctrl+N)';
-    if (elBtnAttachFile) elBtnAttachFile.dataset.tip = code === 'en' ? 'Attach local files' : '附加本地文件';
+    const toolLabels = [
+      [elBtnComposerTools, null, 'Question tools', '提问工具'],
+      [elBtnAttachFile, 'toolAttachLabel', 'Attach local files', '附加本地文件'],
+      [elBtnScreenShare, 'toolShareLabel', 'Share screen', '共享屏幕'],
+      [elBtnWebSearch, 'toolSearchLabel', 'Web search', '联网搜索'],
+      [elBtnLiveShareOff, null, 'Stop screen sharing', '关闭共享屏幕'],
+      [elBtnWebSearchOff, null, 'Turn off web search', '关闭联网搜索'],
+    ];
+    toolLabels.forEach(([button, labelId, english, chinese]) => {
+      const label = code === 'en' ? english : chinese;
+      button.setAttribute('aria-label', label);
+      if (labelId) document.getElementById(labelId).textContent = label;
+      else if (button === elBtnComposerTools) button.dataset.tip = label;
+    });
     const btnHandoff = document.getElementById('btnHandoff');
     if (btnHandoff) btnHandoff.dataset.tip = code === 'en' ? 'Continue in Main App' : '主窗口继续';
     const btnThemeEl = document.getElementById('btnTheme');
@@ -3683,7 +3805,7 @@
   }
 
   function clearFormValidationUI() {
-    [elInpHistoryTurns, elInpMaxTokens, elInpRetentionDays, elInpScreenshotDir].forEach((el) => {
+    [usagePanel.threshold, elInpHistoryTurns, elInpMaxTokens, elInpRetentionDays, elInpScreenshotDir].forEach((el) => {
       if (el) el.classList.remove('has-error');
     });
     if (elFormErrorMsg) {
@@ -3704,6 +3826,9 @@
       return msg;
     };
 
+    if (!Number.isFinite(usagePanel.threshold.valueAsNumber) || !usagePanel.threshold.validity.valid) {
+      return fail(usagePanel.threshold, en ? 'Enter a balance between 0 and 1,000,000.' : '提醒金额应在 0 到 1000000 之间');
+    }
     const rawTurns = elInpHistoryTurns ? elInpHistoryTurns.value.trim() : '6';
     const turns = Number(rawTurns);
     if (rawTurns === '' || !Number.isInteger(turns) || turns < 0 || turns > 30) {
@@ -3729,7 +3854,7 @@
     return '';
   }
 
-  [elInpHistoryTurns, elInpMaxTokens, elInpRetentionDays, elInpScreenshotDir].forEach((el) => {
+  [usagePanel.threshold, elInpHistoryTurns, elInpMaxTokens, elInpRetentionDays, elInpScreenshotDir].forEach((el) => {
     if (el) el.addEventListener('input', () => validateSettingsForm());
   });
 
@@ -3866,6 +3991,10 @@
     state.retentionDays = Number.isFinite(Number(s.retention_days)) ? Number(s.retention_days) : 7;
     state.hotkeySmart = s.hotkey_smart || 'Alt+Q';
     state.hotkeyRegion = s.hotkey_region || 'Alt+Shift+Q';
+    state.hotkeyToggle = s.hotkey_toggle || 'Ctrl+Alt+Q';
+    setInstant(s.instant === true);
+    usagePanel.threshold.value = String(s.low_balance ?? 0);
+    setHotkeyButtonValue('hotkey_toggle', state.hotkeyToggle);
     state.hotkeyErrors = {};
 
     if (elInpHistoryTurns) elInpHistoryTurns.value = String(state.historyTurns);
@@ -3917,6 +4046,9 @@
         retention_days: state.retentionDays,
         hotkey_smart: state.hotkeySmart,
         hotkey_region: state.hotkeyRegion,
+        hotkey_toggle: state.hotkeyToggle,
+        instant: elBtnInstant.dataset.checked === 'true',
+        low_balance: usagePanel.threshold.valueAsNumber,
         screenshot_dir: s.screenshot_dir || '',
         lang: state.lang,
         auto_start: state.autoStart,
@@ -3975,6 +4107,7 @@
   }
 
   function openSettings(pane = 'general') {
+    closeComposerTools();
     ocean.resume();
     closeModelMenu();
     closeCmdMenu();
@@ -4536,7 +4669,8 @@
       showToast(formErr);
       return;
     }
-    const hasErr = Object.values(state.hotkeyErrors).some(Boolean);
+    const hasErr = Object.values(state.hotkeyErrors).some(Boolean)
+      || new Set(Object.values(hotkeys).map(([, key]) => state[key])).size !== Object.keys(hotkeys).length;
     if (hasErr) {
       elBtnSaveSettings.classList.remove('shake');
       void elBtnSaveSettings.offsetWidth;
@@ -4563,6 +4697,9 @@
         retention_days: isNaN(retentionDays) ? 7 : retentionDays,
         hotkey_smart: state.hotkeySmart,
         hotkey_region: state.hotkeyRegion,
+        hotkey_toggle: state.hotkeyToggle,
+        instant: elBtnInstant.dataset.checked === 'true',
+        low_balance: usagePanel.threshold.valueAsNumber,
         screenshot_dir: elInpScreenshotDir.value.trim(),
         lang: state.lang || 'zh',
         theme: document.documentElement.dataset.theme === 'light' ? 'light' : 'dark',
@@ -4590,10 +4727,32 @@
     }
   });
 
+  let composing = false;
+  elInput.addEventListener('compositionstart', () => { composing = true; });
+  elInput.addEventListener('compositionend', () => { composing = false; });
   window.QuickAskUI = {
+    refreshUsage() { usagePanel.refresh(); },
+    onUsage(id, result) { usagePanel.update(id, result); },
+    onUsageChanged(provider) { usagePanel.changed(provider); },
+    onResponseInfo(info) {
+      const last = state.messages[state.messages.length - 1];
+      if (last && last.role === 'assistant' && !last.isError) last.answerInfo = info;
+    },
+    canHidePopup() {
+      return !(state.busy || state.compacting || composing || elInput.value.length || state.selectedText
+        || state.attachedImages.length || state.attachedFiles.length || state.screenShare
+        || state.recordingRole || state.historyOpen || isWindowDragging || isWindowResizing
+        || !elComposerToolsPanel.hidden || document.querySelector('.open, .qa-choice-card[data-status="pending"]')
+        || state.messages.some(m => m.toolSteps?.some(step => step.kind === 'diff' && step.status === 'pending')));
+    },
+    resumePopup() {
+      ocean.resume();
+      if (!elSettingsBackdrop.classList.contains('open')) elInput.focus();
+    },
     initConfig(cfg) {
       if (cfg.app_version) state.appVersion = String(cfg.app_version);
       state.isFrozen = !!cfg.is_frozen;
+      document.documentElement.classList.toggle('native-frame', !!cfg.native_frame);
       if (Array.isArray(cfg.personas) && cfg.personas.length) {
         state.personas = cfg.personas;
       }
@@ -4689,20 +4848,10 @@
     onHotkeyTested(res) {
       if (!res) return;
       const role = res.role || 'hotkey_region';
-      const otherRole = role === 'hotkey_smart' ? 'hotkey_region' : 'hotkey_smart';
       if (res.ok) {
-        if (role === 'hotkey_smart') state.hotkeySmart = res.normalized;
-        else state.hotkeyRegion = res.normalized;
+        state[hotkeys[role][1]] = res.normalized;
         setHotkeyButtonValue(role, res.normalized);
         delete state.hotkeyErrors[role];
-        // 双向消除冲突：当两个热键不再相同时，清除另一侧残留的“相同快捷键”报错
-        if (
-          state.hotkeySmart !== state.hotkeyRegion &&
-          state.hotkeyErrors[otherRole] &&
-          /相同|same/i.test(state.hotkeyErrors[otherRole])
-        ) {
-          delete state.hotkeyErrors[otherRole];
-        }
       } else {
         state.hotkeyErrors[role] = res.error || (state.lang === 'en' ? 'Hotkey unavailable' : '快捷键不可用');
       }
@@ -4828,6 +4977,7 @@
         ctxSummary: m.ctxSummary || '',
         isError: !!m.isError,
         thoughtSec: m.thoughtSec || '',
+        answerInfo: m.answerInfo,
       }));
       state.selectedText = '';
       state.attachedImages = [];
@@ -4969,9 +5119,7 @@
     },
     openContext(data) {
       ocean.resume();
-      elShell.classList.remove('entering');
-      void elShell.offsetWidth;
-      elShell.classList.add('entering');
+      // Qt 唤起时可能已显示上一帧，不再把整个窗口重置成透明。
       if (elSettingsBackdrop.classList.contains('open')) {
         closeSettings(true);
       }
@@ -4994,8 +5142,6 @@
         applyRandomGreeting(true);
       } else if (data.selected_text) {
         state.selectedText = data.selected_text;
-      } else if (state.messages.length === 0) {
-        applyRandomGreeting(true);
       }
 
       const incomingImgs = [];
@@ -5032,11 +5178,16 @@
             : `单轮最多附带 ${MAX_ATTACHED_IMAGES} 张图片`);
         }
       }
-      renderContext(!!data.append_image);
-      renderChat();
+      // 仅恢复窗口时保留现有消息、选区、附件和滚动位置。
+      if (data.reset_chat || data.selected_text || incomingImgs.length) {
+        renderContext(!!data.append_image);
+      }
+      if (data.reset_chat) renderChat();
       setTimeout(() => elInput.focus(), 40);
     },
     onPopupHidden() {
+      usagePanel.close();
+      commitTheme();
       cancelHotkeyRecording();
       persistCurrentSession();
       ocean.pause();
@@ -5164,6 +5315,8 @@
       setBusy(false);
       setStepProgress(-1, false);
       renderChat();
+      const last = state.messages[state.messages.length - 1];
+      if (last?.answerInfo) usagePanel.showAnswer(elChat.lastElementChild, last.answerInfo);
       persistCurrentSession();
       if (toastMsg) showToast(toastMsg);
     },
@@ -5186,7 +5339,7 @@
     },
     getOceanMetrics() {
       if (ocean && typeof ocean.getMetrics === 'function') return ocean.getMetrics();
-      return { scene: state.appearance.bg_scene || 'ocean', time: ocean.time, frames: ocean.frameCount };
+      return { scene: state.appearance.bg_scene || 'ascii', time: ocean.time, frames: ocean.frameCount };
     },
     setBackgroundScenePreview(sceneId, params) {
       syncBackgroundSceneUI(sceneId, params || state.appearance.bg_params, false);

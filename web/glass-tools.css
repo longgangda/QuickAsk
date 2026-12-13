@@ -1,0 +1,242 @@
+/* Glass Tab Menu 风格适配：输入框加号工具触发钮与轻透玻璃弹层
+ * 参考来源：LeiBox glass-tab-menu（https://leibox.pantoria.cn/docs/animations/glass-tab-menu）
+ * 仅作用于 #composerTools / .composer-tools-trigger / #composerToolsPanel / .composer-tool-item，
+ * 保留现有 DOM 结构、隐藏逻辑（[hidden]）与向上展开定位。 */
+
+:root {
+  --gt-glass-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.13) 0%, rgba(255, 255, 255, 0.055) 100%);
+  --gt-glass-bg-hover: linear-gradient(155deg, rgba(255, 255, 255, 0.20) 0%, rgba(255, 255, 255, 0.095) 100%);
+  --gt-glass-bg-open: linear-gradient(155deg, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.12) 100%);
+  --gt-glass-border: rgba(255, 255, 255, 0.20);
+  --gt-glass-border-open: rgba(255, 255, 255, 0.34);
+  --gt-glass-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.24), 0 4px 14px rgba(0, 0, 0, 0.28);
+
+  --gt-panel-bg: linear-gradient(160deg, rgba(30, 34, 46, 0.92) 0%, rgba(19, 22, 31, 0.88) 100%);
+  --gt-panel-border: rgba(255, 255, 255, 0.19);
+  --gt-panel-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.24),
+    inset 0 0 14px rgba(255, 255, 255, 0.04),
+    0 14px 36px -10px rgba(0, 0, 0, 0.56);
+
+  --gt-item-hover-bg: linear-gradient(145deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.06) 100%);
+  --gt-item-hover-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.14);
+  --gt-item-active-bg: linear-gradient(145deg, rgba(255, 255, 255, 0.19) 0%, rgba(255, 255, 255, 0.095) 100%);
+  --gt-item-active-border: rgba(255, 255, 255, 0.30);
+  --gt-item-active-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.32),
+    0 4px 12px rgba(0, 0, 0, 0.22);
+  --gt-item-press-bg: rgba(255, 255, 255, 0.22);
+}
+
+html[data-theme="light"] {
+  --gt-glass-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.78) 0%, rgba(246, 248, 253, 0.54) 100%);
+  --gt-glass-bg-hover: linear-gradient(155deg, rgba(255, 255, 255, 0.92) 0%, rgba(248, 250, 255, 0.72) 100%);
+  --gt-glass-bg-open: linear-gradient(155deg, rgba(255, 255, 255, 0.96) 0%, rgba(242, 246, 252, 0.82) 100%);
+  --gt-glass-border: rgba(15, 23, 42, 0.13);
+  --gt-glass-border-open: rgba(15, 23, 42, 0.22);
+  --gt-glass-shadow: inset 0 1px 1.5px rgba(255, 255, 255, 0.95), 0 4px 12px rgba(15, 23, 42, 0.09);
+
+  --gt-panel-bg: linear-gradient(160deg, rgba(255, 255, 255, 0.94) 0%, rgba(244, 247, 253, 0.88) 100%);
+  --gt-panel-border: rgba(255, 255, 255, 0.88);
+  --gt-panel-shadow:
+    inset 0 1px 2px rgba(255, 255, 255, 0.98),
+    inset 0 0 14px rgba(255, 255, 255, 0.26),
+    0 12px 32px -10px rgba(76, 73, 91, 0.24),
+    0 0 0 1px rgba(15, 23, 42, 0.09);
+
+  --gt-item-hover-bg: linear-gradient(145deg, rgba(15, 23, 42, 0.055) 0%, rgba(15, 23, 42, 0.085) 100%);
+  --gt-item-hover-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.72);
+  --gt-item-active-bg: linear-gradient(145deg, rgba(255, 255, 255, 0.94) 0%, rgba(245, 249, 255, 0.76) 100%);
+  --gt-item-active-border: rgba(2, 132, 199, 0.30);
+  --gt-item-active-shadow:
+    inset 0 1px 1.5px rgba(255, 255, 255, 0.98),
+    0 4px 12px rgba(82, 77, 99, 0.14);
+  --gt-item-press-bg: rgba(15, 23, 42, 0.11);
+}
+
+/* 加号触发按钮：轻透玻璃圆钮 + 展开时加号旋转 45° 化作关闭 × */
+/* 避免在透明 QWebEngineView 的输入区内使用 backdrop-filter，消除每帧额外 RenderPass 回读。 */
+#composerTools .composer-tools-trigger {
+  position: relative;
+  border: 1px solid var(--gt-glass-border);
+  border-radius: 50%;
+  background: var(--gt-glass-bg);
+  color: var(--text-secondary);
+  box-shadow: var(--gt-glass-shadow);
+  transition:
+    background 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    color 160ms var(--ease-out),
+    box-shadow 160ms var(--ease-out),
+    opacity 140ms var(--ease-out);
+}
+
+#composerTools .composer-tools-trigger:hover {
+  background: var(--gt-glass-bg-hover);
+  border-color: var(--gt-glass-border-open);
+  color: var(--text-primary);
+}
+
+#composerTools .composer-tools-trigger:active {
+  opacity: 0.84;
+}
+
+#composerTools .composer-tools-trigger[aria-expanded="true"] {
+  background: var(--gt-glass-bg-open);
+  border-color: var(--gt-glass-border-open);
+  color: var(--text-primary);
+}
+
+#composerTools .composer-tools-trigger svg {
+  display: block;
+  transform: rotate(0deg);
+  transform-origin: center;
+  transition: transform 200ms var(--ease-spring);
+}
+
+#composerTools .composer-tools-trigger[aria-expanded="true"] svg {
+  transform: rotate(45deg);
+}
+
+/* 玻璃工具弹层：保持向上左对齐定位，增加通透磨砂与弹性展开 */
+#composerToolsPanel.composer-tools-panel {
+  --frame-radius: 14px;
+  --frame-pad: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 158px;
+  max-width: min(260px, calc(100vw - 28px));
+  padding: var(--frame-pad);
+  border: 1px solid var(--gt-panel-border);
+  border-radius: var(--frame-radius);
+  corner-shape: squircle;
+  background: var(--gt-panel-bg);
+  box-shadow: var(--gt-panel-shadow);
+  transform-origin: left bottom;
+  animation: gtPanelOpen 190ms var(--ease-spring) both;
+}
+
+#composerToolsPanel.composer-tools-panel[hidden] {
+  display: none;
+}
+
+@keyframes gtPanelOpen {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* 菜单项：轻透悬停与玻璃感选中态（[aria-pressed="true"] / [data-active="true"]） */
+#composerToolsPanel .composer-tool-item {
+  position: relative;
+  border: 1px solid transparent;
+  border-radius: var(--inner-radius);
+  padding: 5px 10px;
+  min-height: 30px;
+  color: var(--text-primary);
+  background: transparent;
+  transition:
+    background 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    color 150ms var(--ease-out),
+    box-shadow 150ms var(--ease-out),
+    transform 140ms var(--ease-spring);
+}
+
+#composerToolsPanel .composer-tool-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#composerToolsPanel .composer-tool-item svg {
+  opacity: 0.84;
+  transition: opacity 150ms var(--ease-out), transform 160ms var(--ease-spring);
+}
+
+#composerToolsPanel .composer-tool-item:hover:not(:disabled) {
+  background: var(--gt-item-hover-bg);
+  box-shadow: var(--gt-item-hover-shadow);
+}
+
+#composerToolsPanel .composer-tool-item:hover:not(:disabled) svg {
+  opacity: 1;
+}
+
+#composerToolsPanel .composer-tool-item:active:not(:disabled) {
+  background: var(--gt-item-press-bg);
+  opacity: 0.88;
+}
+
+#composerToolsPanel .composer-tool-item[aria-pressed="true"],
+#composerToolsPanel .composer-tool-item[data-active="true"] {
+  background: var(--gt-item-active-bg);
+  border-color: var(--gt-item-active-border);
+  color: var(--inline-fg);
+  box-shadow: var(--gt-item-active-shadow);
+}
+
+#composerToolsPanel .composer-tool-item[aria-pressed="true"] svg,
+#composerToolsPanel .composer-tool-item[data-active="true"] svg {
+  opacity: 1;
+}
+
+#composerToolsPanel .composer-tool-item:disabled {
+  opacity: 0.46;
+  cursor: default;
+}
+
+/* 最小窗口尺寸适配（QuickAsk 最小 340×210） */
+@media (max-width: 420px) {
+  #composerToolsPanel.composer-tools-panel {
+    min-width: 144px;
+    max-width: calc(100vw - 24px);
+  }
+  #composerToolsPanel .composer-tool-item {
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }
+}
+
+@media (max-height: 280px) {
+  #composerToolsPanel.composer-tools-panel {
+    --frame-pad: 4px;
+    bottom: calc(100% + 4px);
+    max-height: calc(100vh - 84px);
+    overflow-y: auto;
+  }
+  #composerToolsPanel .composer-tool-item {
+    min-height: 26px;
+    padding: 3px 8px;
+  }
+}
+
+/* 无障碍：减弱动态与降低透明度 */
+@media (prefers-reduced-motion: reduce) {
+  #composerTools .composer-tools-trigger,
+  #composerTools .composer-tools-trigger svg,
+  #composerToolsPanel.composer-tools-panel,
+  #composerToolsPanel .composer-tool-item,
+  #composerToolsPanel .composer-tool-item svg {
+    animation: none !important;
+    transition: none !important;
+  }
+  #composerTools .composer-tools-trigger:active,
+  #composerToolsPanel .composer-tool-item:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  #composerTools .composer-tools-trigger,
+  #composerToolsPanel.composer-tools-panel {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background: var(--menu-bg);
+  }
+}

@@ -12,13 +12,16 @@ import os
 if os.name == "nt":
     from ctypes import wintypes
 from pathlib import Path
+import sqlite3
 import sys
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from PyQt6.QtCore import QAbstractNativeEventFilter, QObject, QPoint, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QAbstractNativeEventFilter, QObject, QPoint, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QCursor, QFont, QGuiApplication, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
+
+from ui_corners import smooth_rect
 
 BASE_DIR = (
     Path(sys.executable).resolve().parent
@@ -33,9 +36,12 @@ MAX_MEMORY_CHARS = 8000
 
 HOTKEY_ID_SMART = 1001
 HOTKEY_ID_REGION = 1002
+HOTKEY_ID_TOGGLE = 1003
 HOTKEY_ID_PROBE = 1099
 DEFAULT_HOTKEY_SMART = "Alt+Q"
 DEFAULT_HOTKEY_REGION = "Alt+Shift+Q"
+DEFAULT_HOTKEY_TOGGLE = "Ctrl+Alt+Q"
+HOTKEY_NAMES = {HOTKEY_ID_SMART: "smart_ask", HOTKEY_ID_REGION: "region_capture", HOTKEY_ID_TOGGLE: "toggle_popup"}
 WM_HOTKEY = 0x0312
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
@@ -80,6 +86,7 @@ def build_default_config(lang: Optional[str] = None) -> Dict[str, Any]:
         "hotkeys": {
             "smart_ask": DEFAULT_HOTKEY_SMART,
             "region_capture": DEFAULT_HOTKEY_REGION,
+            "toggle_popup": DEFAULT_HOTKEY_TOGGLE,
         },
         "capture": {
             "screenshot_dir": "~/Pictures/QuickAsk",
@@ -100,6 +107,7 @@ def build_default_config(lang: Optional[str] = None) -> Dict[str, Any]:
             "theme": "dark",
             "lang": resolved_lang,
             "pinned": False,
+            "instant": False,
             "width_ratio": 0.5,
             "height_ratio": 0.5,
         },
@@ -136,7 +144,8 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
     hk = _require_dict_section("hotkeys")
     hk.setdefault("smart_ask", DEFAULT_HOTKEY_SMART)
     hk.setdefault("region_capture", DEFAULT_HOTKEY_REGION)
-    if not isinstance(hk["smart_ask"], str) or not isinstance(hk["region_capture"], str):
+    hk.setdefault("toggle_popup", DEFAULT_HOTKEY_TOGGLE)
+    if any(not isinstance(hk[name], str) for name in HOTKEY_NAMES.values()):
         raise ValueError("配置节 hotkeys 中的快捷键必须是字符串")
 
     cap = _require_dict_section("capture")
@@ -170,6 +179,7 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
     ui = _require_dict_section("ui")
     ui.setdefault("theme", "dark")
     ui.setdefault("pinned", False)
+    ui.setdefault("instant", False)
     ui.setdefault("width_ratio", 0.5)
     ui.setdefault("height_ratio", 0.5)
     try:
@@ -355,7 +365,7 @@ def build_tray_icon() -> QIcon:
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     p.setPen(QPen(QColor("#38BDF8"), 3))
     p.setBrush(QColor("#111726"))
-    p.drawRoundedRect(6, 6, 52, 52, 14, 14)
+    p.drawPath(smooth_rect(QRectF(6, 6, 52, 52), 14))
 
     font = QFont("Segoe UI", 28)
     font.setBold(True)
@@ -504,7 +514,11 @@ class QuickAskApp:
         raw_shot_dir = str((cfg.get("capture") or {}).get("screenshot_dir") or "~/Pictures/QuickAsk")
         self.screenshot_dir = Path(raw_shot_dir).expanduser()
         self.popup = QuickAskPopup(cfg, config_path=self.config_path)
+        self.popup.usage_summary = self.history_store.usage_summary
         self.overlay = RegionCaptureOverlay(self.screenshot_dir, lang=self._lang)
+        self.popup.hide_blocked = lambda: bool(
+            self._worker is not None or self._capturing_smart or self.overlay.isVisible()
+        )
 
         self.overlay.captured_action.connect(self._on_region_action_captured)
         self.overlay.copied.connect(self._on_region_copied)
@@ -574,7 +588,7 @@ class QuickAskApp:
         self._update_tray_tooltip()
 
         self.tray_menu = FluentTrayMenu(
-            smart_hotkey=self.cfg["hotkeys"]["smart_ask"],
+            smart_hotkey=self.cfg["hotkeys"]["toggle_popup"],
             region_hotkey=self.cfg["hotkeys"]["region_capture"],
             lang=self._lang,
             is_light=self._is_light_theme(),
@@ -602,6 +616,7 @@ class QuickAskApp:
                 self._lang,
                 smart=self.cfg["hotkeys"]["smart_ask"],
                 region=self.cfg["hotkeys"]["region_capture"],
+                toggle=self.cfg["hotkeys"]["toggle_popup"],
             )
         )
 
@@ -611,10 +626,7 @@ class QuickAskApp:
             self._pynput_hk_bridge.triggered.connect(self._handle_hotkey)
             self._pynput_hk_manager = PynputHotkeyManager(self._pynput_hk_bridge.triggered.emit)
             mapping: Dict[int, str] = {}
-            for hk_id, key_name in (
-                (HOTKEY_ID_SMART, "smart_ask"),
-                (HOTKEY_ID_REGION, "region_capture"),
-            ):
+            for hk_id, key_name in HOTKEY_NAMES.items():
                 spec = str((self.cfg.get("hotkeys") or {}).get(key_name) or "").strip()
                 if not spec:
                     continue
@@ -641,10 +653,7 @@ class QuickAskApp:
         self.qt_app.installNativeEventFilter(self._hk_filter)
         user32 = ctypes.windll.user32
 
-        for hk_id, key_name in (
-            (HOTKEY_ID_SMART, "smart_ask"),
-            (HOTKEY_ID_REGION, "region_capture"),
-        ):
+        for hk_id, key_name in HOTKEY_NAMES.items():
             spec = self.cfg["hotkeys"][key_name]
             try:
                 mods, vk = parse_hotkey(spec)
@@ -728,7 +737,7 @@ class QuickAskApp:
                     self._registered_ids.append(hk_id)
                     self._registered_combos[hk_id] = (m, v)
                 else:
-                    key_name = "smart_ask" if hk_id == HOTKEY_ID_SMART else "region_capture"
+                    key_name = HOTKEY_NAMES[hk_id]
                     spec = str((self.cfg.get("hotkeys") or {}).get(key_name) or "")
                     if spec:
                         failed_specs.append(spec)
@@ -764,6 +773,8 @@ class QuickAskApp:
             self.trigger_smart_ask()
         elif hk_id == HOTKEY_ID_REGION:
             self.trigger_region_capture()
+        elif hk_id == HOTKEY_ID_TOGGLE and not (self._capturing_smart or self.overlay.isVisible()):
+            self.popup.toggle_visibility()
 
     def _prepare_capture_hide(self, *, hide_popup: bool, hide_board: bool = True, hide_pins: bool = True) -> None:
         """截屏前统一暂隐主窗/画板/可见贴屏并收起缩放预览框，短等 DWM 完成刷新防止截入残影。"""
@@ -1081,6 +1092,8 @@ class QuickAskApp:
             undo_manager=self.undo_manager,
         )
         worker.step_changed.connect(self._on_worker_step)
+        worker.usage_received.connect(self._on_usage_received)
+        worker.response_info.connect(self._on_response_info)
         worker.delta_received.connect(self._on_worker_delta)
         worker.tool_event.connect(self._on_worker_tool_event)
         worker.tool_approval_requested.connect(self._on_worker_tool_approval)
@@ -1131,6 +1144,7 @@ class QuickAskApp:
             parent=self.qt_app,
         )
         worker.step_changed.connect(self._on_worker_step)
+        worker.usage_received.connect(self._on_usage_received)
         worker.compacted.connect(
             lambda req, summary, error: self._on_compaction_finished(req, payload, end, summary, error)
         )
@@ -1169,6 +1183,18 @@ class QuickAskApp:
             "compaction": compact if not error else {},
             "error": error,
         })
+
+    def _on_usage_received(self, provider: str, usage: dict) -> None:
+        try:
+            self.history_store.record_usage(provider, usage)
+        except (sqlite3.Error, OSError) as exc:
+            self.popup.set_status(f"Usage / 用量记录失败 · {exc}")
+            return
+        self.popup._run_js("onUsageChanged", provider)
+
+    def _on_response_info(self, req_id: int, info: dict) -> None:
+        if req_id == self._active_request_id:
+            self.popup._run_js("onResponseInfo", info)
 
     def _on_worker_step(self, req_id: int, step_idx: int, visible: bool) -> None:
         if req_id == self._active_request_id:
@@ -1349,61 +1375,36 @@ class QuickAskApp:
 
     def _rebind_hotkeys(
         self,
-        new_smart: str,
-        new_region: str,
-        *,
-        strict_smart: bool = True,
-        strict_region: bool = True,
+        bindings: Dict[int, Tuple[str, str, bool]],
     ) -> Tuple[bool, str, str]:
-        """实时重新注册全局热键；支持对未变更的已有冲突热键宽容放行，不阻断保存主题等其他无关设置。"""
+        """按配置批量重绑，未改动的既有冲突不阻止保存其他设置。"""
+        mapping = {}
+        combos = {}
+        for hk_id, (spec, field, strict) in bindings.items():
+            try:
+                mapping[hk_id] = normalize_hotkey_spec(spec)
+                combos[hk_id] = parse_hotkey(mapping[hk_id])
+            except ValueError as exc:
+                if strict:
+                    return False, field, str(exc)
+        old_combos = dict(self._registered_combos)
+        if old_combos == combos and set(self._registered_ids) == set(combos):
+            return True, "", ""
         if os.name != "nt":
-            mgr = getattr(self, "_pynput_hk_manager", None)
+            mgr = self._pynput_hk_manager
             if mgr is None:
                 return True, "", ""
-            mapping: Dict[int, str] = {}
-            new_combos: Dict[int, Tuple[int, int]] = {}
-            for hk_id, raw_spec, field_name, strict in (
-                (HOTKEY_ID_SMART, new_smart, "hotkey_smart", strict_smart),
-                (HOTKEY_ID_REGION, new_region, "hotkey_region", strict_region),
-            ):
-                try:
-                    norm = normalize_hotkey_spec(raw_spec)
-                    mapping[hk_id] = norm
-                    new_combos[hk_id] = parse_hotkey(norm)
-                except ValueError as exc:
-                    if strict:
-                        return False, field_name, str(exc)
+            previous = mgr.active_specs
             ok, err = mgr.start(mapping)
-            if ok:
-                self._registered_ids = list(mapping.keys())
-                self._registered_combos = new_combos
-                self._hotkey_conflicts = []
-                self.popup.set_hotkey_conflicts([])
-            else:
-                self._hotkey_conflicts = [err] if err else []
-                self.popup.set_hotkey_conflicts(self._hotkey_conflicts)
-            return True, "", ""
-
-        try:
-            new_s_combo = parse_hotkey(new_smart)
-        except ValueError as exc:
-            if strict_smart:
-                return False, "hotkey_smart", str(exc)
-            new_s_combo = None
-        try:
-            new_r_combo = parse_hotkey(new_region)
-        except ValueError as exc:
-            if strict_region:
-                return False, "hotkey_region", str(exc)
-            new_r_combo = None
-
-        old_combos = dict(self._registered_combos)
-        if (
-            old_combos.get(HOTKEY_ID_SMART) == new_s_combo
-            and old_combos.get(HOTKEY_ID_REGION) == new_r_combo
-            and (new_s_combo is None or HOTKEY_ID_SMART in self._registered_ids)
-            and (new_r_combo is None or HOTKEY_ID_REGION in self._registered_ids)
-        ):
+            if not ok:
+                changed = next((field for _, field, strict in bindings.values() if strict), None)
+                if changed:
+                    mgr.start(previous)
+                    return False, changed, err
+            self._registered_ids = list(combos) if ok else []
+            self._registered_combos = combos if ok else {}
+            self._hotkey_conflicts = [] if ok else [err]
+            self.popup.set_hotkey_conflicts(self._hotkey_conflicts)
             return True, "", ""
 
         user32 = ctypes.windll.user32
@@ -1423,35 +1424,18 @@ class QuickAskApp:
                     self._registered_combos[hk_id] = (m, v)
 
         new_conflicts: list[str] = []
-        if new_s_combo is not None:
-            if user32.RegisterHotKey(None, HOTKEY_ID_SMART, new_s_combo[0], new_s_combo[1]):
-                self._registered_ids.append(HOTKEY_ID_SMART)
-                self._registered_combos[HOTKEY_ID_SMART] = new_s_combo
-            elif strict_smart:
+        for hk_id, combo in combos.items():
+            spec, field, strict = bindings[hk_id]
+            if user32.RegisterHotKey(None, hk_id, *combo):
+                self._registered_ids.append(hk_id)
+                self._registered_combos[hk_id] = combo
+            elif strict:
                 _restore_old()
-                msg = (
-                    f"Global hotkey {new_smart} is occupied by another app."
-                    if self._lang == "en"
-                    else f"全局快捷键 {new_smart} 已被其他软件占用，请换一个组合"
-                )
-                return False, "hotkey_smart", msg
+                msg = (f"Global hotkey {spec} is occupied by another app." if self._lang == "en"
+                       else f"全局快捷键 {spec} 已被其他软件占用，请换一个组合")
+                return False, field, msg
             else:
-                new_conflicts.append(new_smart)
-
-        if new_r_combo is not None:
-            if user32.RegisterHotKey(None, HOTKEY_ID_REGION, new_r_combo[0], new_r_combo[1]):
-                self._registered_ids.append(HOTKEY_ID_REGION)
-                self._registered_combos[HOTKEY_ID_REGION] = new_r_combo
-            elif strict_region:
-                _restore_old()
-                msg = (
-                    f"Global hotkey {new_region} is occupied by another app."
-                    if self._lang == "en"
-                    else f"全局快捷键 {new_region} 已被其他软件占用，请换一个组合"
-                )
-                return False, "hotkey_region", msg
-            else:
-                new_conflicts.append(new_region)
+                new_conflicts.append(spec)
 
         self._hotkey_conflicts = new_conflicts
         self.popup.set_hotkey_conflicts(new_conflicts)
@@ -1601,44 +1585,28 @@ class QuickAskApp:
             self._on_hotkey_recording_changed(False)
 
         # 1. 热键合法性与系统占用预检：仅对本次实际改动的热键严格拦截，未改动的既有冲突热键不阻断保存主题等其他设置
-        cur_smart = str(self.cfg["hotkeys"].get("smart_ask", DEFAULT_HOTKEY_SMART) or DEFAULT_HOTKEY_SMART).strip()
-        cur_region = str(self.cfg["hotkeys"].get("region_capture", DEFAULT_HOTKEY_REGION) or DEFAULT_HOTKEY_REGION).strip()
-        new_smart = str(data.get("hotkey_smart") or cur_smart).strip()
-        new_region = str(data.get("hotkey_region") or cur_region).strip()
-
-        def _safe_norm(spec: str) -> str:
-            try:
-                return normalize_hotkey_spec(spec)
-            except ValueError:
-                return spec
-
-        smart_changed = _safe_norm(new_smart) != _safe_norm(cur_smart)
-        region_changed = _safe_norm(new_region) != _safe_norm(cur_region)
-
+        previous = {}
+        bindings = {}
         owned = set(self._registered_combos.values())
-        ok_s, norm_s, err_s = probe_hotkey_available(new_smart, owned)
-        if not ok_s:
-            if smart_changed:
-                self.popup._run_js("onSettingsSaveError", {"field": "hotkey_smart", "message": err_s})
+        for hk_id, field, default in (
+            (HOTKEY_ID_SMART, "hotkey_smart", DEFAULT_HOTKEY_SMART),
+            (HOTKEY_ID_REGION, "hotkey_region", DEFAULT_HOTKEY_REGION),
+            (HOTKEY_ID_TOGGLE, "hotkey_toggle", DEFAULT_HOTKEY_TOGGLE),
+        ):
+            old = str(self.cfg["hotkeys"].get(HOTKEY_NAMES[hk_id]) or default).strip()
+            previous[hk_id] = (old, field, False)
+            spec = str(data.get(field) or old).strip()
+            ok, norm, err = probe_hotkey_available(spec, owned)
+            changed = spec != old
+            if not ok and changed:
+                self.popup._run_js("onSettingsSaveError", {"field": field, "message": err})
                 return
-            norm_s = _safe_norm(cur_smart)
-        ok_r, norm_r, err_r = probe_hotkey_available(new_region, owned)
-        if not ok_r:
-            if region_changed:
-                self.popup._run_js("onSettingsSaveError", {"field": "hotkey_region", "message": err_r})
+            norm = norm or old
+            if any(norm == other for other, _, _ in bindings.values()):
+                msg = "Global hotkeys must be distinct." if self._lang == "en" else "全局快捷键不能相同"
+                self.popup._run_js("onSettingsSaveError", {"field": field, "message": msg})
                 return
-            norm_r = _safe_norm(cur_region)
-        if norm_s == norm_r:
-            same_msg = (
-                "Smart Ask and Region Capture hotkeys cannot be the same."
-                if self._lang == "en"
-                else "智能划词快捷键与截图快捷键不能相同"
-            )
-            self.popup._run_js("onSettingsSaveError", {
-                "field": "hotkey_region",
-                "message": same_msg,
-            })
-            return
+            bindings[hk_id] = (norm, field, changed)
 
         # 2. 在深拷贝副本上构建新配置并原子落盘，失败时不污染内存状态
         candidate_cfg = json.loads(json.dumps(self.cfg))
@@ -1659,6 +1627,11 @@ class QuickAskApp:
             candidate_cfg.setdefault("ui", {})["theme"] = data["theme"]
 
         ui_block = candidate_cfg.setdefault("ui", {})
+        threshold = data.get("low_balance")
+        if type(threshold) in (int, float) and 0 <= threshold <= 1000000:
+            ui_block["low_balance"] = threshold
+        if isinstance(data.get("instant"), bool):
+            ui_block["instant"] = data["instant"]
         for app_key in ("opacity", "font_size", "accent_color", "text_contrast", "ocean_bg", "bg_scene", "bg_params", "density", "shark_count", "fish_count", "greetings"):
             if app_key in data:
                 ui_block[app_key] = data[app_key]
@@ -1686,8 +1659,8 @@ class QuickAskApp:
             except (TypeError, ValueError):
                 pass
 
-        candidate_cfg.setdefault("hotkeys", {})["smart_ask"] = norm_s
-        candidate_cfg["hotkeys"]["region_capture"] = norm_r
+        for hk_id, (spec, _, _) in bindings.items():
+            candidate_cfg["hotkeys"][HOTKEY_NAMES[hk_id]] = spec
 
         # 同步持久化选中的模型（支持免 Key 本地扫描模型自动接入）
         sel_model = str(data.get("selected_model") or "").strip()
@@ -1700,12 +1673,7 @@ class QuickAskApp:
             )
 
         # 3. 实时重绑全局热键（免重启生效；未变更的已有冲突热键不阻断保存其他设置）
-        ok_rebind, err_field, err_msg = self._rebind_hotkeys(
-            norm_s,
-            norm_r,
-            strict_smart=smart_changed,
-            strict_region=region_changed,
-        )
+        ok_rebind, err_field, err_msg = self._rebind_hotkeys(bindings)
         if not ok_rebind:
             self.popup._run_js("onSettingsSaveError", {"field": err_field, "message": err_msg})
             return
@@ -1714,7 +1682,7 @@ class QuickAskApp:
         try:
             save_config_atomic(self.config_path, candidate_cfg)
         except OSError as exc:
-            self._rebind_hotkeys(cur_smart, cur_region, strict_smart=False, strict_region=False)
+            self._rebind_hotkeys(previous)
             lang = candidate_cfg.get("ui", {}).get("lang", "zh")
             msg = (
                 f"Failed to write config.json: {exc}"
@@ -1735,7 +1703,7 @@ class QuickAskApp:
         self.overlay.set_language(self._lang)
 
         if hasattr(self, "tray_menu"):
-            self.tray_menu.update_hotkeys(norm_s, norm_r)
+            self.tray_menu.update_hotkeys(bindings[HOTKEY_ID_TOGGLE][0], bindings[HOTKEY_ID_REGION][0])
             self.tray_menu.set_language(self._lang)
             self.tray_menu.set_theme(self._is_light_theme())
         if self._pin_manager is not None:
@@ -1779,8 +1747,9 @@ class QuickAskApp:
             "shark_count": app_vals["shark_count"],
             "fish_count": app_vals["fish_count"],
             "greetings": app_vals["greetings"],
-            "hotkey_smart": norm_s,
-            "hotkey_region": norm_r,
+            **{field: spec for spec, field, _ in bindings.values()},
+            "instant": ui_block.get("instant") is True,
+            "low_balance": ui_block.get("low_balance", 0),
             "models": models,
             "default_model": default_model,
             "restarting": want_restart,
@@ -2066,6 +2035,11 @@ class QuickAskApp:
         self.qt_app.quit()
 
 
+def _configure_webengine_chromium_flags() -> None:
+    """保留启动钩子以兼容调用方；Windows 11 主弹窗改用非透明 DWM 原生圆角窗口，不再叠加 Chromium 渲染覆盖参数。"""
+    return
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="QuickAsk — Minimalist desktop AI floating assistant")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="配置文件路径")
@@ -2076,6 +2050,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     from capture import enable_per_monitor_dpi_awareness
 
     enable_per_monitor_dpi_awareness()
+    _configure_webengine_chromium_flags()
     if hasattr(QGuiApplication, "setHighDpiScaleFactorRoundingPolicy"):
         QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough

@@ -60,7 +60,8 @@
   ],
   "hotkeys": {
     "smart_ask": "Alt+Q",
-    "region_capture": "Alt+Shift+Q"
+    "region_capture": "Alt+Shift+Q",
+    "toggle_popup": "Ctrl+Alt+Q"
   },
   "capture": {
     "screenshot_dir": "~/Pictures/QuickAsk",
@@ -74,6 +75,8 @@
   "ui": {
     "theme": "dark",
     "pinned": false,
+    "instant": false,
+    "low_balance": 0,
     "width_ratio": 0.5,
     "height_ratio": 0.5
   }

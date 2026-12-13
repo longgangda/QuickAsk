@@ -54,6 +54,8 @@ def _sanitize_messages(messages: Any) -> List[Dict[str, Any]]:
             entry["isError"] = True
         if item.get("thoughtSec"):
             entry["thoughtSec"] = str(item["thoughtSec"])
+        if role == "assistant" and isinstance(item.get("answerInfo"), dict):
+            entry["answerInfo"] = item["answerInfo"]
         cleaned.append(entry)
     return cleaned
 
@@ -132,6 +134,24 @@ class HistoryStore:
         finally:
             conn.close()
 
+    def record_usage(self, provider: str, usage: dict) -> None:
+        tokens = usage.get("total")
+        with self._connect() as conn:
+            conn.execute("""INSERT INTO daily_usage VALUES (?, ?, 1, ?, ?)
+                ON CONFLICT(day, provider) DO UPDATE SET requests=requests+1,
+                reported=reported+excluded.reported, tokens=tokens+excluded.tokens""",
+                (time.strftime("%Y-%m-%d"), provider, int(tokens is not None), tokens if tokens is not None else 0))
+
+    def usage_summary(self, provider: str) -> dict:
+        with self._connect() as conn:
+            result = {}
+            for period, day in (("today", time.strftime("%Y-%m-%d")), ("all", None)):
+                row = conn.execute("""SELECT COALESCE(SUM(requests),0) AS requests,
+                    COALESCE(SUM(reported),0) AS reported, COALESCE(SUM(tokens),0) AS tokens
+                    FROM daily_usage WHERE provider=? AND (? IS NULL OR day=?)""", (provider, day, day)).fetchone()
+                result[period] = dict(row)
+            return result
+
     def _backup_corrupt_db(self) -> None:
         """将损坏的数据库文件备份为 .broken 并清理残留 WAL/SHM 伴生文件。"""
         if self.db_path.exists():
@@ -180,6 +200,10 @@ class HistoryStore:
                 )
                 """
             )
+            conn.execute("""CREATE TABLE IF NOT EXISTS daily_usage (
+                day TEXT NOT NULL, provider TEXT NOT NULL, requests INTEGER NOT NULL,
+                reported INTEGER NOT NULL, tokens INTEGER NOT NULL, PRIMARY KEY(day, provider)
+            )""")
             columns = conn.execute("PRAGMA table_info(sessions)").fetchall()
             col_names = {column["name"] for column in columns}
             if "compaction_json" not in col_names:

@@ -35,6 +35,8 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import QApplication, QWidget
 
+from ui_corners import nested_radius, smooth_rect
+
 
 @dataclass
 class ForegroundWindowInfo:
@@ -480,13 +482,13 @@ def _draw_toolbar_icon(painter: QPainter, kind: str, rect: QRectF, color: QColor
         painter.drawLine(p(7.0, 7.2), p(7.0, 12.4))
     elif kind == "board":
         # 参考图拼贴画板
-        painter.drawRoundedRect(QRectF(rect.left() + 1.6 * s, rect.top() + 2.0 * s, 4.6 * s, 5.4 * s), 1.2 * s, 1.2 * s)
-        painter.drawRoundedRect(QRectF(rect.left() + 7.8 * s, rect.top() + 2.0 * s, 4.6 * s, 3.6 * s), 1.2 * s, 1.2 * s)
-        painter.drawRoundedRect(QRectF(rect.left() + 1.6 * s, rect.top() + 9.0 * s, 4.6 * s, 3.0 * s), 1.1 * s, 1.1 * s)
-        painter.drawRoundedRect(QRectF(rect.left() + 7.8 * s, rect.top() + 7.2 * s, 4.6 * s, 4.8 * s), 1.2 * s, 1.2 * s)
+        painter.drawPath(smooth_rect(QRectF(rect.left() + 1.6 * s, rect.top() + 2.0 * s, 4.6 * s, 5.4 * s), 1.2 * s))
+        painter.drawPath(smooth_rect(QRectF(rect.left() + 7.8 * s, rect.top() + 2.0 * s, 4.6 * s, 3.6 * s), 1.2 * s))
+        painter.drawPath(smooth_rect(QRectF(rect.left() + 1.6 * s, rect.top() + 9.0 * s, 4.6 * s, 3.0 * s), 1.1 * s))
+        painter.drawPath(smooth_rect(QRectF(rect.left() + 7.8 * s, rect.top() + 7.2 * s, 4.6 * s, 4.8 * s), 1.2 * s))
     elif kind == "copy":
         # 双层圆角矩形复制
-        painter.drawRoundedRect(QRectF(rect.left() + 4.8 * s, rect.top() + 4.6 * s, 7.2 * s, 7.4 * s), 1.5 * s, 1.5 * s)
+        painter.drawPath(smooth_rect(QRectF(rect.left() + 4.8 * s, rect.top() + 4.6 * s, 7.2 * s, 7.4 * s), 1.5 * s))
         path = QPainterPath()
         path.moveTo(p(4.8, 9.4))
         path.lineTo(p(3.2, 9.4))
@@ -681,7 +683,7 @@ class RegionCaptureOverlay(QWidget):
 
         pad_x = 6
         pad_y = 3
-        btn_h = 26
+        btn_h = 28
         gap = 2
         sep_w = 7
         icon_w = 13
@@ -830,7 +832,7 @@ class RegionCaptureOverlay(QWidget):
 
         painter.setPen(QPen(QColor(255, 255, 255, 24), 1.0))
         painter.setBrush(QColor(18, 20, 26, 232))
-        painter.drawRoundedRect(badge_rect, 5, 5)
+        painter.drawPath(smooth_rect(badge_rect, 5))
         painter.setPen(QColor("#E2E8F0"))
         painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
 
@@ -843,28 +845,28 @@ class RegionCaptureOverlay(QWidget):
             return
 
         bar = QRectF(self._toolbar_rect)
+        radius = 9.0
         # 柔和偏移投影
         painter.setPen(Qt.PenStyle.NoPen)
         for spread, y_off, alpha in ((7.0, 4.0, 22), (3.0, 2.0, 40)):
             painter.setBrush(QColor(4, 6, 12, alpha))
-            painter.drawRoundedRect(
+            painter.drawPath(smooth_rect(
                 bar.adjusted(-spread, -spread + y_off, spread, spread + y_off),
-                9.0 + spread * 0.35,
-                9.0 + spread * 0.35,
-            )
+                radius + spread,
+            ))
 
         # 深墨黑浮岛主体 + 极淡顶光层次 + 1px 发丝边框
         painter.setBrush(QColor(20, 22, 28, 246))
-        painter.drawRoundedRect(bar, 9.0, 9.0)
+        painter.drawPath(smooth_rect(bar, radius))
         sheen = QLinearGradient(bar.topLeft(), bar.bottomLeft())
         sheen.setColorAt(0.0, QColor(255, 255, 255, 11))
         sheen.setColorAt(0.35, QColor(255, 255, 255, 2))
         sheen.setColorAt(1.0, QColor(0, 0, 0, 14))
         painter.setBrush(QBrush(sheen))
-        painter.drawRoundedRect(bar, 9.0, 9.0)
+        painter.drawPath(smooth_rect(bar, radius))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
-        painter.drawRoundedRect(bar.adjusted(0.5, 0.5, -0.5, -0.5), 8.5, 8.5)
+        painter.drawPath(smooth_rect(bar.adjusted(0.5, 0.5, -0.5, -0.5), radius - 0.5))
 
         font = QFont("Segoe UI" if self._lang == "en" else "Microsoft YaHei UI", 9)
         font.setWeight(QFont.Weight.Medium)
@@ -885,7 +887,7 @@ class RegionCaptureOverlay(QWidget):
                 hovered = action == self._hover_action
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor("#FFFFFF") if hovered else QColor("#F1F5F9"))
-                painter.drawRoundedRect(rf, 6.0, 6.0)
+                painter.drawPath(smooth_rect(rf, nested_radius(radius, rf.top() - bar.top())))
 
         if self._tb_pill_opacity > 0.01 and not self._tb_pill_rect.isNull():
             d = max(0.0, min(1.0, self._tb_pill_danger))
@@ -895,7 +897,7 @@ class RegionCaptureOverlay(QWidget):
             aa = round((24 + (54 - 24) * d) * self._tb_pill_opacity)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(rr, gg, bb, aa))
-            painter.drawRoundedRect(self._tb_pill_rect, 6.0, 6.0)
+            painter.drawPath(smooth_rect(self._tb_pill_rect, nested_radius(radius, self._tb_pill_rect.top() - bar.top())))
 
         for action, rect, label in self._toolbar_buttons:
             rf = QRectF(rect)
@@ -906,7 +908,7 @@ class RegionCaptureOverlay(QWidget):
             if is_primary:
                 fg = QColor("#0F1117")
             elif action == "cancel":
-                fg = QColor("#FDA4AF") if hovered else QColor("#8B93A6")
+                fg = QColor("#FDA4AF") if hovered else QColor("#B4BECE")
             else:
                 fg = QColor("#FFFFFF") if hovered else QColor("#CBD3E1")
 
@@ -914,7 +916,7 @@ class RegionCaptureOverlay(QWidget):
             if pressed:
                 cx, cy = rf.center().x(), rf.center().y()
                 painter.translate(cx, cy)
-                painter.scale(0.94, 0.94)
+                painter.scale(0.96, 0.96)
                 painter.translate(-cx, -cy)
 
             if action == "cancel":
@@ -1005,7 +1007,7 @@ class RegionCaptureOverlay(QWidget):
         rect = QRect((self.width() - tw) // 2, 28, tw, th)
         painter.setPen(QPen(QColor("#2E323C"), 1))
         painter.setBrush(QColor(22, 24, 29, 230))
-        painter.drawRoundedRect(rect, 8, 8)
+        painter.drawPath(smooth_rect(rect, 8))
         painter.setPen(QColor("#E6E8EE"))
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 

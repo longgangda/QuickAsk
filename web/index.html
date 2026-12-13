@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>QuickAsk</title>
 <link rel="stylesheet" href="./styles.css" />
+<link rel="stylesheet" href="./usage.css" />
+<link rel="stylesheet" href="./buttons.css" />
+<link rel="stylesheet" href="./motion.css" />
+<link rel="stylesheet" href="./glass-tools.css" />
 <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
 </head>
 <body>
@@ -170,6 +174,13 @@
         </button>
       </div>
 
+      <div class="live-share-pill" id="webSearchPill" aria-live="polite">
+        <span class="live-share-text" id="webSearchText">联网搜索已开启</span>
+        <button class="live-share-off" id="btnWebSearchOff" type="button" aria-label="关闭联网搜索">
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+
       <!-- Agent 模式授权工作区微胶囊（仅开启 Agent 模式时显现） -->
       <div class="agent-ws-bar" id="agentWsBar" aria-live="polite">
         <button class="agent-ws-main" id="btnPickWorkspace" type="button" aria-haspopup="dialog" data-tip="切换授权工作区目录" data-tip-align="left">
@@ -191,27 +202,6 @@
       <div class="composer-wrap">
         <div class="cmd-menu" id="cmdMenu"></div>
         <div class="composer">
-          <div class="composer-left">
-            <button class="cap-btn" id="btnAttachFile" type="button" aria-label="附加本地文件" data-tip="附加本地文件" data-tip-align="left">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
-              </svg>
-            </button>
-            <button class="cap-btn toggle-btn" id="btnScreenShare" type="button" aria-label="共享屏幕" data-active="false" data-tip="共享屏幕：开启后提问自动看当前屏幕" data-tip-align="left">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="2.5" y="4" width="19" height="13" rx="2.5"/>
-                <path d="M8 21h8M12 17v4"/>
-                <circle cx="12" cy="10.5" r="2"/>
-              </svg>
-            </button>
-            <button class="cap-btn toggle-btn" id="btnWebSearch" type="button" aria-label="联网搜索" data-active="false" data-tip="联网搜索（默认关闭，需要查最新信息时开启）" data-tip-align="left">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="9"/>
-                <path d="M3.6 9h16.8M3.6 15h16.8"/>
-                <path d="M12 3a14 14 0 0 1 3.4 9 14 14 0 0 1-3.4 9 14 14 0 0 1-3.4-9A14 14 0 0 1 12 3z"/>
-              </svg>
-            </button>
-          </div>
           <textarea id="promptInput" rows="1" placeholder="提问，输入 / 查看指令…"></textarea>
           <div class="composer-actions">
             <button class="send-btn" id="btnSend" type="button" aria-label="发送" data-state="idle" data-tip="发送" data-tip-align="right">
@@ -226,6 +216,36 @@
         </div>
         <div class="composer-subbar" id="composerSubbar">
           <div class="composer-subbar-left">
+            <div class="composer-tools" id="composerTools">
+              <button class="cap-btn composer-tools-trigger" id="btnComposerTools" type="button" aria-controls="composerToolsPanel" aria-expanded="false" aria-label="提问工具" data-tip="提问工具" data-tip-align="left">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+              </button>
+              <div class="composer-tools-panel" id="composerToolsPanel" hidden>
+                <button class="composer-tool-item" id="btnAttachFile" type="button" aria-label="附加本地文件" data-tip="附加本地文件">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+                  </svg>
+                  <span id="toolAttachLabel">附加本地文件</span>
+                </button>
+                <button class="composer-tool-item toggle-btn" id="btnScreenShare" type="button" aria-label="共享屏幕" aria-pressed="false" data-active="false" data-tip="共享屏幕：开启后提问自动看当前屏幕">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2.5" y="4" width="19" height="13" rx="2.5"/>
+                    <path d="M8 21h8M12 17v4"/>
+                    <circle cx="12" cy="10.5" r="2"/>
+                  </svg>
+                  <span id="toolShareLabel">共享屏幕</span>
+                </button>
+                <button class="composer-tool-item toggle-btn" id="btnWebSearch" type="button" aria-label="联网搜索" aria-pressed="false" data-active="false" data-tip="联网搜索（默认关闭，需要查最新信息时开启）">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9"/>
+                    <path d="M3.6 9h16.8M3.6 15h16.8"/>
+                    <path d="M12 3a14 14 0 0 1 3.4 9 14 14 0 0 1-3.4 9 14 14 0 0 1-3.4-9A14 14 0 0 1 12 3z"/>
+                  </svg>
+                  <span id="toolSearchLabel">联网搜索</span>
+                </button>
+              </div>
+            </div>
+            <div class="subbar-sep" aria-hidden="true"></div>
             <div class="model-picker-wrap" id="modelPickerWrap">
               <div class="model-menu" id="modelMenu" role="menu"></div>
               <button class="model-circle" id="btnModel" type="button" data-open="false" data-tip="切换模型" data-tip-align="left">
@@ -235,6 +255,12 @@
                   <path d="M6 9l6 6 6-6"/>
                 </svg>
               </button>
+            </div>
+            <button id="btnUsage" type="button" aria-expanded="false" aria-controls="usagePanel" hidden></button>
+            <div id="usagePanel" hidden>
+              <div id="usageDetails"></div>
+              <button id="btnRefreshUsage" type="button" data-i18n="refresh_usage">刷新</button>
+              <button id="btnUsagePortal" type="button" hidden>AI Studio</button>
             </div>
             <span class="subbar-sep" aria-hidden="true"></span>
             <button class="agent-mode-btn" id="btnAgentMode" type="button" data-active="false" data-tip="Agent 模式：开启后可安全读写工作区文件" data-tip-align="left">
@@ -338,6 +364,23 @@
 
             <div class="settings-row-card">
               <div class="settings-row-meta">
+                <span class="settings-row-title" id="instantTitle" data-i18n="instant_title">即答模式</span>
+                <span class="settings-row-sub" data-i18n="instant_hint">失焦后自动隐藏。钉住、有草稿或正在回答时保持显示。</span>
+              </div>
+              <button class="qa-switch" id="btnInstant" type="button" role="switch" aria-labelledby="instantTitle" aria-checked="false" data-checked="false">
+                <span class="qa-switch-thumb" aria-hidden="true"></span>
+              </button>
+            </div>
+
+            <div class="settings-row-card">
+              <div class="settings-row-meta">
+                <label class="settings-row-title" for="inpLowBalance" data-i18n="low_title">DeepSeek 低余额提醒</label>
+                <span class="settings-row-sub" data-i18n="low_hint">按账户币种设置，余额低于此值时提示，0 为关闭</span>
+              </div>
+              <input class="settings-input settings-num-input" id="inpLowBalance" type="number" min="0" step="any" max="1000000" value="0" />
+            </div>
+            <div class="settings-row-card">
+              <div class="settings-row-meta">
                 <span class="settings-row-title" id="identityTitle" data-i18n="qa_identity_title">QuickAsk 助手身份</span>
                 <span class="settings-row-sub" data-i18n="qa_identity_sub">让模型知晓 QuickAsk 身份及划词、截屏与文件能力</span>
               </div>
@@ -377,6 +420,13 @@
                 <div class="hotkey-controls">
                   <button class="hotkey-recorder" id="btnRecSmart" type="button" data-role="hotkey_smart" data-value="Alt+Q">Alt+Q</button>
                   <button class="hotkey-reset" id="btnResetSmart" type="button" data-i18n="reset_hk">默认</button>
+                </div>
+              </div>
+              <div class="hotkey-row">
+                <span class="settings-row-sub" data-i18n="hk_toggle_label">显示或隐藏当前对话</span>
+                <div class="hotkey-controls">
+                  <button class="hotkey-recorder" id="btnRecToggle" type="button" data-role="hotkey_toggle" data-value="Ctrl+Alt+Q">Ctrl+Alt+Q</button>
+                  <button class="hotkey-reset" id="btnResetToggle" type="button" data-i18n="reset_hk">默认</button>
                 </div>
               </div>
               <div class="field-error-msg" id="hotkeyErrorMsg"></div>
@@ -689,12 +739,13 @@
               <button class="ocean-step-btn" id="btnSharkPlus" type="button" aria-label="Increase sharks">+</button>
             </div>
           </div>
-          <div class="ocean-pop-row ocean-pop-slider-row">
-            <div class="ocean-pop-head">
-              <span class="ocean-pop-label" id="lblOceanFish">小鱼群</span>
-              <span class="ocean-pop-num" id="valFishCount">36</span>
+          <div class="ocean-pop-row">
+            <span class="ocean-pop-label" id="lblOceanFish">小鱼群</span>
+            <div class="ocean-stepper">
+              <button class="ocean-step-btn" id="btnFishMinus" type="button" aria-label="Decrease fish">−</button>
+              <span class="ocean-pop-num" id="valFishCount" aria-live="polite">36</span>
+              <button class="ocean-step-btn" id="btnFishPlus" type="button" aria-label="Increase fish">+</button>
             </div>
-            <input class="qa-range ocean-mini-range" id="inpFishCount" type="range" min="0" max="80" step="1" value="36" />
           </div>
         </div>
         <div class="bg-scene-controls" id="bgSceneCustomControls" style="display:none"></div>
@@ -716,6 +767,7 @@
 <script src="./backgrounds.js"></script>
 <script src="./markdown.js"></script>
 <script src="./i18n.js"></script>
+<script src="./usage.js"></script>
 <script src="./app.js"></script>
 </body>
 </html>

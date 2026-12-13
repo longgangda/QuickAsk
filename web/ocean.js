@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   // ===========================================================================
-  // 1. 零字符仿生流线鲨鱼 & 鼠标互动引擎（灵敏避让 + 点击水波 + 静置环游）
+  // 1. 字符鲨鱼 & 鼠标互动引擎（灵敏避让 + 点击水波 + 静置环游）
   // ===========================================================================
   const TAU = Math.PI * 2;
   const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
@@ -44,6 +44,11 @@
       this._sharkSeq = 0;
       this._sharkBuf = document.createElement('canvas');
       this._sharkCtx = this._sharkBuf.getContext('2d');
+      this._seeded = false;
+      this._seedRaf = 0;
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && !this._seeded && this.enabled) this.resize();
+      });
       this._resizeRaf = 0;
 
       this._onResize = () => {
@@ -62,10 +67,7 @@
       window.addEventListener('blur', this._handleLeave);
 
       this.resize();
-      if (this.stillMode) {
-        for (let i = 0; i < 60; i++) this.step(1 / 60);
-        this.render();
-      } else {
+      if (!this.stillMode) {
         this.lastTs = performance.now();
         this.raf = requestAnimationFrame(this._loop);
       }
@@ -73,7 +75,7 @@
 
     setTheme(theme) {
       this.theme = theme === 'light' ? 'light' : 'dark';
-      if (this.stillMode) this.render();
+      if (this.enabled && this.stillMode) this.render();
     }
 
     pause() {
@@ -86,6 +88,7 @@
 
     resume() {
       this._paused = false;
+      if (this.enabled && !this._seeded) this.resize();
       if (!this.enabled) return;
       if (this.stillMode) {
         this.render();
@@ -100,6 +103,7 @@
     setEnabled(flag) {
       this.enabled = !!flag;
       if (!this.enabled) {
+        this.canvas.classList.remove('ocean-pending');
         this.pause();
         if (this.ctx && this.canvas) {
           this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
@@ -110,6 +114,8 @@
     }
 
     resize() {
+      // 切到点阵时，共享画布由当前场景独占。
+      if (!this.enabled) return;
       const cw = this.canvas.clientWidth;
       const ch = this.canvas.clientHeight;
       const rect = (cw >= 2 && ch >= 2) ? { width: cw, height: ch } : this.canvas.getBoundingClientRect();
@@ -120,7 +126,10 @@
       const nextH = Math.round(rect.height);
       const nextPixW = Math.round(nextW * this.dpr);
       const nextPixH = Math.round(nextH * this.dpr);
-      const sizeChanged = first || this.canvas.width !== nextPixW || this.canvas.height !== nextPixH;
+      const sizeChanged = first || this._sharkBuf.width !== nextPixW || this._sharkBuf.height !== nextPixH
+        || this.canvas.width !== nextPixW || this.canvas.height !== nextPixH;
+      const scaleX = first ? 1 : nextW / this.w;
+      const scaleY = first ? 1 : nextH / this.h;
       this.w = nextW;
       this.h = nextH;
       if (sizeChanged) {
@@ -135,32 +144,42 @@
         }
       }
 
-      if (first) {
-        this._seed();
-      } else {
-        // 窗口尺寸剧烈变化（如大幅缩小）后，把跑出新水域太远的活跃鱼温和收拢回可见区，避免画面短暂空荡
+      if (!this._seeded) {
+        if (!this.enabled || this._paused) return;
+        this.canvas.classList.add('ocean-pending');
+        if (this._seedRaf) cancelAnimationFrame(this._seedRaf);
+        // WebEngine 启动时可能短暂使用占位尺寸。连续两帧布局稳定后再生成鱼群。
+        const settle = (frames) => {
+          this._seedRaf = requestAnimationFrame(() => {
+            this._seedRaf = 0;
+            if (!this.enabled || this._paused || document.hidden) return;
+            if (this.canvas.clientWidth !== nextW || this.canvas.clientHeight !== nextH) {
+              if (this.canvas.clientWidth && this.canvas.clientHeight) this.resize();
+              return;
+            }
+            if (nextW < 240 || nextH < 130) return;
+            if (frames > 1) return settle(frames - 1);
+            this._seed();
+            this._seeded = true;
+            for (let i = 0; i < 10; i++) this.step(1 / 60);
+            this.render();
+            this.canvas.classList.remove('ocean-pending');
+          });
+        };
+        settle(2);
+        return;
+      }
+      if (scaleX !== 1 || scaleY !== 1) {
         for (const f of this.fish) {
-          if (f.leaving) continue;
-          if (!Number.isFinite(f.x) || !Number.isFinite(f.y)) {
-            f.x = this.w * (0.15 + Math.random() * 0.7);
-            f.y = this.h * (0.15 + Math.random() * 0.7);
-          } else if (f.x < -80 || f.x > this.w + 80 || f.y < -80 || f.y > this.h + 80) {
-            f.x = clamp(f.x, 12, Math.max(16, this.w - 12));
-            f.y = clamp(f.y, 12, Math.max(16, this.h - 12));
-          }
+          f.x *= scaleX;
+          f.y *= scaleY;
         }
         for (const sh of this.sharks) {
-          if (sh.leaving) continue;
-          const n = sh.nodes;
-          if (!Number.isFinite(n[0]) || !Number.isFinite(n[1]) || n[0] < -sh.length * 1.5 || n[0] > this.w + sh.length * 1.5 || n[1] < -sh.length * 1.5 || n[1] > this.h + sh.length * 1.5) {
-            const nx = clamp(Number.isFinite(n[0]) ? n[0] : this.w * 0.5, 24, Math.max(32, this.w - 24));
-            const ny = clamp(Number.isFinite(n[1]) ? n[1] : this.h * 0.42, 24, Math.max(32, this.h - 24));
-            const dx = nx - (Number.isFinite(n[0]) ? n[0] : nx);
-            const dy = ny - (Number.isFinite(n[1]) ? n[1] : ny);
-            for (let k = 0; k < sh.N; k++) {
-              n[k * 2] = Number.isFinite(n[k * 2]) ? n[k * 2] + dx : nx;
-              n[k * 2 + 1] = Number.isFinite(n[k * 2 + 1]) ? n[k * 2 + 1] + dy : ny;
-            }
+          const dx = sh.nodes[0] * (scaleX - 1);
+          const dy = sh.nodes[1] * (scaleY - 1);
+          for (let k = 0; k < sh.N; k++) {
+            sh.nodes[k * 2] += dx;
+            sh.nodes[k * 2 + 1] += dy;
           }
         }
       }
@@ -250,7 +269,18 @@
       }
       this.fish = [];
       for (let i = 0; i < this.targetFishCount; i++) {
-        this.fish.push(this._createFish(false));
+        let f;
+        for (let attempt = 0; attempt < 16; attempt++) {
+          f = this._createFish(false);
+          if (this.fish.some(o => Math.hypot(o.x - f.x, o.y - f.y) < 18)) continue;
+          if (!this.sharks.some(sh => sh.nodes.some((x, j) => j % 2 === 0 &&
+            Math.hypot(x - f.x, sh.nodes[j + 1] - f.y) < 40))) break;
+        }
+        const angle = (f.y < this.h / 2 ? 0 : Math.PI) + (Math.random() - 0.5) * 0.9;
+        const speed = Math.hypot(f.vx, f.vy);
+        f.vx = Math.cos(angle) * speed;
+        f.vy = Math.sin(angle) * speed;
+        this.fish.push(f);
       }
     }
 
@@ -275,6 +305,7 @@
       this.targetSharkCount = isNaN(s) ? 2 : s;
       this.targetFishCount = isNaN(f) ? 36 : f;
 
+      if (!this._seeded) return;
       // 静态模式不跑逐帧动画，直接即时调整并重绘
       if (this.stillMode) {
         this.sharks = this.sharks.filter((sh) => !sh.leaving);
@@ -387,6 +418,7 @@
     }
 
     _handleMove = (e) => {
+      if (!this.enabled || this._paused || this.stillMode) return;
       // 悬停在任意 UI 按钮/控件或打开设置/历史页时，禁止背景点阵跟着发亮闪烁
       if (this._isOverUiControl(e.target)) {
         this.pointer.inside = false;
@@ -411,6 +443,7 @@
     };
 
     _handleDown = (e) => {
+      if (!this.enabled || this._paused || this.stillMode) return;
       if (e.target.closest('button, textarea, input, .topbar, .composer, .composer-subbar, .model-menu, .chat-scroll, .ctx-bar, .ocean-dock')) {
         return;
       }
@@ -486,7 +519,7 @@
     };
 
     step(dt) {
-      if (!this.w || !this.h) return;
+      if (!this._seeded || !this.w || !this.h) return;
       this.time += dt;
       this.pointer.speed *= Math.exp(-dt * 8);
 
@@ -835,10 +868,10 @@
           const x = c * gs + gs * 0.5;
           const y = r * gs + gs * 0.5;
           if (x > W - 6 || y > H - 6) continue;
-          const twinkle = 0.5 + 0.5 * Math.sin(this.time * 0.85 + c * 0.9 + r * 1.3);
+          // 静置时网格亮度固定，只有交互产生局部波纹。
           const alpha = isDark
-            ? 0.024 + twinkle * 0.012 + e * 0.14
-            : 0.028 + twinkle * 0.012 + e * 0.10;
+            ? 0.030 + e * 0.14
+            : 0.034 + e * 0.10;
           ctx.fillStyle = isDark
             ? (e > 0.22 ? `rgba(125, 211, 252, ${alpha.toFixed(3)})` : `rgba(186, 200, 224, ${alpha.toFixed(3)})`)
             : `rgba(30, 41, 59, ${alpha.toFixed(3)})`;
@@ -889,6 +922,25 @@
       for (const sh of this.sharks) {
         this._drawSleekShark(sh, isDark);
       }
+    }
+
+    // LeiBox ASCII Shark Ocean (stacked): mask the existing animated body with a cached glyph tile.
+    _characterMask() {
+      if (!this._glyphMask) {
+        const tile = document.createElement('canvas');
+        tile.width = 90;
+        tile.height = 56;
+        const g = tile.getContext('2d');
+        g.font = 'bold 8px monospace';
+        const chars = '+=x#*%@/:-';
+        for (let y = 0; y < 8; y++) {
+          for (let x = 0; x < 18; x++) {
+            g.fillText(chars[(x * 3 + y * 7 + x * y) % chars.length], x * 5, y * 7 + 6);
+          }
+        }
+        this._glyphMask = this._sharkCtx.createPattern(tile, 'repeat');
+      }
+      return this._glyphMask;
     }
 
     _drawSleekShark(sh, isDark) {
@@ -1067,10 +1119,15 @@
         }
       }
 
-      // 将整条丝滑一体雕塑鲨鱼以柔和冷玻璃透明度叠加到主画布
+      bctx.save();
+      bctx.globalCompositeOperation = 'destination-in';
+      bctx.fillStyle = this._characterMask();
+      bctx.fillRect(0, 0, this.w, this.h);
+      bctx.restore();
+
       mainCtx.save();
       mainCtx.setTransform(1, 0, 0, 1, 0, 0);
-      mainCtx.globalAlpha = (isDark ? 0.42 : 0.34) * depthAlpha;
+      mainCtx.globalAlpha = (isDark ? 0.68 : 0.50) * depthAlpha;
       mainCtx.drawImage(buf, 0, 0);
       mainCtx.restore();
     }

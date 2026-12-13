@@ -1,0 +1,86 @@
+#btnUsage, #usagePanel button, .answer-info button {
+  min-height: 24px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 0;
+  border-radius: 7px;
+  padding: 3px 6px;
+  cursor: pointer;
+}
+#btnUsage svg { display: block; margin: auto; }
+#usageDetails { font-variant-numeric: tabular-nums; }
+#btnUsage { min-width: 26px; flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#btnUsage.low { color: #dc6b43; font-weight: 600; }
+#btnUsage:hover, #btnUsage[aria-expanded="true"], #usagePanel button:hover, .answer-info button:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+#usagePanel {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 12px;
+  z-index: 72;
+  padding: 10px 12px;
+  max-height: calc(100vh - 95px);
+  max-width: min(300px, 78vw);
+  overflow: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 13px;
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-menu);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.7;
+}
+#usageDetails { white-space: pre-line; margin-bottom: 4px; }
+#usagePanel button, .answer-info button { color: var(--accent-color); }
+#usagePanel button:disabled, #btnWebSearch:disabled { opacity: .55; cursor: default; }
+#btnUsage[hidden], #usagePanel[hidden], #btnUsagePortal[hidden] { display: none; }
+.composer-subbar-left .model-picker-wrap { flex-shrink: 1; min-width: 0; }
+.model-picker-wrap #btnModel { min-width: 0; }
+.answer-info { color: var(--text-muted); font-size: 11px; margin-top: 7px; overflow-wrap: anywhere; }
+.answer-info summary { cursor: pointer; min-height: 24px; line-height: 24px; }
+.answer-info button { display: block; text-align: left; max-width: 100%; overflow-wrap: anywhere; }
+.answer-info div { margin: 0 6px 5px; color: var(--text-secondary); }
+/* 常规窗口保留整组提示，紧凑窗口只保留操作。 */
+.stage.is-empty #composerSubbar { flex-wrap: wrap; }
+.stage.is-empty .composer-subbar-left { flex: 1 1 242px; }
+.stage.is-empty #composerHints {
+  display: flex !important;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  max-width: 100%;
+  margin-left: auto;
+  padding-left: 6px;
+  line-height: 18px;
+  overflow: visible;
+  opacity: .85;
+}
+.stage.is-empty #composerHints > span + span { margin-left: 6px; }
+.stage.is-empty #btnModel { padding: 0 4px; }
+.stage.is-empty #btnAgentMode { padding: 0 4px; }
+.stage.is-empty .subbar-sep { margin: 0 3px; }
+.stage.is-empty #btnUsage { padding: 3px 4px; }
+@media (max-width: 610px), (max-height: 280px) {
+  .stage.is-empty #composerHints { display: none !important; }
+}
+@container (width < 420px) {
+  .hero-quick-row { display: none; }
+}
+/* 让欢迎区只占用输入栏上方的剩余空间。 */
+.stage.is-empty .hero-greeting {
+  position: relative;
+  top: auto;
+  margin: auto 0;
+  min-height: 0;
+  flex-shrink: 1;
+  container-type: size;
+  flex-grow: 1;
+}
+@container (height < 125px) {
+  .hero-quick-row { display: none; }
+}
+@container (height < 55px) {
+  .hero-title { display: none; }
+}

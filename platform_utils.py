@@ -331,6 +331,24 @@ def set_window_topmost_native(widget, pinned: bool, *, allow_hidden: bool = Fals
         return False
 
 
+def is_windows11_native() -> bool:
+    return os.name == "nt" and sys.getwindowsversion().build >= 22000
+
+
+def apply_win11_round_corners_native(widget) -> bool:
+    """让 DWM 为无边框窗口裁切圆角。系统拒绝时保留不透明矩形窗口。"""
+    if not is_windows11_native():
+        return False
+    try:
+        setter = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        setter.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+        setter.restype = ctypes.c_long
+        preference = ctypes.c_int(2)  # DWMWCP_ROUND
+        return setter(int(widget.winId()), 33, ctypes.byref(preference), ctypes.sizeof(preference)) == 0
+    except (AttributeError, OSError):
+        return False
+
+
 def bring_window_to_front_native(widget, *, topmost: bool) -> bool:
     """Windows 下 64 位安全强制前置并激活窗口：topmost=True 时确保压过其他置顶窗口。"""
     user32 = _get_win32_user32()

@@ -16,6 +16,7 @@ from typing import List, Optional, Tuple
 
 from PyQt6.QtCore import (
     QEasingCurve,
+    QEvent,
     QPoint,
     QPointF,
     QPropertyAnimation,
@@ -47,6 +48,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from pin_window import InstantHoverTip
+from ui_corners import nested_radius, smooth_rect
+
 # 阴影外扩留白与卡片核心视觉参数
 SHADOW_PAD = 14
 CARD_RADIUS = 11.0
@@ -55,7 +59,7 @@ CARD_PAD_X = 7
 CARD_PAD_Y = 7
 HEADER_HEIGHT = 32
 ITEM_HEIGHT = 35
-ITEM_RADIUS = 7.0
+ITEM_RADIUS = nested_radius(CARD_RADIUS, CARD_PAD_X)
 ICON_SIZE = 16
 
 
@@ -157,7 +161,7 @@ def _draw_linear_icon(painter: QPainter, kind: str, rect: QRectF, color: QColor)
     elif kind == "window":
         # 悬浮提问窗：圆角外框 + 顶栏分隔 + 对话消息短线
         box = QRectF(rect.left() + 1.8 * s, rect.top() + 2.3 * s, 12.4 * s, 11.4 * s)
-        painter.drawRoundedRect(box, 2.5 * s, 2.5 * s)
+        painter.drawPath(smooth_rect(box, 2.5 * s))
         painter.drawLine(p(2.2, 5.7), p(13.8, 5.7))
         painter.drawLine(p(4.6, 8.8), p(9.6, 8.8))
         painter.drawLine(p(4.6, 11.2), p(7.8, 11.2))
@@ -187,10 +191,10 @@ def _draw_linear_icon(painter: QPainter, kind: str, rect: QRectF, color: QColor)
 
     elif kind == "board":
         # 参考图画板：四格拼贴参考图轮廓
-        painter.drawRoundedRect(QRectF(rect.left() + 2.0 * s, rect.top() + 2.3 * s, 5.1 * s, 6.0 * s), 1.3 * s, 1.3 * s)
-        painter.drawRoundedRect(QRectF(rect.left() + 8.9 * s, rect.top() + 2.3 * s, 5.1 * s, 3.9 * s), 1.3 * s, 1.3 * s)
-        painter.drawRoundedRect(QRectF(rect.left() + 2.0 * s, rect.top() + 10.1 * s, 5.1 * s, 3.6 * s), 1.2 * s, 1.2 * s)
-        painter.drawRoundedRect(QRectF(rect.left() + 8.9 * s, rect.top() + 8.0 * s, 5.1 * s, 5.7 * s), 1.3 * s, 1.3 * s)
+        painter.drawPath(smooth_rect(QRectF(rect.left() + 2.0 * s, rect.top() + 2.3 * s, 5.1 * s, 6.0 * s), 1.3 * s))
+        painter.drawPath(smooth_rect(QRectF(rect.left() + 8.9 * s, rect.top() + 2.3 * s, 5.1 * s, 3.9 * s), 1.3 * s))
+        painter.drawPath(smooth_rect(QRectF(rect.left() + 2.0 * s, rect.top() + 10.1 * s, 5.1 * s, 3.6 * s), 1.2 * s))
+        painter.drawPath(smooth_rect(QRectF(rect.left() + 8.9 * s, rect.top() + 8.0 * s, 5.1 * s, 5.7 * s), 1.3 * s))
 
     elif kind == "folder":
         # 打开截图目录：现代圆润线性文件夹轮廓
@@ -248,9 +252,10 @@ class _HeaderIconButton(QWidget):
     def __init__(self, tooltip: str = "设置", parent: Optional[QWidget] = None, *, is_light: bool = False) -> None:
         super().__init__(parent)
         self._is_light = bool(is_light)
-        self.setFixedSize(26, 26)
+        self.setFixedSize(28, 28)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(tooltip)
+        self._tip = InstantHoverTip(is_light=is_light, owner=self)
         self.setMouseTracking(True)
 
         self._hover_progress = 0.0
@@ -260,8 +265,16 @@ class _HeaderIconButton(QWidget):
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.valueChanged.connect(self._on_anim_value)
 
+    def event(self, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.ToolTip:
+            anchor = QRect(self.mapToGlobal(QPoint()), self.size())
+            self._tip.request_show(anchor, self.toolTip(), instant=True)
+            return True
+        return super().event(event)
+
     def set_theme(self, is_light: bool) -> None:
         self._is_light = bool(is_light)
+        self._tip.set_theme(self._is_light)
         self.update()
 
     def _on_anim_value(self, value) -> None:
@@ -314,7 +327,7 @@ class _HeaderIconButton(QWidget):
         if self._pressed:
             cx, cy = self.width() / 2.0, self.height() / 2.0
             painter.translate(cx, cy)
-            painter.scale(0.94, 0.94)
+            painter.scale(0.96, 0.96)
             painter.translate(-cx, -cy)
 
         # 圆角悬停底色与极淡微边框（深浅双主题精细明度阶梯）
@@ -324,7 +337,7 @@ class _HeaderIconButton(QWidget):
                 rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
                 painter.setBrush(QColor(15, 23, 42, bg_alpha))
                 painter.setPen(QPen(QColor(15, 23, 42, round(18 * t)), 1.0))
-                painter.drawRoundedRect(rect, 7.0, 7.0)
+                painter.drawPath(smooth_rect(rect, nested_radius(CARD_RADIUS, CARD_PAD_Y + 3) - 0.5))
             icon_color = _lerp_color(QColor(71, 85, 105, 215), QColor(15, 23, 42, 255), t)
         else:
             bg_alpha = round(32 if self._pressed else 24 * t)
@@ -332,7 +345,7 @@ class _HeaderIconButton(QWidget):
                 rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
                 painter.setBrush(QColor(255, 255, 255, bg_alpha))
                 painter.setPen(QPen(QColor(255, 255, 255, round(18 * t)), 1.0))
-                painter.drawRoundedRect(rect, 7.0, 7.0)
+                painter.drawPath(smooth_rect(rect, nested_radius(CARD_RADIUS, CARD_PAD_Y + 3) - 0.5))
             icon_color = _lerp_color(QColor(186, 194, 208, 215), QColor(248, 250, 252, 255), t)
         icon_rect = QRectF((self.width() - 15.0) / 2.0, (self.height() - 15.0) / 2.0, 15.0, 15.0)
         _draw_linear_icon(painter, "settings", icon_rect, icon_color)
@@ -451,7 +464,7 @@ class _FluentMenuItem(QWidget):
 
         if self._pressed:
             painter.translate(w / 2.0, h / 2.0)
-            painter.scale(0.985, 0.96)
+            painter.scale(0.99, 0.99)
             painter.translate(-w / 2.0, -h / 2.0)
 
         # 1. 圆角悬停高亮底色（深浅双主题对齐主窗视觉体系）
@@ -485,7 +498,7 @@ class _FluentMenuItem(QWidget):
         if bg_color.alpha() > 0:
             painter.setBrush(bg_color)
             painter.setPen(QPen(border_color, 1.0))
-            painter.drawRoundedRect(row_rect, ITEM_RADIUS, ITEM_RADIUS)
+            painter.drawPath(smooth_rect(row_rect, ITEM_RADIUS - 0.5))
 
         # 2. 左侧 16px 线性图标
         icon_x = 10.0
@@ -515,7 +528,7 @@ class _FluentMenuItem(QWidget):
 
             painter.setBrush(pill_bg)
             painter.setPen(QPen(pill_border, 1.0))
-            painter.drawRoundedRect(pill_rect, 5.0, 5.0)
+            painter.drawPath(smooth_rect(pill_rect, nested_radius(ITEM_RADIUS, pill_y - 0.5) - 0.5))
 
             painter.setPen(pill_fg)
             painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, self.shortcut)
@@ -723,30 +736,6 @@ class FluentTrayMenu(QWidget):
     def set_theme(self, is_light: bool) -> None:
         """实时同步主窗深色/浅色主题。"""
         self._is_light = bool(is_light)
-        if self._is_light:
-            self.setStyleSheet(
-                "QToolTip {"
-                "  background-color: #FFFFFF;"
-                "  color: #0F172A;"
-                "  border: 1px solid rgba(15, 23, 42, 34);"
-                "  border-radius: 6px;"
-                "  padding: 4px 8px;"
-                "  font-family: 'Microsoft YaHei UI';"
-                "  font-size: 11px;"
-                "}"
-            )
-        else:
-            self.setStyleSheet(
-                "QToolTip {"
-                "  background-color: #262932;"
-                "  color: #EEF2F7;"
-                "  border: 1px solid rgba(255, 255, 255, 32);"
-                "  border-radius: 6px;"
-                "  padding: 4px 8px;"
-                "  font-family: 'Microsoft YaHei UI';"
-                "  font-size: 11px;"
-                "}"
-            )
         self.header.set_theme(self._is_light)
         for div in self._dividers:
             div.set_theme(self._is_light)
@@ -900,31 +889,31 @@ class FluentTrayMenu(QWidget):
         for spread, y_off, alpha in shadow_layers:
             s_rect = card_rect.adjusted(-spread, -spread + y_off, spread, spread + y_off)
             painter.setBrush(QColor(shadow_rgb[0], shadow_rgb[1], shadow_rgb[2], alpha))
-            painter.drawRoundedRect(s_rect, CARD_RADIUS + spread * 0.45, CARD_RADIUS + spread * 0.45)
+            painter.drawPath(smooth_rect(s_rect, CARD_RADIUS + spread))
 
         # 2. 主体半透明圆角卡片 + 柔和顶部光泽层次
         if self._is_light:
             painter.setBrush(QColor(252, 253, 255, 244))
-            painter.drawRoundedRect(card_rect, CARD_RADIUS, CARD_RADIUS)
+            painter.drawPath(smooth_rect(card_rect, CARD_RADIUS))
 
             sheen = QLinearGradient(card_rect.topLeft(), card_rect.bottomLeft())
             sheen.setColorAt(0.0, QColor(255, 255, 255, 90))
             sheen.setColorAt(0.32, QColor(255, 255, 255, 22))
             sheen.setColorAt(1.0, QColor(226, 232, 240, 28))
             painter.setBrush(QBrush(sheen))
-            painter.drawRoundedRect(card_rect, CARD_RADIUS, CARD_RADIUS)
+            painter.drawPath(smooth_rect(card_rect, CARD_RADIUS))
 
             border_col = QColor(15, 23, 42, 26)
         else:
             painter.setBrush(QColor(30, 32, 37, 242))
-            painter.drawRoundedRect(card_rect, CARD_RADIUS, CARD_RADIUS)
+            painter.drawPath(smooth_rect(card_rect, CARD_RADIUS))
 
             sheen = QLinearGradient(card_rect.topLeft(), card_rect.bottomLeft())
             sheen.setColorAt(0.0, QColor(255, 255, 255, 11))
             sheen.setColorAt(0.28, QColor(255, 255, 255, 3))
             sheen.setColorAt(1.0, QColor(0, 0, 0, 14))
             painter.setBrush(QBrush(sheen))
-            painter.drawRoundedRect(card_rect, CARD_RADIUS, CARD_RADIUS)
+            painter.drawPath(smooth_rect(card_rect, CARD_RADIUS))
 
             border_col = QColor(255, 255, 255, 22)
 
@@ -932,4 +921,4 @@ class FluentTrayMenu(QWidget):
         border_rect = card_rect.adjusted(0.5, 0.5, -0.5, -0.5)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(border_col, 1.0))
-        painter.drawRoundedRect(border_rect, CARD_RADIUS - 0.5, CARD_RADIUS - 0.5)
+        painter.drawPath(smooth_rect(border_rect, CARD_RADIUS - 0.5))

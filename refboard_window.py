@@ -57,6 +57,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ui_corners import nested_radius, smooth_rect
 from pin_window import CompactContextMenu, InstantHoverTip, MenuRowSpec, clamp_pin_opacity, draw_compact_icon
 from refboard_store import (
     QREF_EXTENSION,
@@ -413,7 +414,7 @@ def _draw_board_dock_icon(painter: QPainter, kind: str, rect: QRectF, color: QCo
         ):
             painter.drawLine(p(cx, cy), p(cx + dx, cy))
             painter.drawLine(p(cx, cy), p(cx, cy + dy))
-        painter.drawRoundedRect(QRectF(rect.left() + 4.4 * s, rect.top() + 4.4 * s, 4.2 * s, 4.2 * s), 0.8 * s, 0.8 * s)
+        painter.drawPath(smooth_rect(QRectF(rect.left() + 4.4 * s, rect.top() + 4.4 * s, 4.2 * s, 4.2 * s), 0.8 * s))
     painter.restore()
 
 
@@ -645,7 +646,7 @@ class RefPixmapItem(QGraphicsObject):
             if name == "rotate":
                 painter.drawEllipse(rect)
             else:
-                painter.drawRoundedRect(rect, 2.0 * u, 2.0 * u)
+                painter.drawPath(smooth_rect(rect, 2.0 * u))
 
     def _hit_handle(self, local_pos: QPointF) -> str:
         if not self.isSelected():
@@ -1280,9 +1281,9 @@ class _FloatingBoardDock(QWidget):
 
         for key in self._BTN_KEYS:
             if key == self._pressed_key:
-                t_sc = 0.92
+                t_sc = 0.96
             elif key == self._hover_key:
-                t_sc = 1.03
+                t_sc = 1.02
             else:
                 t_sc = 1.0
             cur = self._btn_scales.get(key, 1.0)
@@ -1386,7 +1387,7 @@ class _FloatingBoardDock(QWidget):
         outer_pad = 2.0
         pad_x = 10.0
         pad_y = 4.0
-        bw, bh = 28.0, 26.0
+        bw, bh = 28.0, 28.0
         gap = 4.0
         sep_w = 13.0
         grip_w = 12.0
@@ -1481,11 +1482,11 @@ class _FloatingBoardDock(QWidget):
         # 轻微悬浮投影 + 精密同心液态玻璃胶囊本体（外 r=12，内按钮 r=8）
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(shadow)
-        p.drawRoundedRect(body.adjusted(0.0, 1.2, 0.0, 2.0), 12.5, 12.5)
+        p.drawPath(smooth_rect(body.adjusted(0.0, 1.2, 0.0, 2.0), 12.5))
 
         p.setBrush(bg)
         p.setPen(QPen(border, 1.0))
-        p.drawRoundedRect(body, 12.0, 12.0)
+        p.drawPath(smooth_rect(body, 12.0))
 
         # 顶部 1px 玻璃高光发丝线
         p.setPen(QPen(top_hi, 1.0))
@@ -1510,7 +1511,7 @@ class _FloatingBoardDock(QWidget):
         bh = float(fm_b.height()) + 6.0
         badge_r = QRectF(body.left() + 28.0, body.center().y() - bh * 0.5, bw, bh)
         p.setBrush(pill_bg)
-        p.drawRoundedRect(badge_r, 6.0, 6.0)
+        p.drawPath(smooth_rect(badge_r, nested_radius(12.5, badge_r.top() - body.top() + 0.5)))
         p.setPen(fg_muted)
         p.drawText(badge_r, Qt.AlignmentFlag.AlignCenter, badge_text)
 
@@ -1530,7 +1531,7 @@ class _FloatingBoardDock(QWidget):
             "close": "close",
         }
 
-        btn_r = 8.0
+        btn_r = nested_radius(12.5, self._btn_rects[0][1].top() - body.top() + 0.5)
         # 先画置顶强调底板与三组间分隔线（save 前、close 前隔离防误触）
         for key, rect in self._btn_rects:
             if key in ("save", "close"):
@@ -1540,7 +1541,7 @@ class _FloatingBoardDock(QWidget):
             if key == "pin" and self._pinned:
                 p.setBrush(pin_bg)
                 p.setPen(QPen(pin_bd, 0.95))
-                p.drawRoundedRect(rect.adjusted(0.4, 0.4, -0.4, -0.4), btn_r, btn_r)
+                p.drawPath(smooth_rect(rect.adjusted(0.475, 0.475, -0.475, -0.475), btn_r - 0.475))
 
         # 唯一连续滑动悬停高亮胶囊（仅照亮当前这一颗按键，在 7 键间顺滑滑行）
         eff_pill_op = self._pill_opacity
@@ -1566,7 +1567,8 @@ class _FloatingBoardDock(QWidget):
                 p.setPen(QPen(QColor(15, 23, 42, bd_a) if self._is_light else QColor(255, 255, 255, bd_a), 0.85))
             else:
                 p.setPen(Qt.PenStyle.NoPen)
-            p.drawRoundedRect(eff_pill_rect.adjusted(0.3, 0.3, -0.3, -0.3), btn_r, btn_r)
+            inset = 0.425 if d < 0.5 else 0.0
+            p.drawPath(smooth_rect(eff_pill_rect.adjusted(inset, inset, -inset, -inset), btn_r - inset))
 
         for key, rect in self._btn_rects:
             hovered = key == self._hover_key
@@ -1621,7 +1623,7 @@ class _FloatingBoardDock(QWidget):
             hit = self._hit_btn(event.position().toPoint())
             if hit:
                 self._pressed_key = hit
-                self._btn_scales[hit] = 0.92
+                self._btn_scales[hit] = 0.96
                 self._start_anim()
                 self.hide_tooltip()
                 self.action_triggered.emit(hit)
@@ -1758,6 +1760,7 @@ class RefBoardWindow(QWidget):
             | Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
         )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setMinimumSize(MIN_BOARD_W, MIN_BOARD_H)
         self.setGeometry(compute_quarter_screen_rect())
         self.setMouseTracking(True)
@@ -1782,7 +1785,7 @@ class RefBoardWindow(QWidget):
 
         # 100% 满屏沉浸画布（四周仅留 1px 极细发丝描边）
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(self.view, 1)
 
@@ -3146,14 +3149,6 @@ class RefBoardWindow(QWidget):
         self.dock.hide_tooltip()
         super().hideEvent(event)
 
-    def paintEvent(self, _event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        border = QColor(15, 23, 42, 34) if self._is_light else QColor(255, 255, 255, 30)
-        p.setPen(QPen(border, 1.0))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRect(0, 0, self.width() - 1, self.height() - 1)
-
     def closeEvent(self, event) -> None:
         self._closing = True
         for w in list(self._web_fetch_workers):
@@ -3200,7 +3195,7 @@ def _view_draw_foreground(self: RefBoardView, painter: QPainter, _rect: QRectF) 
                 stroke = QColor(148, 197, 255, 215)
             painter.setBrush(fill)
             painter.setPen(QPen(stroke, 1.2))
-            painter.drawRoundedRect(box, 3.0, 3.0)
+            painter.drawPath(smooth_rect(box, 3.0))
 
     # 2. 当悬浮胶囊自动隐藏时，顶部居中绘制一条极轻的微光感应短杠（不挡图、提示可悬停唤出）
     if parent.item_count > 0 and not parent.dock.isVisible():
@@ -3242,7 +3237,7 @@ def _view_draw_foreground(self: RefBoardView, painter: QPainter, _rect: QRectF) 
             hi = QColor(255, 255, 255, 224)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(15, 23, 42, 24))
-            painter.drawRoundedRect(pill.adjusted(0.0, 1.5, 0.0, 2.5), 9.0, 9.0)
+            painter.drawPath(smooth_rect(pill.adjusted(0.0, 1.5, 0.0, 2.5), 9.0))
         else:
             bg = QColor(18, 21, 28, 240)
             bd = QColor(255, 255, 255, 34)
@@ -3250,12 +3245,23 @@ def _view_draw_foreground(self: RefBoardView, painter: QPainter, _rect: QRectF) 
             hi = QColor(255, 255, 255, 28)
         painter.setBrush(bg)
         painter.setPen(QPen(bd, 1.0))
-        painter.drawRoundedRect(pill, 8.5, 8.5)
+        painter.drawPath(smooth_rect(pill, 8.5))
         painter.setPen(QPen(hi, 1.0))
         painter.drawLine(QPointF(pill.left() + 8.5, pill.top() + 1.0), QPointF(pill.right() - 8.5, pill.top() + 1.0))
         painter.setPen(fg)
         painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, parent._toast_text)
 
+    # 在视口坐标下只清除窗口四角，不改变画板图片、选区或导出数据。
+    frame = QRectF(0, 0, vw, vh)
+    outside = smooth_rect(frame, 16.0)
+    outside.addRect(frame)  # OddEvenFill 仅保留外框和曲线之间的区域
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+    painter.fillPath(outside, Qt.GlobalColor.transparent)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+    border = QColor(15, 23, 42, 34) if parent._is_light else QColor(255, 255, 255, 30)
+    painter.setPen(QPen(border, 1.0))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawPath(smooth_rect(frame.adjusted(0.5, 0.5, -0.5, -0.5), 15.5))
     painter.restore()
 
 

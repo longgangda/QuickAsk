@@ -208,6 +208,34 @@ class TestQuickAskSuite(unittest.TestCase):
         self.assertIsNone(re.search(r"(?<![a-zA-Z0-9-])gap\s*:", css))
         self.assertIsNone(re.search(r"^\s*inset\s*:", css, flags=re.MULTILINE))
 
+    def test_nested_radius_accounts_for_border_and_large_gaps(self):
+        from ui_corners import nested_radius
+
+        # 外半径 12，外框 1px 描边和 4px 留白的总间距是 5。
+        self.assertEqual(nested_radius(12, 1 + 4), 7)
+        for gap, expected in ((0, 12), (6, 6), (10, 6), (15, 6), (18, 8), (24, 12), (27, 12)):
+            for scale in (1, 1.5, 2):
+                with self.subTest(gap=gap, scale=scale):
+                    self.assertAlmostEqual(nested_radius(12 * scale, gap * scale), expected * scale)
+
+    def test_smooth_rect_bounds_and_curvature(self):
+        from PyQt6.QtCore import QPointF, QRectF
+        from ui_corners import smooth_rect
+
+        rect = QRectF(0, 0, 100, 60)
+        path = smooth_rect(rect, 20)
+        self.assertEqual(path.boundingRect(), rect)
+        # 四次超椭圆的对角点离顶角约 3.18px，普通圆弧约 5.86px。
+        for x, dx in ((0, 1), (100, -1)):
+            for y, dy in ((0, 1), (60, -1)):
+                self.assertFalse(path.contains(QPointF(x + dx * 2, y + dy * 2)))
+                self.assertTrue(path.contains(QPointF(x + dx * 4, y + dy * 4)))
+        # 进入第一个弯角的两个控制点和直边共线，起始曲率为 0。
+        self.assertEqual([path.elementAt(i).y for i in (1, 2, 3)], [0, 0, 0])
+        small = QRectF(1.5, 2, 4, 2)
+        self.assertEqual(smooth_rect(small, 20), smooth_rect(small, 1))
+        self.assertTrue(smooth_rect(QRectF(), 10).isEmpty())
+
     def test_nonblocking_window_drag_math_and_guard(self):
         self.assertEqual(ui_popup.compute_drag_position((200, 120), (400, 140), (535, 215)), (335, 195))
         self.assertEqual(ui_popup.compute_drag_position((200, 120), (400, 140), (350, 90)), (150, 70))

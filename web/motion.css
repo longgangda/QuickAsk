@@ -1,0 +1,44 @@
+/* LeiBox Dot Grid Loader, adapted for the inline waiting label. */
+.think-grid {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  color: var(--text-secondary);
+  background: var(--border-strong);
+  -webkit-mask: radial-gradient(circle, black 1px, transparent 1.3px) 0 0 / 4px 4px;
+  overflow: hidden;
+}
+.think-grid::before, .think-grid::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  background: radial-gradient(circle, var(--text-primary) 10%, transparent 65%);
+  animation: focusSweep 2.4s linear infinite;
+}
+.think-grid::after { animation-delay: -1.2s; }
+@keyframes focusSweep {
+  from { transform: rotate(0deg) translateX(8px); }
+  to { transform: rotate(360deg) translateX(8px); }
+}
+.ocean-popover { max-height: calc(100vh - 88px); overflow-y: auto; }
+@media (prefers-reduced-motion: reduce) {
+  .think-grid::before, .think-grid::after { animation: none; }
+}
+
+#composerToolsPanel [data-tip]::after {
+  max-width: calc(100% - 8px);
+  white-space: normal;
+  box-sizing: border-box;
+}
+.ocean-popover .bg-scene-tabs { flex-wrap: wrap; }
+.ocean-popover .bg-scene-tab { flex: 1; justify-content: center; white-space: nowrap; }
+.ocean-popover .bg-scene-tab:last-child { margin-right: 0; }
+#composerToolsPanel.composer-tools-panel {
+  overflow-x: hidden;
+  max-width: min(260px, calc(100vw - 84px));
+}
+#composerToolsPanel .composer-tool-item span { white-space: normal; }

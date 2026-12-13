@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,11 +20,13 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import QBuffer, QEvent, QIODevice, QObject, QPoint, QRectF, Qt, QThread, QTimer, QUrl, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QColor, QCursor, QFont, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtGui import QColor, QCursor, QDesktopServices, QFont, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWebChannel import QWebChannel
 from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QMenu, QVBoxLayout, QWidget
+
+from ui_corners import nested_radius, smooth_rect
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -57,6 +60,7 @@ class _ResizePreviewOverlay(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
+        self.shadow_pad = DEFAULT_SHADOW_PAD
         self._accent = QColor("#38BDF8")
         self._is_light = False
         self.setWindowFlags(
@@ -76,7 +80,7 @@ class _ResizePreviewOverlay(QWidget):
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pad = float(DEFAULT_SHADOW_PAD)
+        pad = float(self.shadow_pad)
         rect = QRectF(pad, pad, max(20.0, self.width() - pad * 2), max(20.0, self.height() - pad * 2))
         radius = 16.0
 
@@ -85,18 +89,18 @@ class _ResizePreviewOverlay(QWidget):
         fill.setAlpha(20 if self._is_light else 24)
         border = QColor(self._accent)
         border.setAlpha(178 if self._is_light else 196)
-        path = QPainterPath()
-        path.addRoundedRect(rect, radius, radius)
+        path = smooth_rect(rect, radius)
         p.fillPath(path, fill)
         p.setPen(QPen(border, 1.5))
-        p.drawPath(path)
+        p.drawPath(smooth_rect(rect.adjusted(0.75, 0.75, -0.75, -0.75), radius - 0.75))
 
-        # 2. 右下角圆角高亮引导弧线（与 16px 窗口圆角数学同心：r = 16 - 3 = 13px）
-        arc_pen = QPen(self._accent, 2.2)
-        arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        p.setPen(arc_pen)
-        arc_box = QRectF(rect.right() - 29.0, rect.bottom() - 29.0, 26.0, 26.0)
-        p.drawArc(arc_box, 270 * 16, 90 * 16)
+        # 与网页缩放抓手一致，外缘向内 5px，仅显示右下角。
+        p.save()
+        p.setClipRect(QRectF(rect.right() - radius, rect.bottom() - radius, radius, radius))
+        p.setPen(QPen(self._accent, 1.6))
+        inset = 5.0 + 0.8
+        p.drawPath(smooth_rect(rect.adjusted(inset, inset, -inset, -inset), radius - inset))
+        p.restore()
 
         # 3. 右下角内侧极简实时像素尺寸微胶囊（视觉随光标走，零视线跳跃）
         card_w = max(0, int(round(rect.width())))
@@ -193,6 +197,41 @@ class _UpdateDownloadWorker(QThread):
             })
 
 
+class _PopupMenu(QMenu):
+    """自绘菜单轮廓和选中底色，文字、勾选标记和键盘交互仍由 QMenu 处理。"""
+
+    def __init__(self, parent: QWidget, is_light: bool) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._bg = QColor("#FFFFFF" if is_light else "#1A1C23")
+        self._border = QColor(15, 23, 42, 36) if is_light else QColor(255, 255, 255, 31)
+        self._highlight = QColor(15, 23, 42, 18) if is_light else QColor(255, 255, 255, 23)
+        fg = "#14171F" if is_light else "#ECEEF2"
+        disabled = "rgba(15,23,42,0.35)" if is_light else "rgba(255,255,255,0.32)"
+        self.setStyleSheet(
+            "QMenu { background:transparent; border:1px solid transparent; padding:4px;"
+            " font-family:'Segoe UI','Microsoft YaHei UI'; font-size:12px;"
+            f" color:{fg}; }}"
+            "QMenu::item { padding:5px 16px; background:transparent; }"
+            f"QMenu::item:selected {{ color:{fg}; background:transparent; }}"
+            f"QMenu::item:disabled {{ color:{disabled}; }}"
+        )
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        radius = 8.0
+        p.setBrush(self._bg)
+        p.setPen(QPen(self._border, 1.0))
+        p.drawPath(smooth_rect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius - 0.5))
+        action = self.activeAction()
+        if action and action.isEnabled() and not action.isSeparator():
+            row = QRectF(self.actionGeometry(action))
+            p.fillPath(smooth_rect(row, nested_radius(radius, row.left())), self._highlight)
+        p.end()
+        super().paintEvent(event)
+
+
 class _QuickAskWebView(QWebEngineView):
     """定制精简右键菜单的 QWebEngineView：保留编辑所需复制/剪切/粘贴/全选，隐藏开发者菜单。"""
 
@@ -201,26 +240,8 @@ class _QuickAskWebView(QWebEngineView):
         self._popup = popup
 
     def create_popup_menu(self) -> QMenu:
-        menu = QMenu(self)
         is_light = (self._popup.cfg.get("ui") or {}).get("theme") == "light"
-        if is_light:
-            menu.setStyleSheet(
-                "QMenu { background:#FFFFFF; color:#14171F; border:1px solid rgba(15,23,42,0.14);"
-                " border-radius:8px; padding:4px; font-family:'Segoe UI','Microsoft YaHei UI'; font-size:12px; }"
-                "QMenu::item { padding:5px 16px; border-radius:5px; }"
-                "QMenu::item:selected { background:rgba(15,23,42,0.07); }"
-                "QMenu::item:disabled { color:rgba(15,23,42,0.35); }"
-            )
-        else:
-            menu.setStyleSheet(
-                "QMenu { background:#1A1C23; color:#ECEEF2; border:1px solid rgba(255,255,255,0.12);"
-                " border-radius:8px; padding:4px; font-family:'Segoe UI','Microsoft YaHei UI'; font-size:12px; }"
-                "QMenu::item { padding:5px 16px; border-radius:5px; }"
-                "QMenu::item:selected { background:rgba(255,255,255,0.09); }"
-                "QMenu::item:disabled { color:rgba(255,255,255,0.32); }"
-            )
-
-        return menu
+        return _PopupMenu(self, is_light)
 
     def contextMenuEvent(self, event) -> None:
         from i18n import resolve_lang
@@ -373,6 +394,17 @@ class _PopupBridge(QObject):
         super().__init__(popup)
         self._popup = popup
 
+    @pyqtSlot(str)
+    def openSource(self, url: str) -> None:
+        from providers import valid_source_url
+        target = QUrl(url, QUrl.ParsingMode.StrictMode)
+        if valid_source_url(url) and target.isValid() and target.host() and not target.userInfo():
+            QDesktopServices.openUrl(target)
+
+    @pyqtSlot(str, bool)
+    def requestUsage(self, model_id: str, force: bool) -> None:
+        self._popup.request_usage(model_id, force)
+
     @pyqtSlot()
     def onReady(self) -> None:
         self._popup._on_web_ready()
@@ -422,7 +454,12 @@ class _PopupBridge(QObject):
     @pyqtSlot(str)
     def setTheme(self, theme: str) -> None:
         mode = "light" if theme == "light" else "dark"
+        self._popup._sync_native_surface_theme(mode)
         self._popup.theme_changed.emit(mode)
+
+    @pyqtSlot(int)
+    def setWindowOpacity(self, opacity_pct: int) -> None:
+        self._popup._sync_native_window_opacity(opacity_pct)
 
     @pyqtSlot(str)
     def copyText(self, text: str) -> None:
@@ -719,6 +756,15 @@ class QuickAskPopup(QWidget):
         self._update_dl_worker: Optional[_UpdateDownloadWorker] = None
         self._closing = False
         self._last_deactivated_at: float = 0.0
+        self.usage_summary: Optional[Callable[[str], dict]] = None
+        self._balance_cache: Dict[bytes, dict] = {}
+        self._balance_pending: Dict[bytes, str] = {}
+        self._active_balance_key = None
+        self.hide_blocked: Callable[[], bool] = lambda: False
+        self._hide_epoch = 0
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(lambda: self._request_safe_hide(automatic=True))
         self._user_resized = False
         self._screen_change_connected = False
         self._last_screen_dpr: float = 1.0
@@ -739,7 +785,10 @@ class QuickAskPopup(QWidget):
         self._resize_cursor_origin: Tuple[int, int] = (0, 0)
         self._resize_max_size: Tuple[int, int] = (1400, 960)
         self._resize_target_size: Tuple[int, int] = (0, 0)
+        self._native_frame = self._use_native_opaque_frame()
+        self._shadow_pad = 0 if self._native_frame else DEFAULT_SHADOW_PAD
         self._resize_overlay = _ResizePreviewOverlay(None)
+        self._resize_overlay.shadow_pad = self._shadow_pad
         self._resize_timer = QTimer(self)
         self._resize_timer.setInterval(DRAG_TICK_MS)
         self._resize_timer.timeout.connect(self._on_resize_tick)
@@ -772,9 +821,9 @@ class QuickAskPopup(QWidget):
         if screen is not None:
             avail = screen.availableGeometry()
             sw, sh = avail.width(), avail.height()
-            raw_size = compute_panel_geometry(sw, sh, w_ratio, h_ratio, DEFAULT_SHADOW_PAD)
+            raw_size = compute_panel_geometry(sw, sh, w_ratio, h_ratio, self._shadow_pad)
             return clamp_panel_to_screen(raw_size, (sw, sh))
-        return compute_panel_geometry(960, 600, w_ratio, h_ratio, DEFAULT_SHADOW_PAD)
+        return compute_panel_geometry(960, 600, w_ratio, h_ratio, self._shadow_pad)
 
     def _bind_screen_change_signal(self) -> None:
         if self._screen_change_connected:
@@ -811,12 +860,20 @@ class QuickAskPopup(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        if self._native_frame:
+            from platform_utils import apply_win11_round_corners_native
+
+            apply_win11_round_corners_native(self)
+        self._shown_once = True
         self._bind_screen_change_signal()
         if self._web_ready:
             QTimer.singleShot(30, lambda: self._run_js("onDisplayMetricsChanged"))
+            self._run_js("refreshUsage")
 
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
+        self._hide_epoch += 1
+        self._hide_timer.stop()
         self._clear_temp_topmost()
         self.hotkey_recording_changed.emit(False)
 
@@ -878,6 +935,8 @@ class QuickAskPopup(QWidget):
         super().changeEvent(event)
         if event.type() != QEvent.Type.ActivationChange:
             return
+        self._hide_epoch += 1
+        self._hide_timer.stop()
         if self.isActiveWindow():
             self._temp_topmost_recheck_timer.stop()
             self._owned_popup_seen = False
@@ -890,6 +949,8 @@ class QuickAskPopup(QWidget):
                 set_window_topmost_native(self, True)
             return
         self._last_deactivated_at = time.monotonic()
+        if self._can_hide(automatic=True, initial=True):
+            self._hide_timer.start(250)
         if not self._temp_topmost or self._pinned:
             return
         now = time.monotonic()
@@ -900,12 +961,34 @@ class QuickAskPopup(QWidget):
             delay_ms = 16
         self._temp_topmost_recheck_timer.start(delay_ms)
 
+    @staticmethod
+    def _use_native_opaque_frame() -> bool:
+        from platform_utils import is_windows11_native
+
+        return (is_windows11_native() and QGuiApplication.platformName() == "windows"
+                and os.environ.get("QUICKASK_TRANSLUCENT_POPUP") != "1")
+
+    def _sync_native_surface_theme(self, mode: str) -> None:
+        if self._native_frame:
+            color = "#fcfcfe" if mode == "light" else "#101116"
+            self.web.setStyleSheet(f"background: {color};")
+            self.web.page().setBackgroundColor(QColor(color))
+
+    def _sync_native_window_opacity(self, opacity_pct: int) -> None:
+        if self._native_frame:
+            self.setWindowOpacity(max(55, min(98, opacity_pct)) / 100.0)
+
     def _init_window(self) -> None:
         flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
         if self._pinned:
             flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        if self._native_frame:
+            from providers import extract_appearance_settings
+
+            self._sync_native_window_opacity(extract_appearance_settings(self.cfg)["opacity"])
+        else:
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAcceptDrops(True)
         self.setMinimumSize(340, 210)
         win_w, win_h = self._calc_target_size(QGuiApplication.primaryScreen())
@@ -1008,9 +1091,12 @@ class QuickAskPopup(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
 
         self.web = _QuickAskWebView(self)
-        self.web.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.web.setStyleSheet("background: transparent;")
-        self.web.page().setBackgroundColor(Qt.GlobalColor.transparent)
+        if self._native_frame:
+            self._sync_native_surface_theme(self.cfg["ui"].get("theme", "dark"))
+        else:
+            self.web.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self.web.setStyleSheet("background: transparent;")
+            self.web.page().setBackgroundColor(Qt.GlobalColor.transparent)
         self.web.setAcceptDrops(False)
         self.web.installEventFilter(self)
 
@@ -1214,6 +1300,48 @@ class QuickAskPopup(QWidget):
         worker.completed.connect(_finish)
         worker.start()
 
+    def request_usage(self, model_id: str, force: bool) -> None:
+        from providers import _resolve_secret, deepseek_balance, direct_service, get_provider_configs
+
+        if not self.isVisible():
+            return
+        self._active_balance_key = None
+        model = next((m for m in self.cfg.get("models") or []
+                      if isinstance(m, dict) and m.get("id") == model_id), None)
+        provider = model.get("provider", "agy") if model else None
+        pcfg = get_provider_configs(self.cfg).get(provider)
+        service = direct_service(pcfg, provider) if pcfg else ""
+        if service == "gemini" and self.usage_summary:
+            self._run_async(lambda: self.usage_summary(provider), lambda result: self._run_js("onUsage", model_id, result))
+            return
+        key = _resolve_secret(pcfg.get("api_key", "")) if service == "deepseek" else None
+        if not key:
+            self._run_js("onUsage", model_id, None)
+            return
+        digest = hashlib.sha256(key.encode()).digest()
+        self._active_balance_key = digest
+        previous = self._balance_cache.get(digest)
+        if digest in self._balance_pending:
+            self._balance_pending[digest] = model_id
+            return
+        if not force and previous and time.monotonic() - previous["checked"] < 300:
+            self._run_js("onUsage", model_id, previous)
+            return
+        self._balance_pending[digest] = model_id
+
+        def completed(result: Any) -> None:
+            target = self._balance_pending.pop(digest)
+            if result:
+                value = {**result, "updated": time.strftime("%Y-%m-%d %H:%M:%S")}
+            else:
+                value = {**(previous or {}), "failed": True}
+            value["checked"] = time.monotonic()
+            self._balance_cache[digest] = value
+            if self._active_balance_key == digest:
+                self._run_js("onUsage", target, value)
+
+        self._run_async(lambda: deepseek_balance(key, (pcfg.get("proxy") or "").strip()), completed)
+
     def scan_models_async(self) -> None:
         from providers import scan_available_models
 
@@ -1392,6 +1520,7 @@ class QuickAskPopup(QWidget):
         capture_cfg = self.cfg.get("capture") or {}
         agent_cfg = self.cfg.get("agent") or {}
         init_payload = {
+            "native_frame": self._native_frame,
             "app_version": APP_VERSION,
             "is_frozen": is_frozen_app(),
             "personas": list(BUILTIN_PERSONAS),
@@ -1416,6 +1545,9 @@ class QuickAskPopup(QWidget):
                 "max_tokens": ctx_cfg["max_tokens"],
                 "hotkey_smart": hotkeys.get("smart_ask", "Alt+Q"),
                 "hotkey_region": hotkeys.get("region_capture", "Alt+Shift+Q"),
+                "hotkey_toggle": hotkeys.get("toggle_popup", "Ctrl+Alt+Q"),
+                "low_balance": self.cfg["ui"].get("low_balance", 0),
+                "instant": (self.cfg.get("ui") or {}).get("instant") is True,
                 "has_proxy": False,
                 "proxy_type": "直连",
                 "proxy_label": "直连",
@@ -1805,6 +1937,42 @@ class QuickAskPopup(QWidget):
                 pass
         self._async_workers.clear()
         super().closeEvent(event)
+
+    def _can_hide(self, *, automatic: bool, initial: bool = False) -> bool:
+        if (self._closing or not self._web_ready or not self.isVisible() or self._dragging
+                or self._resizing or self._demo_timer.isActive() or self.hide_blocked()):
+            return False
+        if not automatic:
+            return self.isActiveWindow()
+        return (self.cfg["ui"].get("instant") is True and not self._pinned
+                and (initial or not self._is_self_or_owned_active()))
+
+    def _request_safe_hide(self, *, automatic: bool) -> None:
+        if not self._can_hide(automatic=automatic):
+            return
+        epoch = self._hide_epoch
+
+        def checked(idle: Any) -> None:
+            # WebEngine 异步返回时可能已经重新聚焦或开始新请求。
+            if idle is True and epoch == self._hide_epoch and self._can_hide(automatic=automatic):
+                self._run_js("onPopupHidden")
+                self.hide()
+
+        self.web.page().runJavaScript("window.QuickAskUI?.canHidePopup()", checked)
+
+    def toggle_visibility(self) -> None:
+        if self.isVisible() and self.isActiveWindow():
+            self._request_safe_hide(automatic=False)
+            return
+        self._hide_epoch += 1
+        self._hide_timer.stop()
+        if not self.isVisible() and not self._web_ready:
+            self.open_with_context(reset_chat=False)
+            return
+        if not self.isVisible() and not getattr(self, "_shown_once", False):
+            self._position_near(QCursor.pos())
+        self.bring_to_front_native()
+        self._run_js("resumePopup")
 
     def hide_popup(self) -> None:
         self.stop_window_drag()

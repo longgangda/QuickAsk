@@ -33,12 +33,10 @@ ROOT = Path(__file__).resolve().parent.parent
 ASSETS_DIR = ROOT / "assets"
 
 
-def _squircle_path(rect: QRectF, radius_ratio: float = 0.24) -> QPainterPath:
-    """绘制柔和连续曲率超椭圆矩形（Apple 风格圆角方砖）。"""
-    path = QPainterPath()
-    r = min(rect.width(), rect.height()) * radius_ratio
-    path.addRoundedRect(rect, r, r)
-    return path
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+
+from ui_corners import smooth_rect  # noqa: E402
 
 
 def _sparkle_path(cx: float, cy: float, r_outer: float, r_inner: float) -> QPainterPath:
@@ -72,13 +70,14 @@ def render_icon_image(size: int = 256) -> QImage:
     s = float(canvas_size)
     pad = s * 0.055
     card = QRectF(pad, pad, s - 2 * pad, s - 2 * pad)
-    card_path = _squircle_path(card, 0.245)
+    radius = card.width() * 0.245
+    card_path = smooth_rect(card, radius)
 
     # 1. 极克制的微距接触底影（多层柔化，避免透明底上出现生硬灰片）
     if size >= 48:
         for step, alpha in ((0.016, 22), (0.010, 32)):
             shadow_rect = QRectF(card.left(), card.top() + s * step, card.width(), card.height())
-            shadow_path = _squircle_path(shadow_rect, 0.245)
+            shadow_path = smooth_rect(shadow_rect, radius)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(2, 6, 16, alpha))
             p.drawPath(shadow_path)
@@ -187,7 +186,7 @@ def render_icon_image(size: int = 256) -> QImage:
     # 4. 外壳 1px 冷玻璃发丝内高光描边（顶部亮、底部柔暗）
     border_w = max(1.0 * scale, s * 0.014)
     inset_card = card.adjusted(border_w * 0.5, border_w * 0.5, -border_w * 0.5, -border_w * 0.5)
-    inset_path = _squircle_path(inset_card, 0.24)
+    inset_path = smooth_rect(inset_card, radius - border_w * 0.5)
     border_grad = QLinearGradient(inset_card.left(), inset_card.top(), inset_card.left(), inset_card.bottom())
     border_grad.setColorAt(0.0, QColor(255, 255, 255, 76))
     border_grad.setColorAt(0.38, QColor(148, 163, 184, 34))
