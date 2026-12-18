@@ -249,21 +249,24 @@ class _QuickAskWebView(QWebEngineView):
         en = resolve_lang(self._popup.cfg) == "en"
         page = self.page()
         menu = self.create_popup_menu()
-        actions_spec = (
-            (QWebEnginePage.WebAction.Cut, "Cut" if en else "剪切"),
-            (QWebEnginePage.WebAction.Copy, "Copy" if en else "复制"),
-            (QWebEnginePage.WebAction.Paste, "Paste" if en else "粘贴"),
-            (QWebEnginePage.WebAction.SelectAll, "Select All" if en else "全选"),
-        )
-        added = 0
-        for web_act, label in actions_spec:
-            act = page.action(web_act)
-            if act is not None and act.isEnabled():
-                item = menu.addAction(label)
-                item.triggered.connect(act.trigger)
-                added += 1
-        if added > 0:
-            menu.exec(event.globalPos())
+        try:
+            actions_spec = (
+                (QWebEnginePage.WebAction.Cut, "Cut" if en else "剪切"),
+                (QWebEnginePage.WebAction.Copy, "Copy" if en else "复制"),
+                (QWebEnginePage.WebAction.Paste, "Paste" if en else "粘贴"),
+                (QWebEnginePage.WebAction.SelectAll, "Select All" if en else "全选"),
+            )
+            added = 0
+            for web_act, label in actions_spec:
+                act = page.action(web_act)
+                if act is not None and act.isEnabled():
+                    item = menu.addAction(label)
+                    item.triggered.connect(act.trigger)
+                    added += 1
+            if added > 0:
+                menu.exec(event.globalPos())
+        finally:
+            menu.deleteLater()
 
 
 def is_left_mouse_button_down() -> bool:
@@ -1545,6 +1548,10 @@ class QuickAskPopup(QWidget):
                 "max_tokens": ctx_cfg["max_tokens"],
                 "hotkey_smart": hotkeys.get("smart_ask", "Alt+Q"),
                 "hotkey_region": hotkeys.get("region_capture", "Alt+Shift+Q"),
+                "video_enabled": os.name == "nt",
+                **{k: self.cfg.get("video", {}).get(k, v) for k, v in (
+                    ("video_toggle", "F8"), ("video_back", "F7"), ("video_forward", "F9"), ("video_next", "F10"), ("video_pass", "Alt+X"),
+                    ("video_seconds", 5), ("video_opacity", 100))},
                 "hotkey_toggle": hotkeys.get("toggle_popup", "Ctrl+Alt+Q"),
                 "low_balance": self.cfg["ui"].get("low_balance", 0),
                 "instant": (self.cfg.get("ui") or {}).get("instant") is True,
@@ -1928,6 +1935,16 @@ class QuickAskPopup(QWidget):
         if hasattr(self, "_resize_overlay") and self._resize_overlay is not None:
             self._resize_overlay.hide()
             self._resize_overlay.close()
+        dl_worker = getattr(self, "_update_dl_worker", None)
+        if dl_worker is not None:
+            try:
+                if dl_worker.isRunning():
+                    dl_worker.requestInterruption()
+                    if not dl_worker.wait(600):
+                        dl_worker.setParent(None)
+            except Exception:
+                pass
+            self._update_dl_worker = None
         for w in list(self._async_workers):
             try:
                 if w.isRunning():

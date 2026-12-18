@@ -7,15 +7,19 @@ try {
     $PyExe = if (Test-Path $VenvPy) { $VenvPy } else { "python" }
 
     $HasPyInstaller = & $PyExe -c "import importlib.util; print('1' if importlib.util.find_spec('PyInstaller') else '0')"
+    if ($LASTEXITCODE -ne 0) { throw "Python check failed with exit code $LASTEXITCODE" }
     if ($HasPyInstaller.Trim() -ne "1") {
         Write-Host "Installing PyInstaller..." -ForegroundColor Cyan
         & $PyExe -m pip install --upgrade pyinstaller
+        if ($LASTEXITCODE -ne 0) { throw "PyInstaller installation failed with exit code $LASTEXITCODE" }
     }
     if (-not (Test-Path (Join-Path $Root "assets\quickask.ico"))) {
         Write-Host "Generating QuickAsk icon..." -ForegroundColor Cyan
         & $PyExe "packaging\generate_icon.py"
+        if ($LASTEXITCODE -ne 0) { throw "Icon generation failed with exit code $LASTEXITCODE" }
     }
     & $PyExe -m PyInstaller --noconfirm --clean "packaging\quickask.spec"
+    if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed with exit code $LASTEXITCODE" }
 
     $DistDir = Join-Path $Root "dist\QuickAsk"
     $ShortcutHelper = Join-Path $Root "packaging\create_desktop_shortcut.bat"

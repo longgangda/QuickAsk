@@ -44,8 +44,10 @@ window.QuickAskUsage = function (state, getBridge) {
     }
     if (button.hidden) return;
     portal.hidden = m.service !== 'gemini';
+    const b = getBridge();
+    if (!b) return;
     reload.disabled = true;
-    getBridge()?.requestUsage(m.id, force);
+    b.requestUsage(m.id, force);
   }
   button.addEventListener('click', () => {
     if (close()) return;
@@ -137,7 +139,11 @@ window.QuickAskUsage = function (state, getBridge) {
     meta.appendChild(heading);
     sources.forEach((src, i) => {
       let host;
-      try { host = new URL(src.url).hostname; } catch { return; }
+      try {
+        const u = new URL(src.url);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+        host = u.hostname;
+      } catch { return; }
       const link = document.createElement('button');
       link.type = 'button';
       link.textContent = `[${i + 1}] ${src.title} · ${host}`;

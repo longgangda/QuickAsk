@@ -136,21 +136,28 @@ class HistoryStore:
 
     def record_usage(self, provider: str, usage: dict) -> None:
         tokens = usage.get("total")
-        with self._connect() as conn:
-            conn.execute("""INSERT INTO daily_usage VALUES (?, ?, 1, ?, ?)
-                ON CONFLICT(day, provider) DO UPDATE SET requests=requests+1,
-                reported=reported+excluded.reported, tokens=tokens+excluded.tokens""",
-                (time.strftime("%Y-%m-%d"), provider, int(tokens is not None), tokens if tokens is not None else 0))
+        try:
+            with self._connect() as conn:
+                conn.execute("""INSERT INTO daily_usage VALUES (?, ?, 1, ?, ?)
+                    ON CONFLICT(day, provider) DO UPDATE SET requests=requests+1,
+                    reported=reported+excluded.reported, tokens=tokens+excluded.tokens""",
+                    (time.strftime("%Y-%m-%d"), provider, int(tokens is not None), tokens if tokens is not None else 0))
+        except sqlite3.Error:
+            pass
 
     def usage_summary(self, provider: str) -> dict:
-        with self._connect() as conn:
-            result = {}
-            for period, day in (("today", time.strftime("%Y-%m-%d")), ("all", None)):
-                row = conn.execute("""SELECT COALESCE(SUM(requests),0) AS requests,
-                    COALESCE(SUM(reported),0) AS reported, COALESCE(SUM(tokens),0) AS tokens
-                    FROM daily_usage WHERE provider=? AND (? IS NULL OR day=?)""", (provider, day, day)).fetchone()
-                result[period] = dict(row)
-            return result
+        empty = {"today": {"requests": 0, "reported": 0, "tokens": 0}, "all": {"requests": 0, "reported": 0, "tokens": 0}}
+        try:
+            with self._connect() as conn:
+                result = {}
+                for period, day in (("today", time.strftime("%Y-%m-%d")), ("all", None)):
+                    row = conn.execute("""SELECT COALESCE(SUM(requests),0) AS requests,
+                        COALESCE(SUM(reported),0) AS reported, COALESCE(SUM(tokens),0) AS tokens
+                        FROM daily_usage WHERE provider=? AND (? IS NULL OR day=?)""", (provider, day, day)).fetchone()
+                    result[period] = dict(row) if row else {"requests": 0, "reported": 0, "tokens": 0}
+                return result
+        except sqlite3.Error:
+            return empty
 
     def _backup_corrupt_db(self) -> None:
         """将损坏的数据库文件备份为 .broken 并清理残留 WAL/SHM 伴生文件。"""
@@ -226,7 +233,15 @@ class HistoryStore:
     def _init_db(self) -> None:
         try:
             self._ensure_schema()
-        except sqlite3.DatabaseError:
+        except sqlite3.DatabaseError as exc:
+            msg = str(exc).lower()
+            is_corrupt = any(
+                kw in msg
+                for kw in ("malformed", "not a database", "corrupt", "quick_check failed", "file is encrypted")
+            )
+            if isinstance(exc, sqlite3.OperationalError) and not is_corrupt:
+                # 锁超时/只读/权限等瞬态操作错误不应备份清空完好的历史库
+                return
             self._backup_corrupt_db()
             try:
                 self._ensure_schema()

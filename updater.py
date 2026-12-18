@@ -24,7 +24,7 @@ import urllib.request
 import zipfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 GITHUB_REPO = "longgangda/QuickAsk"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -42,8 +42,8 @@ _ALLOWED_DOWNLOAD_HOSTS = frozenset({
 _SEMVER_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.\-]+))?\s*$")
 
 
-def parse_version(raw: str) -> Optional[Tuple[int, int, int, int, str]]:
-    """解析语义化版本号，正式版排序高于同号预发布版。"""
+def parse_version(raw: str) -> Optional[Tuple[int, int, int, int, Tuple[Tuple[int, Any], ...]]]:
+    """解析语义化版本号，正式版排序高于同号预发布版，预发布数字段按数值比较。"""
     m = _SEMVER_RE.match(str(raw or ""))
     if not m:
         return None
@@ -52,7 +52,12 @@ def parse_version(raw: str) -> Optional[Tuple[int, int, int, int, str]]:
     patch = int(m.group(3) or 0)
     prerelease = (m.group(4) or "").strip().lower()
     is_release = 0 if prerelease else 1
-    return (major, minor, patch, is_release, prerelease)
+    pre_parts: Tuple[Tuple[int, Any], ...] = tuple(
+        (0, int(p)) if p.isdigit() else (1, p)
+        for p in prerelease.split(".")
+        if p
+    )
+    return (major, minor, patch, is_release, pre_parts)
 
 
 def normalize_version_tag(raw: str) -> str:
@@ -138,9 +143,18 @@ def record_update_check(
         payload["last_seen_version"] = normalize_version_tag(latest_version)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        fd, tmp_name = tempfile.mkstemp(prefix=".update_state_", suffix=".tmp", dir=str(path.parent))
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     except Exception:
         pass
 
@@ -430,9 +444,9 @@ def build_windows_updater_script(
         "}",
         "Start-Sleep -Milliseconds 350",
         "",
-        "& robocopy $StagingDir $InstallDir /E /R:6 /W:1 /NFL /NDL /NJH /NJS /NP /XF config.json memory.md update_state.json history.db /XD backups | Out-Null",
+        "& robocopy $StagingDir $InstallDir /E /R:6 /W:1 /NFL /NDL /NJH /NJS /NP /XF config.json memory.md update_state.json history.db history.db-wal history.db-shm /XD backups | Out-Null",
         "$rc = $LASTEXITCODE",
-        "if ($rc -lt 8 -and (Test-Path $ExePath)) {",
+        "if (Test-Path $ExePath) {",
         "  Start-Process -FilePath $ExePath -WorkingDirectory $InstallDir",
         "}",
         "Start-Sleep -Milliseconds 500",

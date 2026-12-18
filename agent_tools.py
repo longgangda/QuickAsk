@@ -309,7 +309,24 @@ class UndoManager:
                     }
                 if item["existed"]:
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(item["prev_bytes"] or b"")
+                    fd, tmp_name = tempfile.mkstemp(
+                        prefix=".qa_undo_",
+                        suffix=".tmp",
+                        dir=str(target.parent),
+                    )
+                    tmp_path = Path(tmp_name)
+                    try:
+                        with os.fdopen(fd, "wb") as f:
+                            f.write(item["prev_bytes"] or b"")
+                            f.flush()
+                            os.fsync(f.fileno())
+                        os.replace(tmp_path, target)
+                    except Exception:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise
                 else:
                     if target.exists() and target.is_file():
                         target.unlink()
@@ -768,25 +785,34 @@ class WorkspaceSandbox:
             "summary_en": f"{action_en} {rel} (+{added} / -{removed})",
         }
 
+    @staticmethod
+    def _safe_int(val: Any, default: int) -> int:
+        if val is None or isinstance(val, bool):
+            return default
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return default
+
     def execute_l1(self, tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         """执行只读 L1 工具。"""
         if tool_name == "list_dir":
             return self.list_dir(
                 path=str(args.get("path") or "."),
-                max_depth=int(args.get("max_depth") or 2),
+                max_depth=self._safe_int(args.get("max_depth"), 2),
             )
         if tool_name == "search_files":
             return self.search_files(
                 query=str(args.get("query") or ""),
                 path=str(args.get("path") or "."),
                 file_glob=str(args.get("file_glob") or "*"),
-                max_results=int(args.get("max_results") or 30),
+                max_results=self._safe_int(args.get("max_results"), 30),
             )
         if tool_name == "read_file":
             return self.read_file(
                 path=str(args.get("path") or ""),
-                start_line=int(args.get("start_line") or 1),
-                end_line=int(args.get("end_line") or 200),
+                start_line=self._safe_int(args.get("start_line"), 1),
+                end_line=self._safe_int(args.get("end_line"), 200),
             )
         raise ToolExecutionError(f"未知的只读工具: {tool_name}")
 

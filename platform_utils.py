@@ -375,9 +375,16 @@ def bring_window_to_front_native(widget, *, topmost: bool) -> bool:
 
 
 def is_keyring_available() -> bool:
-    """检测当前环境是否安装了可用的系统钥匙串库（keyring）。"""
+    """检测当前环境是否安装了可用的系统钥匙串库及有效后端（keyring）。"""
     try:
-        import keyring  # noqa: F401
+        import keyring
+        backend = keyring.get_keyring()
+        if backend is None:
+            return False
+        mod = (getattr(backend.__class__, "__module__", "") or "").lower()
+        name = (getattr(backend.__class__, "__name__", "") or "").lower()
+        if "fail" in mod or "null" in mod or name in ("keyring", "failkeyring", "nullkeyring"):
+            return False
         return True
     except Exception:
         return False

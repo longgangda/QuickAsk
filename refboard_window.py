@@ -2510,7 +2510,7 @@ class RefBoardWindow(QWidget):
         if self._closing or not candidates:
             return
         self._show_toast("Fetching web image…" if self._lang == "en" else "正在加载网页图片…", 8000)
-        worker = _WebImageFetchWorker(candidates, referer, scene_pos, self)
+        worker = _WebImageFetchWorker(candidates, referer, scene_pos, None)
         self._web_fetch_workers.append(worker)
 
         def _cleanup(w: _WebImageFetchWorker = worker) -> None:
@@ -2567,11 +2567,15 @@ class RefBoardWindow(QWidget):
             if apply_transform and (abs(it.rotation_deg) >= 0.01 or it.flip_x or it.flip_y):
                 rot_tag = int(round(it.rotation_deg * 10.0)) % 3600
                 fp = export_dir / f"{it.item_id}_r{rot_tag}_fx{int(it.flip_x)}_fy{int(it.flip_y)}_{stamp}.png"
-                it.rendered_pixmap().save(str(fp), "PNG")
+                if not it.rendered_pixmap().save(str(fp), "PNG"):
+                    continue
             else:
                 ext = detect_image_extension(it.raw_bytes)
                 fp = export_dir / f"{it.item_id}_{stamp}{ext}"
-                fp.write_bytes(it.raw_bytes)
+                try:
+                    fp.write_bytes(it.raw_bytes)
+                except OSError:
+                    continue
             out.append(str(fp))
         return out
 

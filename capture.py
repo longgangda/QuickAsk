@@ -1294,5 +1294,6 @@ class RegionCaptureOverlay(QWidget):
 
     def _cancel(self) -> None:
         self._reset_selection_state()
+        self._full_pixmap = QPixmap()
         self.hide()
         self.cancelled.emit()

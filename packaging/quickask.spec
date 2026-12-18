@@ -35,7 +35,9 @@ hiddenimports = [
     "refboard_store",
     "pin_window",
     "refboard_window",
+    "ui_corners",
     "updater",
+    "video_pin",
 ]
 
 if IS_WIN:

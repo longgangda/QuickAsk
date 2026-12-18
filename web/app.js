@@ -2962,6 +2962,23 @@
     hotkey_region: [elBtnRecRegion, 'hotkeyRegion', 'Alt+Shift+Q'],
     hotkey_toggle: [document.getElementById('btnRecToggle'), 'hotkeyToggle', 'Ctrl+Alt+Q'],
   };
+  const videoSettings = document.getElementById('videoSettings');
+  const videoNumbers = ['video_seconds', 'video_opacity'].map(id => document.getElementById(id));
+  const videoKeys = {
+    video_toggle: [document.getElementById('btnRecVideoToggle'), 'videoToggle', 'F8'],
+    video_back: [document.getElementById('btnRecVideoBack'), 'videoBack', 'F7'],
+    video_forward: [document.getElementById('btnRecVideoForward'), 'videoForward', 'F9'],
+    video_next: [document.getElementById('btnRecVideoNext'), 'videoNext', 'F10'],
+    video_pass: [document.getElementById('btnRecVideoPass'), 'videoPass', 'Alt+X'],
+  };
+  Object.assign(hotkeys, videoKeys);
+  function videoValues() {
+    if (videoSettings.hidden) return {};
+    const values = { video_enabled: true };
+    for (const [role, [, key]] of Object.entries(videoKeys)) values[role] = state[key];
+    for (const input of videoNumbers) values[input.id] = input.valueAsNumber;
+    return values;
+  }
   function setInstant(enabled) {
     elBtnInstant.dataset.checked = String(enabled);
     elBtnInstant.setAttribute('aria-checked', String(enabled));
@@ -3560,11 +3577,11 @@
       showToast(state.lang === 'en' ? 'Use A-Z, 0-9, or F1-F12 with Ctrl/Alt/Shift' : '请配合 Ctrl/Alt/Shift 按下字母、数字或 F1-F12');
       return;
     }
-    if (!mods.length) {
+    if (!mods.length && !(role in videoKeys && /^F\d+$/.test(mainKey))) {
       showToast(state.lang === 'en' ? 'Include at least one modifier key' : '快捷键必须包含至少一个修饰键（Ctrl/Alt/Shift）');
       return;
     }
-    const spec = mods.join('+') + '+' + mainKey;
+    const spec = [...mods, mainKey].join('+');
     state.recordingRole = '';
     if (bridge && bridge.setHotkeyRecording) bridge.setHotkeyRecording(false);
     updateHotkey(role, spec);
@@ -3991,6 +4008,12 @@
     state.retentionDays = Number.isFinite(Number(s.retention_days)) ? Number(s.retention_days) : 7;
     state.hotkeySmart = s.hotkey_smart || 'Alt+Q';
     state.hotkeyRegion = s.hotkey_region || 'Alt+Shift+Q';
+    videoSettings.hidden = !s.video_enabled;
+    for (const [role, [, key, fallback]] of Object.entries(videoKeys)) {
+      state[key] = s.video_enabled ? (s[role] || fallback) : role;
+      setHotkeyButtonValue(role, state[key]);
+    }
+    for (const input of videoNumbers) input.value = s[input.id] ?? input.defaultValue;
     state.hotkeyToggle = s.hotkey_toggle || 'Ctrl+Alt+Q';
     setInstant(s.instant === true);
     usagePanel.threshold.value = String(s.low_balance ?? 0);
@@ -4047,6 +4070,7 @@
         hotkey_smart: state.hotkeySmart,
         hotkey_region: state.hotkeyRegion,
         hotkey_toggle: state.hotkeyToggle,
+        ...videoValues(),
         instant: elBtnInstant.dataset.checked === 'true',
         low_balance: usagePanel.threshold.valueAsNumber,
         screenshot_dir: s.screenshot_dir || '',
@@ -4669,6 +4693,16 @@
       showToast(formErr);
       return;
     }
+    if (!videoSettings.hidden) {
+      for (const input of videoNumbers) {
+        if (!input.value || !input.checkValidity()) {
+          switchSettingsPane('general');
+          input.focus();
+          showToast(input.min + ' – ' + input.max);
+          return;
+        }
+      }
+    }
     const hasErr = Object.values(state.hotkeyErrors).some(Boolean)
       || new Set(Object.values(hotkeys).map(([, key]) => state[key])).size !== Object.keys(hotkeys).length;
     if (hasErr) {
@@ -4698,6 +4732,7 @@
         hotkey_smart: state.hotkeySmart,
         hotkey_region: state.hotkeyRegion,
         hotkey_toggle: state.hotkeyToggle,
+        ...videoValues(),
         instant: elBtnInstant.dataset.checked === 'true',
         low_balance: usagePanel.threshold.valueAsNumber,
         screenshot_dir: elInpScreenshotDir.value.trim(),
@@ -5127,7 +5162,7 @@
       state.source = data.source || '桌面';
       updateSourceDisplay(state.source);
       if (data.reset_chat) {
-        if (state.compacting) stopCurrentGeneration(false);
+        if (state.busy || state.compacting) stopCurrentGeneration(false);
         persistCurrentSession();
         state.sessionId = generateSessionId();
         state.compaction = null;
@@ -5291,6 +5326,7 @@
     },
     setStep(stepIdx, visible) { setStepProgress(stepIdx, visible); },
     appendDelta(delta) {
+      if (!state.busy) return;
       const last = state.messages[state.messages.length - 1];
       if (!last || last.role !== 'assistant' || last.isError) {
         const thoughtSec = state.thinkStartedAt
@@ -5305,6 +5341,7 @@
       scheduleStreamRender();
     },
     appendError(errorText) {
+      if (!state.busy) return;
       setStepProgress(-1, false);
       const msg = (errorText || '').trim();
       if (!msg) return;
@@ -5312,6 +5349,7 @@
       renderChat();
     },
     finishStream(toastMsg) {
+      if (!state.busy) return;
       setBusy(false);
       setStepProgress(-1, false);
       renderChat();
@@ -5339,7 +5377,11 @@
     },
     getOceanMetrics() {
       if (ocean && typeof ocean.getMetrics === 'function') return ocean.getMetrics();
-      return { scene: state.appearance.bg_scene || 'ascii', time: ocean.time, frames: ocean.frameCount };
+      return {
+        scene: state.appearance.bg_scene || 'ascii',
+        time: ocean ? ocean.time : 0,
+        frames: ocean ? ocean.frameCount : 0
+      };
     },
     setBackgroundScenePreview(sceneId, params) {
       syncBackgroundSceneUI(sceneId, params || state.appearance.bg_params, false);

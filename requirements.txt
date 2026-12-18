@@ -1,6 +1,7 @@
 # Python >= 3.10 required
 PyQt6>=6.6,<7
 PyQt6-WebEngine>=6.6,<7
+playwright>=1.50,<2; sys_platform == "win32"
 
 # Global hotkeys on macOS / Linux (Windows uses native Win32 RegisterHotKey)
 pynput>=1.7.7; sys_platform != "win32"

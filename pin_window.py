@@ -1494,9 +1494,10 @@ class PinnedImageWindow(QWidget):
             return self._image_path
         tmp_dir = Path(tempfile.gettempdir()) / "QuickAsk" / "pins"
         try:
+            import uuid
             tmp_dir.mkdir(parents=True, exist_ok=True)
             ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-            out = tmp_dir / f"pin_{ts}.png"
+            out = tmp_dir / f"pin_{ts}_{uuid.uuid4().hex[:6]}.png"
             if self._source_pixmap.save(str(out), "PNG"):
                 self._image_path = out
                 return out
@@ -2148,6 +2149,7 @@ class PinnedImageWindow(QWidget):
         menu.popup_at(event.globalPos())
 
     def closeEvent(self, event) -> None:
+        self._ui_anim_timer.stop()
         self._hud_timer.stop()
         self._wheel_timer.stop()
         self._sharp_timer.stop()

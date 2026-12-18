@@ -429,6 +429,50 @@
                   <button class="hotkey-reset" id="btnResetToggle" type="button" data-i18n="reset_hk">默认</button>
                 </div>
               </div>
+              <div id="videoSettings" hidden style="margin-top:16px">
+                <div class="settings-label-row"><span data-i18n="video_pin">B 站视频贴屏</span></div>
+                <div class="hotkey-row">
+                  <span class="settings-row-sub" data-i18n="video_toggle">播放 / 暂停</span>
+                  <div class="hotkey-controls">
+                    <button class="hotkey-recorder" id="btnRecVideoToggle" type="button" data-role="video_toggle" data-value="F8">F8</button>
+                    <button class="hotkey-reset" id="btnResetVideoToggle" type="button" data-i18n="reset_hk">默认</button>
+                  </div>
+                </div>
+                <div class="hotkey-row">
+                  <span class="settings-row-sub" data-i18n="video_back">快退</span>
+                  <div class="hotkey-controls">
+                    <button class="hotkey-recorder" id="btnRecVideoBack" type="button" data-role="video_back" data-value="F7">F7</button>
+                    <button class="hotkey-reset" id="btnResetVideoBack" type="button" data-i18n="reset_hk">默认</button>
+                  </div>
+                </div>
+                <div class="hotkey-row">
+                  <span class="settings-row-sub" data-i18n="video_forward">快进</span>
+                  <div class="hotkey-controls">
+                    <button class="hotkey-recorder" id="btnRecVideoForward" type="button" data-role="video_forward" data-value="F9">F9</button>
+                    <button class="hotkey-reset" id="btnResetVideoForward" type="button" data-i18n="reset_hk">默认</button>
+                  </div>
+                </div>
+                <div class="hotkey-row">
+                  <span class="settings-row-sub" data-i18n="video_next">下一集</span>
+                  <div class="hotkey-controls">
+                    <button class="hotkey-recorder" id="btnRecVideoNext" type="button" data-role="video_next" data-value="F10">F10</button>
+                    <button class="hotkey-reset" id="btnResetVideoNext" type="button" data-i18n="reset_hk">默认</button>
+                  </div>
+                </div>
+                <div class="hotkey-row">
+                  <span class="settings-row-sub" data-i18n="video_pass">鼠标穿透</span>
+                  <div class="hotkey-controls">
+                    <button class="hotkey-recorder" id="btnRecVideoPass" type="button" data-role="video_pass" data-value="Alt+X">Alt+X</button>
+                    <button class="hotkey-reset" id="btnResetVideoPass" type="button" data-i18n="reset_hk">默认</button>
+                  </div>
+                </div>
+                <label class="hotkey-row"><span class="settings-row-sub" data-i18n="video_seconds">快进 / 快退秒数</span>
+                  <input style="flex:0 0 90px;width:90px" class="settings-input settings-num-input" id="video_seconds" type="number" min="1" max="120" value="5" />
+                </label>
+                <label class="hotkey-row"><span class="settings-row-sub" data-i18n="video_opacity">不透明度 (%)</span>
+                  <input style="flex:0 0 90px;width:90px" class="settings-input settings-num-input" id="video_opacity" type="number" min="20" max="100" value="100" />
+                </label>
+              </div>
               <div class="field-error-msg" id="hotkeyErrorMsg"></div>
             </div>
 

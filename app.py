@@ -148,6 +148,18 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
     if any(not isinstance(hk[name], str) for name in HOTKEY_NAMES.values()):
         raise ValueError("配置节 hotkeys 中的快捷键必须是字符串")
 
+    if "video" in cfg:
+        options = _require_dict_section("video")
+        for key, lo, hi in (("video_seconds", 1, 120), ("video_opacity", 20, 100)):
+            if key in options and (type(options[key]) is not int or not lo <= options[key] <= hi):
+                options.pop(key)
+        for key in ("video_back", "video_forward", "video_next", "video_pass", "video_toggle"):
+            if key in options:
+                try:
+                    options[key] = normalize_hotkey_spec(str(options[key]), video=True)
+                except ValueError:
+                    options.pop(key)
+
     cap = _require_dict_section("capture")
     if not str(cap.get("screenshot_dir") or "").strip():
         cap["screenshot_dir"] = "~/Pictures/QuickAsk"
@@ -265,11 +277,11 @@ def load_or_recover_config(
         return cfg, t("cfg_broken_recovered", sys_lang, backup=backup_path.name)
 
 
-def normalize_hotkey_spec(spec: str) -> str:
+def normalize_hotkey_spec(spec: str, *, video=False) -> str:
     """校验并标准化热键字符串（如 'shift+alt+a' -> 'Alt+Shift+A'），要求至少包含一个修饰键与一个主键。"""
     mods, vk = parse_hotkey(spec)
     mod_only = mods & ~MOD_NOREPEAT
-    if mod_only == 0:
+    if mod_only == 0 and not (video and 0x70 <= vk <= 0x7B):
         raise ValueError("快捷键必须包含至少一个修饰键（Ctrl / Alt / Shift / Win）")
     parts: list[str] = []
     if mod_only & MOD_CONTROL:
@@ -290,13 +302,14 @@ def normalize_hotkey_spec(spec: str) -> str:
 def probe_hotkey_available(
     spec: str,
     already_owned: Optional[set[Tuple[int, int]]] = None,
+    *, video=False,
 ) -> Tuple[bool, str, str]:
     """
     校验热键语法并做 Windows 系统级占用预检。
     返回 (ok, normalized_spec, error_message)。
     """
     try:
-        normalized = normalize_hotkey_spec(spec)
+        normalized = normalize_hotkey_spec(spec, video=video)
         mods, vk = parse_hotkey(normalized)
     except ValueError as exc:
         return False, "", str(exc)
@@ -601,6 +614,8 @@ class QuickAskApp:
         )
         self.tray_menu.region_capture_requested.connect(self.trigger_region_capture)
         self.tray_menu.open_refboard_requested.connect(self._open_refboard)
+        self.video_pin = None
+        self.tray_menu.video_requested.connect(self._open_video_pin)
         self.tray_menu.open_screenshot_dir_requested.connect(self._open_screenshot_dir)
         self.tray_menu.quit_requested.connect(self.quit)
 
@@ -675,10 +690,14 @@ class QuickAskApp:
 
     def _probe_hotkey_for_ui(self, spec: str, role: str, other_spec: str = "") -> Dict[str, Any]:
         owned_map = self._paused_hotkey_combos if self._paused_hotkey_combos is not None else self._registered_combos
-        ok, normalized, err = probe_hotkey_available(spec, set(owned_map.values()))
+        owned = set(owned_map.values())
+        pin = getattr(self, "video_pin", None)
+        if pin:
+            owned.update(pin.combos())
+        ok, normalized, err = probe_hotkey_available(spec, owned, video=role.startswith("video_"))
         if ok and other_spec:
             try:
-                if normalize_hotkey_spec(other_spec) == normalized:
+                if normalize_hotkey_spec(other_spec, video=role.startswith("video_")) == normalized:
                     ok = False
                     err = "两个全局快捷键不能相同" if self._lang != "en" else "Both global hotkeys cannot be the same."
             except ValueError:
@@ -717,6 +736,12 @@ class QuickAskApp:
                         self._registered_ids = list(to_restore.keys())
                         self._registered_combos = combos_restore
             return
+        pin = getattr(self, "video_pin", None)
+        if pin and pin.player:
+            if active:
+                pin.unbind()
+            elif not pin.bound:
+                pin.restore()
         user32 = ctypes.windll.user32
         if active:
             if self._paused_hotkey_combos is not None:
@@ -768,7 +793,23 @@ class QuickAskApp:
             cleanup_old_temp_files(tmp_root / "pins", ("*.png",), retention_days=days)
             cleanup_old_temp_files(tmp_root / "refboard_export", ("*.png", "*.jpg", "*.webp"), retention_days=days)
 
+    def _save_video_geometry(self, rect):
+        video = dict(self.cfg.get("video", {}), geometry=rect)
+        try:
+            save_config_atomic(self.config_path, {**self.cfg, "video": video})
+            self.cfg["video"] = video
+        except OSError as exc:
+            self.tray.showMessage("QuickAsk", str(exc))
+
+    def _open_video_pin(self) -> None:
+        from video_pin import VideoPin
+        if self.video_pin is None:
+            self.video_pin = VideoPin(self.tray, parse_hotkey, self.cfg.get("video", {}), self._save_video_geometry)
+        self.video_pin.open(self._lang)
+
     def _handle_hotkey(self, hk_id: int) -> None:
+        if hk_id not in HOTKEY_NAMES and getattr(self, "video_pin", None) and self.video_pin.handle(hk_id):
+            return
         if hk_id == HOTKEY_ID_SMART:
             self.trigger_smart_ask()
         elif hk_id == HOTKEY_ID_REGION:
@@ -1312,11 +1353,14 @@ class QuickAskApp:
                 worker.cancel()
             except Exception:
                 pass
-            if worker.isRunning():
-                if worker not in self._retiring_workers:
-                    self._retiring_workers.append(worker)
-                if wait_ms > 0:
-                    worker.wait(wait_ms)
+            try:
+                if worker.isRunning():
+                    if worker not in self._retiring_workers:
+                        self._retiring_workers.append(worker)
+                    if wait_ms > 0:
+                        worker.wait(wait_ms)
+            except RuntimeError:
+                pass
 
     def _on_theme_changed(self, theme: str) -> None:
         mode = "light" if theme == "light" else "dark"
@@ -1587,7 +1631,10 @@ class QuickAskApp:
         # 1. 热键合法性与系统占用预检：仅对本次实际改动的热键严格拦截，未改动的既有冲突热键不阻断保存主题等其他设置
         previous = {}
         bindings = {}
+        pin = getattr(self, "video_pin", None)
         owned = set(self._registered_combos.values())
+        if pin:
+            owned.update(pin.combos())
         for hk_id, field, default in (
             (HOTKEY_ID_SMART, "hotkey_smart", DEFAULT_HOTKEY_SMART),
             (HOTKEY_ID_REGION, "hotkey_region", DEFAULT_HOTKEY_REGION),
@@ -1597,7 +1644,11 @@ class QuickAskApp:
             previous[hk_id] = (old, field, False)
             spec = str(data.get(field) or old).strip()
             ok, norm, err = probe_hotkey_available(spec, owned)
-            changed = spec != old
+            try:
+                old_norm = normalize_hotkey_spec(old)
+            except ValueError:
+                old_norm = old
+            changed = (norm or spec) != old_norm
             if not ok and changed:
                 self.popup._run_js("onSettingsSaveError", {"field": field, "message": err})
                 return
@@ -1610,6 +1661,29 @@ class QuickAskApp:
 
         # 2. 在深拷贝副本上构建新配置并原子落盘，失败时不污染内存状态
         candidate_cfg = json.loads(json.dumps(self.cfg))
+        from video_pin import DEFAULTS
+        old_video = self.cfg.get("video", {})
+        video = dict(old_video)
+        if os.name == "nt":
+            used = {value[0] for value in bindings.values()}
+            for field, default in DEFAULTS.items():
+                old_value = old_video.get(field, default)
+                value = data.get(field, old_value)
+                if isinstance(default, int):
+                    low, high = (1, 120) if field == "video_seconds" else (20, 100)
+                    if type(value) is not int or not low <= value <= high:
+                        self.popup._run_js("onSettingsSaveError", {"field": field, "message": f"{low} – {high}"})
+                        return
+                    video[field] = value
+                    continue
+                ok, norm, err = probe_hotkey_available(str(value), owned, video=True)
+                if not norm or (not ok and value != old_value) or norm in used:
+                    msg = "Duplicate hotkey" if self._lang == "en" else "全局快捷键不能相同"
+                    self.popup._run_js("onSettingsSaveError", {"field": field, "message": err or msg})
+                    return
+                video[field] = norm
+                used.add(norm)
+            candidate_cfg["video"] = video
         if isinstance(data.get("assistant"), dict):
             candidate_cfg["assistant"] = data["assistant"]
             normalized_asst = extract_assistant_settings(candidate_cfg)
@@ -1673,8 +1747,19 @@ class QuickAskApp:
             )
 
         # 3. 实时重绑全局热键（免重启生效；未变更的已有冲突热键不阻断保存其他设置）
+        rebind_video = pin and pin.player and any(video[k] != old_video.get(k, DEFAULTS[k])
+                                                  for k in ("video_toggle", "video_pass", "video_back", "video_forward", "video_next"))
+        if rebind_video:
+            pin.unbind()
         ok_rebind, err_field, err_msg = self._rebind_hotkeys(bindings)
+        if ok_rebind and rebind_video:
+            failed = pin.bind(video)
+            if failed:
+                self._rebind_hotkeys(previous)
+                ok_rebind, err_field, err_msg = False, failed, f"{video[failed]} unavailable"
         if not ok_rebind:
+            if rebind_video:
+                pin.restore()
             self.popup._run_js("onSettingsSaveError", {"field": err_field, "message": err_msg})
             return
 
@@ -1682,7 +1767,11 @@ class QuickAskApp:
         try:
             save_config_atomic(self.config_path, candidate_cfg)
         except OSError as exc:
+            if rebind_video:
+                pin.unbind()
             self._rebind_hotkeys(previous)
+            if rebind_video:
+                pin.restore()
             lang = candidate_cfg.get("ui", {}).get("lang", "zh")
             msg = (
                 f"Failed to write config.json: {exc}"
@@ -1697,6 +1786,8 @@ class QuickAskApp:
 
         self.cfg.clear()
         self.cfg.update(candidate_cfg)
+        if pin:
+            pin.configure(video)
         self._lang = resolve_lang(self.cfg)
         self.screenshot_dir = Path(self.cfg["capture"]["screenshot_dir"]).expanduser()
         self.overlay.screenshot_dir = self.screenshot_dir
@@ -1727,6 +1818,8 @@ class QuickAskApp:
         want_restart = bool(data.get("restart", False))
 
         self.popup._run_js("onSettingsSaved", {
+            "video_enabled": os.name == "nt",
+            **({key: video[key] for key in DEFAULTS} if os.name == "nt" else {}),
             "system_prompt": self.cfg.get("system_prompt", ""),
             "assistant": asst_vals,
             "screenshot_dir": self.cfg.get("capture", {}).get("screenshot_dir", ""),
@@ -1906,6 +1999,8 @@ class QuickAskApp:
             except Exception:
                 pass
         if os.name == "nt":
+            if getattr(self, "video_pin", None):
+                self.video_pin.stop()
             if getattr(self, "_hk_filter", None) is not None:
                 try:
                     self.qt_app.removeNativeEventFilter(self._hk_filter)

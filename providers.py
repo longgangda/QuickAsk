@@ -9,6 +9,7 @@ QuickAsk 多模型通道引擎（零第三方依赖，仅用 Python 标准库 + 
 from __future__ import annotations
 
 import base64
+from collections import deque
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -21,6 +22,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import urllib.error
@@ -1240,6 +1242,7 @@ def _probe_openai_compat_models(
     label: str,
     timeout: int = 10,
     lang: str = "zh",
+    proxy: str = "",
 ) -> Dict[str, Any]:
     """向单个 OpenAI 兼容端点发起 /models 探测并解析可用模型列表。"""
     import time
@@ -1249,7 +1252,7 @@ def _probe_openai_compat_models(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(url, headers=headers, method="GET")
-    opener = _build_url_opener("", target_url=url)
+    opener = _build_url_opener(proxy, target_url=url)
     t0 = time.perf_counter()
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -1337,6 +1340,7 @@ def _probe_sk_candidates_concurrently(
     *,
     lang: str,
     timeout: int = 7,
+    proxy: str = "",
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
     """并发探测多个官方 sk- 候选端点：首个验证通过即刻返回，不等待慢/超时端点。"""
     en = lang == "en"
@@ -1357,6 +1361,7 @@ def _probe_sk_candidates_concurrently(
             label=label,
             timeout=timeout,
             lang=lang,
+            proxy=proxy,
         )
         futures[fut] = cand
 
@@ -2345,6 +2350,7 @@ class AgySessionPool:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
+        self._active_proc: Optional[subprocess.Popen] = None
         self._key: Optional[Tuple[str, str, str, str]] = None
         self._turn_count: int = 0
         self._in_use: bool = False
@@ -2398,10 +2404,40 @@ class AgySessionPool:
             cwd=_get_agy_clean_cwd(),
             **_hidden_subprocess_kwargs(),
         )
-        # 吃掉首行 init 事件，确保会话已彻底就绪
+        # 后台排空 stderr，防止子进程输出日志写满管道引发死锁
+        if proc.stderr is not None:
+            def _drain_agy_stderr(stream=proc.stderr) -> None:
+                try:
+                    for _ in stream:
+                        pass
+                except Exception:
+                    pass
+            threading.Thread(target=_drain_agy_stderr, name="QuickAsk-AgyStderr", daemon=True).start()
+        # 吃掉首行 init 事件，确保会话已彻底就绪（带超时保护，避免锁内永久挂起）
         if proc.stdout is not None:
-            first_line = proc.stdout.readline()
-            if not first_line and proc.poll() is not None:
+            init_timed_out = False
+
+            def _kill_init_timeout() -> None:
+                nonlocal init_timed_out
+                if proc.poll() is None:
+                    init_timed_out = True
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=0.3)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+
+            init_timer = threading.Timer(15.0, _kill_init_timeout)
+            init_timer.daemon = True
+            init_timer.start()
+            try:
+                first_line = proc.stdout.readline()
+            finally:
+                init_timer.cancel()
+            if init_timed_out or (not first_line and proc.poll() is not None):
                 return None
         self._proc = proc
         self._key = (exe, model, effort, proxy)
@@ -2439,8 +2475,8 @@ class AgySessionPool:
         t.start()
 
     def abort_current(self) -> None:
-        """用户点击停止时强制终止当前运行中的 AGY 进程。"""
-        proc = self._proc
+        """用户点击停止时仅终止当前活跃请求持有的 AGY 进程，避免误杀预热或新会话。"""
+        proc = self._active_proc
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -2496,6 +2532,7 @@ class AgySessionPool:
                 if proc is None or proc.stdin is None or proc.stdout is None:
                     self._close_locked()
                     return False, "AGY 会话启动失败，请检查 agy.exe 登录状态与网络代理。", False
+                self._active_proc = proc
 
                 payload_line = json.dumps(
                     {"event": "user", "message": {"content": prompt_text}},
@@ -2590,6 +2627,7 @@ class AgySessionPool:
                 self._turn_count += 1
                 return True, "", got_output
             finally:
+                self._active_proc = None
                 if not retain_session:
                     self._close_locked()
                 self._in_use = False
@@ -2978,6 +3016,18 @@ class ModelStreamWorker(QThread):
         watchdog.daemon = True
         watchdog.start()
 
+        stderr_buf: deque = deque(maxlen=64)
+        stderr_thread: Optional[threading.Thread] = None
+        if self._proc.stderr is not None:
+            def _drain_cli_stderr(stream=self._proc.stderr) -> None:
+                try:
+                    for sline in stream:
+                        stderr_buf.append(sline)
+                except Exception:
+                    pass
+            stderr_thread = threading.Thread(target=_drain_cli_stderr, name="QuickAsk-CliStderr", daemon=True)
+            stderr_thread.start()
+
         got_output = False
         try:
             assert self._proc.stdout is not None
@@ -2987,21 +3037,26 @@ class ModelStreamWorker(QThread):
                 if line:
                     got_output = True
                     self.delta_received.emit(self.request_id, line)
-            self._proc.wait(timeout=2)
+            try:
+                self._proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    self._proc.kill()
+                    self._proc.wait(timeout=1)
+                except Exception:
+                    pass
         finally:
             watchdog.cancel()
+
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=0.5)
 
         if timed_out and not self._cancelled:
             raise TimeoutError(f"{display_name} timed out after {timeout_sec}s")
 
         if not self._cancelled:
             rc = self._proc.returncode
-            err = ""
-            if self._proc.stderr is not None:
-                try:
-                    err = sanitize_error_text(self._proc.stderr.read().strip())
-                except Exception:
-                    pass
+            err = sanitize_error_text("".join(stderr_buf).strip())
             if not got_output:
                 if err:
                     self.error_received.emit(self.request_id, f"{display_name} 返回错误：\n{err[:400]}")
