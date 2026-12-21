@@ -53,10 +53,11 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           QTWEBENGINE_DISABLE_SANDBOX: "1"
+          QTWEBENGINE_CHROMIUM_FLAGS: "--disable-gpu"
           PYTHONUTF8: "1"
           PYTHONIOENCODING: "utf-8"
         run: |
-          python -m py_compile app.py agent_tools.py capture.py history_store.py i18n.py pin_window.py platform_utils.py providers.py refboard_store.py refboard_window.py tray_menu.py ui_popup.py quickask.pyw packaging/generate_icon.py
+          python -m py_compile app.py agent_tools.py capture.py chatgpt_plan.py codex_session.py history_store.py i18n.py pin_window.py platform_utils.py providers.py refboard_store.py refboard_window.py tray_menu.py ui_corners.py ui_popup.py updater.py video_pin.py window_snap.py quickask.pyw packaging/generate_icon.py
           python - << 'PY'
           import io, sys, unittest
           buf = io.StringIO()

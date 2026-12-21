@@ -29,6 +29,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           QTWEBENGINE_DISABLE_SANDBOX: "1"
+          QTWEBENGINE_CHROMIUM_FLAGS: "--disable-gpu"
           PYTHONUTF8: "1"
           PYTHONIOENCODING: "utf-8"
         run: python -m unittest discover -s tests -v
@@ -62,6 +63,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           QTWEBENGINE_DISABLE_SANDBOX: "1"
+          QTWEBENGINE_CHROMIUM_FLAGS: "--disable-gpu"
           PYTHONUTF8: "1"
           PYTHONIOENCODING: "utf-8"
         run: python -m unittest discover -s tests -v
@@ -106,6 +108,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           QTWEBENGINE_DISABLE_SANDBOX: "1"
+          QTWEBENGINE_CHROMIUM_FLAGS: "--disable-gpu"
           PYTHONUTF8: "1"
           PYTHONIOENCODING: "utf-8"
         run: python -m unittest discover -s tests -v

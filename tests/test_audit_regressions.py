@@ -150,8 +150,8 @@ class HistoryUI(unittest.TestCase):
             popup.clear_sessions_requested.connect(lambda: cleared.append(True))
             try:
                 popup.show()
-                for _ in range(100):
-                    QTest.qWait(50)
+                for _ in range(150):
+                    QTest.qWait(100)
                     if popup._web_ready:
                         break
                 self.assertTrue(popup._web_ready)

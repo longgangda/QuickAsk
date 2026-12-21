@@ -107,7 +107,10 @@ class TestUsageLayout(unittest.TestCase):
                     })()
                 """), (width, height))
             evaluate("document.getElementById('planGotIt').click()")
-            QTest.qWait(150)
+            for _ in range(40):
+                QTest.qWait(50)
+                if "welcome" in actions:
+                    break
             self.assertFalse(evaluate("document.getElementById('planWelcome').open"))
             self.assertEqual(actions.count("welcome"), 1)
         finally:
