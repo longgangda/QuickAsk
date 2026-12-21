@@ -3160,6 +3160,20 @@ html[data-theme="light"] .send-btn.ready {
   margin: 4px 5px;
   background: var(--border-hair);
 }
+.reasoning-row {
+  padding: 5px 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.reasoning-row select {
+  max-width: 66%;
+  padding: 4px;
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hair);
+  border-radius: 6px;
+  font: inherit;
+}
 .model-menu-foot {
   display: flex;
   align-items: center;
@@ -3429,6 +3443,54 @@ html[data-theme="light"] .settings-backdrop {
 }
 .settings-pane.active { display: flex; }
 /* 无框发丝分割行（替代臃肿矩形卡片，全面禁用 gap 以兼容 Chrome 83） */
+/* Restore the native dialog centering margins cleared by the global reset. */
+#planWelcome {
+  position: fixed;
+  top: 0; right: 0; bottom: 0; left: 0;
+  margin: auto;
+  width: min(362px, calc(100vw - 28px));
+  max-width: none;
+  max-height: calc(100vh - 24px);
+  padding: 22px;
+  overflow: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-menu);
+  color: var(--text-primary);
+}
+#planWelcome::backdrop {
+  background: rgba(5, 8, 16, .57);
+}
+#planWelcome h2 {
+  font-size: 17px;
+  line-height: 1.4;
+  font-weight: 600;
+}
+#planWelcomeText {
+  margin: 10px 0 20px;
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1.65;
+}
+#planWelcome form { text-align: right; }
+#planGotIt {
+  min-width: 86px;
+  min-height: 36px;
+  background: var(--text-primary);
+  color: var(--menu-bg);
+  font-size: 13px;
+  border: 0;
+  cursor: pointer;
+}
+#planGotIt:focus { box-shadow: 0 0 0 2px var(--menu-bg), 0 0 0 4px var(--accent-color); }
+#planGotIt:active { opacity: .8; }
+@media (max-height: 250px), (max-width: 360px) {
+  #planWelcome { padding: 14px 16px; }
+  #planWelcome h2 { font-size: 15px; }
+  #planWelcomeText { margin: 6px 0 10px; font-size: 13px; line-height: 1.5; }
+}
+
 .settings-row-card {
   display: flex;
   align-items: center;

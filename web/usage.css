@@ -9,6 +9,12 @@
   cursor: pointer;
 }
 #btnUsage svg { display: block; margin: auto; }
+.stage.is-empty #composerHints.has-quota { display: none !important; }
+#btnUsage .quota-short { display: none; }
+@media (max-width: 475px) {
+  #btnUsage .quota-long { display: none; }
+  #btnUsage .quota-short { display: inline; }
+}
 #usageDetails { font-variant-numeric: tabular-nums; }
 #btnUsage { min-width: 26px; flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
 #btnUsage.low { color: #dc6b43; font-weight: 600; }

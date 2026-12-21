@@ -1140,13 +1140,13 @@ class TestQuickAskSuite(unittest.TestCase):
             }
             gem_resps = [
                 [
-                    'data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"list_dir","args":{"path":"."}}}]}}]}\n',
+                    'data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"list_dir","args":{"path":"."}}}]}}]}\n',
                 ],
                 [
-                    'data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"write_file","args":{"path":"blocked.txt","content":"nope"}}}]}}]}\n',
+                    'data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"write_file","args":{"path":"blocked.txt","content":"nope"}}}]}}]}\n',
                 ],
                 [
-                    'data: {"candidates":[{"content":{"parts":[{"text":"好的，已尊重你的决定，未创建 blocked.txt。"}]}}]}\n',
+                    'data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"好的，已尊重你的决定，未创建 blocked.txt。"}]}}]}\n',
                 ],
             ]
             gem_opener = _SeqOpener(gem_resps)

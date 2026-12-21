@@ -10,6 +10,7 @@ QuickAsk 轻量 Agent 本地文件工具集与工作区沙箱（零第三方依�
 from __future__ import annotations
 
 import difflib
+import hashlib
 import fnmatch
 import os
 from pathlib import Path
@@ -249,6 +250,7 @@ class UndoManager:
         rel_path: str,
         existed: bool,
         prev_bytes: Optional[bytes],
+        written: bytes,
     ) -> None:
         with self._lock:
             self._entries[call_id] = {
@@ -257,6 +259,7 @@ class UndoManager:
                 "rel_path": rel_path,
                 "existed": bool(existed),
                 "prev_bytes": prev_bytes,
+                "written_digest": hashlib.sha256(written).digest(),
                 "undone": False,
             }
             if call_id in self._order:
@@ -307,6 +310,10 @@ class UndoManager:
                         "call_id": call_id,
                         "error": "The file path has changed." if en else "文件路径已变化，无法撤销。",
                     }
+                if not target.is_file() or hashlib.sha256(target.read_bytes()).digest() != item["written_digest"]:
+                    return {"ok": False, "call_id": call_id,
+                            "error": "File changed since this edit. Undo cancelled." if en
+                            else "文件已被修改或删除，为保护后续编辑已取消撤销。"}
                 if item["existed"]:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     fd, tmp_name = tempfile.mkstemp(
@@ -769,6 +776,7 @@ class WorkspaceSandbox:
             rel_path=rel,
             existed=existed,
             prev_bytes=prev_bytes,
+            written=new_bytes,
         )
         added = int(prepared.get("added", 0))
         removed = int(prepared.get("removed", 0))

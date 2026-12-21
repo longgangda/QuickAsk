@@ -2,6 +2,7 @@
 """PyInstaller cross-platform spec for QuickAsk (Windows / macOS / Linux, PyQt6)."""
 
 import importlib.util
+import runpy
 from pathlib import Path
 import sys
 from PyInstaller.utils.hooks import collect_submodules, copy_metadata
@@ -124,7 +125,7 @@ if IS_MAC:
         info_plist={
             "CFBundleName": "QuickAsk",
             "CFBundleDisplayName": "QuickAsk",
-            "CFBundleShortVersionString": "1.2.0",
+            "CFBundleShortVersionString": runpy.run_path(str(ROOT / "updater.py"))["APP_VERSION"],
             "NSHighResolutionCapable": True,
             "LSUIElement": True,
             "NSScreenCaptureUsageDescription": "QuickAsk needs Screen Recording permission to capture screen regions and pin screenshots.",

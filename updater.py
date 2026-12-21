@@ -24,7 +24,7 @@ import urllib.request
 import zipfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 GITHUB_REPO = "longgangda/QuickAsk"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -428,7 +428,7 @@ def build_windows_updater_script(
     pid = max(0, int(current_pid))
 
     return "\r\n".join([
-        "$ErrorActionPreference = 'SilentlyContinue'",
+        "$ErrorActionPreference = 'Stop'",
         f"$TargetPid = {pid}",
         f"$StagingDir = {q_stage}",
         f"$InstallDir = {q_dest}",
@@ -436,18 +436,27 @@ def build_windows_updater_script(
         f"$CleanupDir = {q_clean}",
         "$ScriptPath = $MyInvocation.MyCommand.Path",
         "",
-        "for ($i = 0; $i -lt 40; $i++) {",
+        "try {",
+        "for ($i = 0; $i -lt 120; $i++) {",
         "  if ($TargetPid -le 0) { break }",
         "  $proc = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue",
         "  if (-not $proc) { break }",
         "  Start-Sleep -Milliseconds 300",
         "}",
+        "if ($TargetPid -gt 0 -and (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { throw 'QuickAsk is still running' }",
         "Start-Sleep -Milliseconds 350",
         "",
         "& robocopy $StagingDir $InstallDir /E /R:6 /W:1 /NFL /NDL /NJH /NJS /NP /XF config.json memory.md update_state.json history.db history.db-wal history.db-shm /XD backups | Out-Null",
         "$rc = $LASTEXITCODE",
-        "if (Test-Path $ExePath) {",
-        "  Start-Process -FilePath $ExePath -WorkingDirectory $InstallDir",
+        "if ($null -eq $rc -or $rc -lt 0 -or $rc -ge 8) { throw ('Robocopy failed: ' + $rc) }",
+        "if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { throw 'QuickAsk executable missing' }",
+        "Start-Process -FilePath $ExePath -WorkingDirectory $InstallDir",
+        "} catch {",
+        "  $log = Join-Path $CleanupDir 'update-error.log'",
+        "  $_ | Out-File -LiteralPath $log -Encoding utf8 -ErrorAction SilentlyContinue",
+        "  Add-Type -AssemblyName System.Windows.Forms",
+        "  [System.Windows.Forms.MessageBox]::Show(('QuickAsk update failed. See ' + $log), 'QuickAsk') | Out-Null",
+        "  exit 1",
         "}",
         "Start-Sleep -Milliseconds 500",
         "if (Test-Path $CleanupDir) { Remove-Item -LiteralPath $CleanupDir -Recurse -Force -ErrorAction SilentlyContinue }",

@@ -335,6 +335,43 @@ class Controls(QWidget):
         self.pin.command("close")
 
 
+class _EpisodePlayback:
+    """Check actual progress while the new episode settles."""
+
+    def __init__(self, paused):
+        self.paused = paused
+        self.started = None
+        self.last_position = None
+        self.last_progress = None
+        self.retry_at = 0.0
+        self.attempts = 0
+
+    def check(self, page, paused, position, now):
+        if self.started is None:
+            self.started = now
+        if self.paused:
+            if not paused:
+                page.evaluate("document.querySelector('video:popover-open')?.pause()")
+            return "done" if now - self.started >= 12 else "watch"
+        if not paused and self.last_position is not None and position > self.last_position:
+            self.last_progress = now
+        self.last_position = position
+        # Allow a delayed first poll to recover instead of spending all retries during buffering.
+        elapsed = now - self.started
+        if elapsed >= 15 and not paused and self.last_progress is not None and now - self.last_progress < 3:
+            return "done"
+        if elapsed >= 30 or (elapsed >= 15 and self.attempts >= 3 and now >= self.retry_at):
+            return "failed"
+        if paused and self.attempts < 3 and now >= self.retry_at:
+            self.attempts += 1
+            self.retry_at = now + (2, 5, 3)[self.attempts - 1]
+            page.evaluate("""() => {
+                const video = document.querySelector('video:popover-open');
+                if (video?.paused) video.play().catch(() => {});
+            }""")
+        return "watch"
+
+
 class Player(QThread):
     notice = pyqtSignal(str, str)
     ready = pyqtSignal(object, object)
@@ -390,6 +427,7 @@ class Player(QThread):
         deadline = time.monotonic() + 45
         last_state = None
         next_check = 0.0
+        transition = None
         attached = False
         ready = False
         while not self.isInterruptionRequested() and not page.is_closed() and user.IsWindow(hwnd):
@@ -425,14 +463,20 @@ class Player(QThread):
                     if not attached:
                         self.ready.emit(hwnd.value, (edge, top, edge))
                         attached = True
-                    else:
-                        page.evaluate("""() => {
-                            const v = document.querySelector('video:popover-open');
-                            if (v?.paused) v.play().catch(() => {});
-                        }""")
+                    next_check = 0.0
                 continue
             if time.monotonic() >= next_check:
-                paused = page.evaluate("document.querySelector('video:popover-open')?.paused ?? true")
+                paused, position = page.evaluate("""() => {
+                    const v = document.querySelector('video:popover-open');
+                    return [v?.paused ?? true, v?.currentTime ?? 0];
+                }""")
+                if transition:
+                    status = transition.check(page, paused, position, time.monotonic())
+                    if status == "failed":
+                        self.notice.emit("下一集未能持续播放，请检查网络或点击播放。",
+                                         "Playback stalled. Check the connection or press play.")
+                    if status != "watch":
+                        transition = None
                 if paused != last_state:
                     self.paused.emit(paused)
                     last_state = paused
@@ -447,11 +491,15 @@ class Player(QThread):
                 if not target:
                     self.notice.emit("已经是最后一集，或没有找到下一集。", "No next episode available.")
                     continue
+                paused = page.evaluate("document.querySelector('video:popover-open')?.paused ?? true")
+                transition = _EpisodePlayback(paused)
                 page.goto(target, wait_until="commit", timeout=15000)
                 ready = False
                 deadline = time.monotonic() + 45
                 last_state = None
                 continue
+            if command[0] == "toggle":
+                transition = None  # Never override an explicit user pause or resume.
             if not page.evaluate(CONTROL, command):
                 self.notice.emit("视频暂时无法播放", "Playback unavailable")
 
@@ -603,5 +651,9 @@ class VideoPin(QObject):
     def stop(self):
         if self.player:
             self.player.requestInterruption()
-            self.player.wait(3000)
+            if self.player.isRunning():
+                self.unbind()
+                if self.controls:
+                    self.controls.hide()
+                return  # finished -> release owns final cleanup
         self.release()

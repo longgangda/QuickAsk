@@ -68,3 +68,48 @@ class TestUsageLayout(unittest.TestCase):
         finally:
             popup.close()
             application.processEvents()
+
+    @patch.object(QuickAskPopup, "check_network_async")
+    def test_plan_dialog_centered_and_dismissible(self, check_network):
+        application = QApplication.instance() or QApplication(["test"])
+        popup = QuickAskPopup(app.build_default_config("zh"))
+        actions = []
+        popup.chatgpt_plan_requested.connect(actions.append)
+
+        def evaluate(script):
+            result = []
+            loop = QEventLoop()
+            popup.web.page().runJavaScript(script, lambda v: (result.append(v), loop.quit()))
+            QTimer.singleShot(1500, loop.quit)
+            loop.exec()
+            return result[0]
+
+        try:
+            popup.show()
+            for _ in range(60):
+                QTest.qWait(100)
+                if popup._web_ready:
+                    break
+            self.assertTrue(popup._web_ready)
+            evaluate("QuickAskUI.onChatGPTPlan({connected:true, first:true})")
+            for width, height in [(720, 460), (340, 210)]:
+                popup.resize(width, height)
+                QTest.qWait(200)
+                self.assertTrue(evaluate("""
+                    (() => {
+                        const el = document.getElementById('planWelcome');
+                        const r = el.getBoundingClientRect();
+                        const b = document.getElementById('planGotIt').getBoundingClientRect();
+                        return el.open && r.left > 0 && r.top > 0 &&
+                            Math.abs(r.left + r.right - innerWidth) < 2 &&
+                            Math.abs(r.top + r.bottom - innerHeight) < 2 &&
+                            el.scrollWidth <= el.clientWidth && b.bottom < r.bottom;
+                    })()
+                """), (width, height))
+            evaluate("document.getElementById('planGotIt').click()")
+            QTest.qWait(150)
+            self.assertFalse(evaluate("document.getElementById('planWelcome').open"))
+            self.assertEqual(actions.count("welcome"), 1)
+        finally:
+            popup.close()
+            application.processEvents()

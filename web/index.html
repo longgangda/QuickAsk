@@ -494,7 +494,7 @@
                 <div class="settings-row-meta">
                   <div class="update-title-row">
                     <span class="settings-row-title" data-i18n="update_title">版本与自动更新</span>
-                    <span class="update-ver-pill" id="valAppVersion">v1.2.0</span>
+                    <span class="update-ver-pill" id="valAppVersion">—</span>
                   </div>
                   <span class="settings-row-sub" id="valUpdateStatus" data-i18n="update_idle_sub">启动时自动检查 GitHub 新版本（每 6 小时一次）</span>
                 </div>
@@ -669,6 +669,20 @@
                 </button>
               </div>
             </div>
+
+            <div class="settings-row-card" style="flex-wrap:wrap;gap:8px">
+              <div class="settings-row-meta" style="overflow-wrap:anywhere">
+                <span class="settings-row-title" id="planTitle">ChatGPT 订阅</span>
+                <span class="settings-row-sub" id="planStatus" role="status"></span>
+                <span class="settings-row-sub" id="planError" role="alert"></span>
+              </div>
+              <div id="planActions" style="display:flex;flex-wrap:wrap;gap:6px;margin-left:0"></div>
+            </div>
+            <dialog id="planWelcome" aria-labelledby="planWelcomeTitle" aria-describedby="planWelcomeText">
+              <h2 id="planWelcomeTitle">已连接 ChatGPT</h2>
+              <p id="planWelcomeText"></p>
+              <form method="dialog"><button type="submit" class="settings-ghost-btn" id="planGotIt">知道了</button></form>
+            </dialog>
 
             <div class="settings-field configured-models-card">
               <div class="settings-label-row">

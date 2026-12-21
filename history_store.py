@@ -32,6 +32,37 @@ def _derive_session_title(messages: List[Dict[str, Any]], explicit_title: str = 
     return "未命名对话"
 
 
+def _completed_cards(raw: Any) -> List[Dict[str, Any]]:
+    """Keep completed choices without live tool handles or editable drafts."""
+    cards = []
+    for card in raw[:32] if isinstance(raw, list) else []:
+        if not isinstance(card, dict) or card.get("status") not in ("submitted", "skipped"):
+            continue
+        questions, results = card.get("questions"), card.get("answers")
+        if not isinstance(questions, list):
+            continue
+        qs, answers = [], []
+        for i, question in enumerate(questions[:6]):
+            if not isinstance(question, dict) or not isinstance(question.get("question"), str):
+                continue
+            text = question["question"][:300]
+            options = question.get("options")
+            qs.append({"question": text, "is_multi_select": bool(question.get("is_multi_select")),
+                       "options": [s[:220] for s in options[:8] if isinstance(s, str)] if isinstance(options, list) else []})
+            if card["status"] == "submitted":
+                answer = results[i] if isinstance(results, list) and i < len(results) else {}
+                answer = answer if isinstance(answer, dict) else {}
+                selected = answer.get("selected")
+                answers.append({"question": text, "custom": str(answer.get("custom") or "")[:4096],
+                                "selected": [s[:220] for s in selected[:8] if isinstance(s, str)]
+                                if isinstance(selected, list) else []})
+        if qs:
+            cards.append({"id": str(card.get("id") or "")[:256], "status": card["status"],
+                          "mode": "cli" if card.get("mode") == "cli" else "tool",
+                          "questions": qs, "answers": answers})
+    return cards
+
+
 def _sanitize_messages(messages: Any) -> List[Dict[str, Any]]:
     if not isinstance(messages, list):
         return []
@@ -56,6 +87,10 @@ def _sanitize_messages(messages: Any) -> List[Dict[str, Any]]:
             entry["thoughtSec"] = str(item["thoughtSec"])
         if role == "assistant" and isinstance(item.get("answerInfo"), dict):
             entry["answerInfo"] = item["answerInfo"]
+        if role == "assistant" and item.get("choiceCards"):
+            cards = _completed_cards(item["choiceCards"])
+            if cards:
+                entry["choiceCards"] = cards
         cleaned.append(entry)
     return cleaned
 
@@ -412,10 +447,10 @@ class HistoryStore:
         except sqlite3.Error:
             return False
 
-    def clear_all(self) -> int:
+    def clear_all(self) -> Optional[int]:
         try:
             with self._connect() as conn:
                 cur = conn.execute("DELETE FROM sessions")
                 return int(cur.rowcount or 0)
         except sqlite3.Error:
-            return 0
+            return None

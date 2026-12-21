@@ -62,6 +62,12 @@ On first launch, QuickAsk automatically creates `config.json`. Click the **Setti
 - Use **Quick Add Provider** to connect OpenAI / Gemini / DeepSeek / OpenRouter / Ollama in seconds, or
 - Click **Scan Now** to auto-detect local Ollama / LM Studio models or existing `OPENAI_API_KEY` / `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` environment variables.
 
+## ChatGPT plans and Codex
+
+Choose **Continue with ChatGPT** in model settings to authorize QuickAsk in your browser. Eligible accounts can use their ChatGPT plan for text and image requests. Credentials are encrypted locally using Windows DPAPI or a key protected by the system keyring on macOS and Linux. Refresh models, manage usage or sign out in the same settings pane.
+
+The separate Codex option uses your local Codex CLI signed in with ChatGPT. QuickAsk warms up the process, reuses conversations and releases the process after 30 idle minutes. The model menu shows available reasoning levels. The 5-hour and weekly percentages come from local Codex. Check [ChatGPT settings](https://chatgpt.com/settings/usage) for direct plan usage.
+
 ## Supported Providers
 
 | Provider | Type | Recommended Key Config | Vision (Screenshots) |
@@ -105,6 +111,8 @@ For instant, typewriter-fast replies (typically **0.2–0.9s** to first token), 
 In Agent mode, select **Change** to reopen one of the five most recently authorized folders or choose another folder. Finish or stop the active Agent request before switching. To undo an earlier file edit, switch back to the workspace where it was made.
 
 ## Default Shortcuts
+
+You can assign F1 through F12 individually when available. In Windows capture mode, click to select a window, drag for a custom region, or press Space to select the current display.
 
 | Shortcut | Action |
 | :--- | :--- |

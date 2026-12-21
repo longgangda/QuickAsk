@@ -438,11 +438,14 @@ def cleanup_old_screenshots(screenshot_dir: Path, retention_days: int = 7) -> in
 
     cutoff = time.time() - days * 86400
     removed = 0
+    generated = re.compile(r"(?:(?:quickask|paste)_[0-9]{8}_[0-9]{6}_[0-9]{3}\.png|live_screen_[0-9]{8}_[0-9]{6}_[0-9]{3}\.jpg)")
     patterns = ("quickask_*.png", "paste_*.png", "live_screen_*.jpg")
     for pat in patterns:
         try:
             for fp in root.glob(pat):
                 try:
+                    if not generated.fullmatch(fp.name) or fp.is_symlink():
+                        continue
                     if fp.is_file() and fp.stat().st_mtime < cutoff:
                         fp.unlink()
                         removed += 1

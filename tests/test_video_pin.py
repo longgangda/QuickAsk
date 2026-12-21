@@ -39,8 +39,8 @@ class VideoPinTests(unittest.TestCase):
         for spec in ("A", "F13"):
             with self.assertRaises(ValueError):
                 normalize_hotkey_spec(spec, video=True)
-        with self.assertRaises(ValueError):
-            normalize_hotkey_spec("F9")
+        for i in range(1, 13):
+            self.assertEqual(normalize_hotkey_spec(f"f{i}"), f"F{i}")
         pin = VideoPin(Mock(), parse_hotkey, {"video_seconds": 13, "video_back": "Ctrl+F9"}, Mock())
         pin.player = Mock()
         with patch("video_pin.ctypes.windll", create=True):

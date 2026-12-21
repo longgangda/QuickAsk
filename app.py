@@ -14,6 +14,8 @@ if os.name == "nt":
 from pathlib import Path
 import sqlite3
 import sys
+import time
+import threading
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from PyQt6.QtCore import QAbstractNativeEventFilter, QObject, QPoint, QRectF, Qt, QTimer, pyqtSignal
@@ -265,24 +267,28 @@ def load_or_recover_config(
         backup_path = target.with_name(f"{target.name}.broken")
         try:
             if backup_path.exists():
-                backup_path.unlink()
-            os.replace(str(target), str(backup_path))
-        except OSError:
-            pass
-        cfg = build_default_config(lang=sys_lang)
-        try:
+                backup_path = target.with_name(f"{target.name}.broken.{time.time_ns()}")
+            with target.open("rb") as source, backup_path.open("xb") as backup:
+                backup.write(source.read())
+                backup.flush()
+                os.fsync(backup.fileno())
+            cfg = build_default_config(lang=sys_lang)
             save_config_atomic(target, cfg)
-        except OSError:
-            pass
+        except OSError as exc:
+            msg = (f"Backup or reset failed. Original configuration retained. {exc}" if sys_lang == "en"
+                   else f"备份或重置失败，原配置已保留。{exc}")
+            if interactive:
+                QMessageBox.critical(None, t("cfg_broken_title", sys_lang), msg)
+            return None, msg
         return cfg, t("cfg_broken_recovered", sys_lang, backup=backup_path.name)
 
 
 def normalize_hotkey_spec(spec: str, *, video=False) -> str:
-    """校验并标准化热键字符串（如 'shift+alt+a' -> 'Alt+Shift+A'），要求至少包含一个修饰键与一个主键。"""
+    """校验并标准化热键字符串（如 'shift+alt+a' -> 'Alt+Shift+A'），F1–F12 可单独使用。"""
     mods, vk = parse_hotkey(spec)
     mod_only = mods & ~MOD_NOREPEAT
-    if mod_only == 0 and not (video and 0x70 <= vk <= 0x7B):
-        raise ValueError("快捷键必须包含至少一个修饰键（Ctrl / Alt / Shift / Win）")
+    if mod_only == 0 and not (0x70 <= vk <= 0x7B):
+        raise ValueError("字母和数字快捷键必须包含至少一个修饰键（Ctrl / Alt / Shift / Win）")
     parts: list[str] = []
     if mod_only & MOD_CONTROL:
         parts.append("Ctrl")
@@ -393,8 +399,8 @@ def hotkey_spec_to_pynput(spec: str) -> str:
     """将标准热键字符串（如 'Alt+Shift+Q' / 'Cmd+F1'）转换为 pynput GlobalHotKeys 语法。"""
     mods, vk = parse_hotkey(spec)
     mod_only = mods & ~MOD_NOREPEAT
-    if mod_only == 0:
-        raise ValueError("快捷键必须包含至少一个修饰键")
+    if mod_only == 0 and not (0x70 <= vk <= 0x7B):
+        raise ValueError("字母和数字快捷键必须包含至少一个修饰键")
     parts: list[str] = []
     if mod_only & MOD_CONTROL:
         parts.append("<ctrl>")
@@ -482,6 +488,8 @@ class Win32HotkeyFilter(QAbstractNativeEventFilter):
 
 
 class QuickAskApp:
+    _exiting = False
+
     def __init__(
         self,
         cfg: Dict[str, Any],
@@ -548,6 +556,8 @@ class QuickAskApp:
         self.popup.save_settings_requested.connect(self._on_save_settings)
         self.popup.quick_add_provider_requested.connect(self._on_quick_add_provider)
         self.popup.apply_scanned_models_requested.connect(self._on_apply_scanned_models)
+        self._plan_cancel = None
+        self.popup.chatgpt_plan_requested.connect(self._on_chatgpt_plan)
         self.popup.remove_model_requested.connect(self._on_remove_model)
         self.popup.default_model_changed.connect(self._on_default_model_changed)
         self.popup.save_session_requested.connect(self._on_save_session)
@@ -586,13 +596,14 @@ class QuickAskApp:
 
     def _on_update_restart_requested(self) -> None:
         """更新脚本已分离启动：优雅释放系统热键、托盘与单实例锁并退出当前进程。"""
-        self._release_system_resources()
-        self.qt_app.quit()
+        self.quit()
 
     def _warmup_default_session(self) -> None:
-        from providers import warmup_agy_session_async
+        from providers import warmup_agy_session_async, warmup_codex_async
 
-        warmup_agy_session_async(self.cfg)
+        if not self._exiting:
+            warmup_agy_session_async(self.cfg)
+            warmup_codex_async(self.cfg)
 
     def _setup_tray(self) -> None:
         from tray_menu import FluentTrayMenu
@@ -1103,6 +1114,8 @@ class QuickAskApp:
         from i18n import t
         from providers import ModelStreamWorker, extract_context_settings, extract_payload_image_paths
 
+        if self._exiting:
+            return
         self._stop_worker()
         send_payload = dict(payload)
         send_payload.pop("memory_text", None)
@@ -1146,6 +1159,8 @@ class QuickAskApp:
         worker.start()
 
     def _on_compact_requested(self, payload: Dict[str, Any]) -> None:
+        if self._exiting:
+            return
         from history_store import normalize_compaction
         from providers import ConversationCompactWorker
 
@@ -1215,10 +1230,7 @@ class QuickAskApp:
                 )
             elif not self._on_save_session({**payload, "compaction": compact}):
                 error = "Could not save the conversation summary." if self._lang == "en" else "保存对话摘要失败。"
-            else:
-                saved_sess = self.history_store.get_session(sid)
-                if saved_sess and isinstance(saved_sess.get("compaction"), dict) and saved_sess["compaction"].get("summary"):
-                    compact = saved_sess["compaction"]
+            # Return the full in-memory offset. Only the persisted copy is rebased to 120 messages.
         self.popup._run_js("onCompactResult", {
             "id": sid,
             "compaction": compact if not error else {},
@@ -1571,6 +1583,8 @@ class QuickAskApp:
             return
         self.cfg.clear()
         self.cfg.update(candidate)
+        from providers import warmup_codex_async
+        warmup_codex_async(self.cfg, selected_only=True)
 
     def _sync_auto_start_registration(self) -> None:
         from platform_utils import sync_auto_start_command_if_enabled
@@ -1604,16 +1618,22 @@ class QuickAskApp:
             self.popup._run_js("onHistoryLoaded", sess)
 
     def _on_delete_session(self, session_id: str) -> None:
+        from codex_session import POOL
         ok = self.history_store.delete_session(session_id)
+        if ok:
+            POOL.forget(session_id)
         if ok and session_id == self._compact_session_id:
             self._stop_worker()
         self.popup._run_js("onHistoryDeleted", {"ok": ok, "id": session_id})
 
     def _on_clear_sessions(self) -> None:
-        if self._compact_session_id:
-            self._stop_worker()
+        from codex_session import POOL
         removed = self.history_store.clear_all()
-        self.popup._run_js("onHistoryCleared", {"ok": True, "count": removed})
+        if removed is not None:
+            POOL.forget()
+        if removed is not None and self._compact_session_id:
+            self._stop_worker()
+        self.popup._run_js("onHistoryCleared", {"ok": removed is not None, "count": removed})
 
     def _on_save_settings(self, data: Dict[str, Any]) -> None:
         from providers import (
@@ -1882,6 +1902,78 @@ class QuickAskApp:
             "message": t("provider_added", self._lang, label=msg_or_label),
         })
 
+    def _on_chatgpt_plan(self, action: str) -> None:
+        import threading
+        import webbrowser
+        import chatgpt_plan
+
+        if action == "usage":
+            webbrowser.open(chatgpt_plan.USAGE)
+            return
+        if action == "cancel":
+            if self._plan_cancel:
+                self._plan_cancel.set()
+            return
+        if action == "codex_efforts":
+            from codex_session import POOL
+            from providers import _codex_environment, _hidden_subprocess_kwargs
+            import shutil
+
+            options = self.cfg.get("providers", {}).get("codex_cli", {})
+            exe = options.get("exe_path") or shutil.which("codex")
+            if exe and not getattr(self, "_reading_efforts", False):
+                self._reading_efforts = True
+
+                def levels():
+                    POOL.scan(exe, _codex_environment(options), _hidden_subprocess_kwargs())
+                    return POOL.efforts
+
+                def done(data):
+                    self._reading_efforts = False
+                    self.popup._run_js("onCodexEfforts", data or {})
+
+                self.popup._run_async(levels, done)
+            return
+        if self._plan_cancel or action not in ("status", "login", "new", "refresh", "logout", "welcome"):
+            return
+        cancel = self._plan_cancel = threading.Event()
+
+        def finish(result):
+            self._plan_cancel = None
+            if not isinstance(result, dict):
+                result = {"error": "ChatGPT connection failed"}
+            rows = result.pop("catalog", None)
+            if rows is not None:
+                try:
+                    self._sync_plan_models(rows)
+                except (ValueError, OSError):
+                    result["error"] = "无法保存模型 / Failed to save models"
+            self.popup._run_js("onChatGPTPlan", result)
+
+        self.popup._run_async(lambda: chatgpt_plan.action(action, cancel), finish)
+
+    def _sync_plan_models(self, rows):
+        from providers import resolve_available_models
+
+        candidate = json.loads(json.dumps(self.cfg))
+        previous = candidate.get("models") or [
+            dict(m, provider="agy") for m in candidate.get("agy", {}).get("models", [])]
+        candidate["models"] = [m for m in previous if m.get("provider") != "chatgpt_plan"] + rows
+        providers = candidate.setdefault("providers", {})
+        if rows:
+            providers["chatgpt_plan"] = {"type": "chatgpt_plan", "label": "ChatGPT"}
+        else:
+            providers.pop("chatgpt_plan", None)
+        models = resolve_available_models(candidate)
+        current = candidate.get("default_model", "")
+        if current.startswith("chatgpt:") and not any(m["id"] == current for m in models):
+            candidate["default_model"] = ""
+        save_config_atomic(self.config_path, candidate)
+        self.cfg.clear()
+        self.cfg.update(candidate)
+        self.popup._run_js("onScannedModelsApplied", {
+            "ok": True, "models": models, "default_model": candidate.get("default_model", "")})
+
     def _on_apply_scanned_models(self, data: Dict[str, Any]) -> None:
         """一键适配扫描到的模型（支持全部一键导入或单击即用），原子保存并立即同步前端。"""
         from i18n import t
@@ -1918,6 +2010,8 @@ class QuickAskApp:
         self.cfg.clear()
         self.cfg.update(candidate)
         models = resolve_available_models(self.cfg)
+        from providers import warmup_codex_async
+        warmup_codex_async(self.cfg, selected_only=True)
         active_label = next((m["label"] for m in models if m["id"] == active_default), active_default)
         if added_count > 0:
             if mode == "single" or (added_count == 1 and switch_to_id):
@@ -1983,21 +2077,46 @@ class QuickAskApp:
             "message": msg,
         })
 
-    def _release_system_resources(self) -> None:
-        self._stop_worker(wait_ms=800)
-        try:
-            from providers import shutdown_agy_session
+    def _begin_shutdown(self, restart=None):
+        if self._exiting:
+            return
+        self._exiting = True
+        if getattr(self, "_plan_cancel", None):
+            self._plan_cancel.set()
+        self._stop_worker()
+        for worker in list(self._retiring_workers):
+            worker.cancel()
+        self._release_system_resources()
 
+        from providers import shutdown_agy_session
+        from codex_session import POOL
+
+        def stop_clients():
+            POOL.shutdown()
             shutdown_agy_session()
-        except Exception:
-            pass
-        for w in list(self._retiring_workers):
-            try:
-                w.cancel()
-                if w.isRunning():
-                    w.wait(400)
-            except Exception:
-                pass
+
+        shutdown = threading.Thread(target=stop_clients, name="QuickAsk-clients-shutdown", daemon=True)
+        shutdown.start()
+
+        def finish():
+            # Keep Qt dispatching finished signals and retain each owner until its workers stop.
+            workers = [*self._retiring_workers, *self.popup._async_workers, self.popup._update_dl_worker]
+            if self._refboard:
+                workers.extend(self._refboard._web_fetch_workers)
+            if self.video_pin:
+                workers.append(self.video_pin.player)
+            if shutdown.is_alive() or any(w is not None and w.isRunning() for w in workers):
+                QTimer.singleShot(50, finish)
+                return
+            if self.video_pin and self.video_pin.player:
+                self.video_pin.release()
+            if restart:
+                restart()
+            self.qt_app.quit()
+
+        QTimer.singleShot(0, finish)
+
+    def _release_system_resources(self) -> None:
         if os.name == "nt":
             if getattr(self, "video_pin", None):
                 self.video_pin.stop()
@@ -2070,17 +2189,18 @@ class QuickAskApp:
 
     def restart_app(self) -> None:
         """先释放全局热键与单实例锁，再拉起独立新进程并退出当前实例。"""
-        import subprocess
-
         cmd = self.build_restart_command()
         self.popup.hide_popup()
-        self._release_system_resources()
+        self._begin_shutdown(lambda: self._launch_restart(cmd))
+
+    @staticmethod
+    def _launch_restart(cmd):
+        import subprocess
 
         flags = 0
         if os.name == "nt":
             flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         subprocess.Popen(cmd, cwd=str(BASE_DIR), creationflags=flags)
-        self.qt_app.quit()
 
     def _on_tray_activated(self, reason) -> None:
         import time
@@ -2126,8 +2246,7 @@ class QuickAskApp:
             self.popup.set_status(t("open_dir_failed", self._lang, err=exc))
 
     def quit(self) -> None:
-        self._release_system_resources()
-        self.qt_app.quit()
+        self._begin_shutdown()
 
 
 def _configure_webengine_chromium_flags() -> None:

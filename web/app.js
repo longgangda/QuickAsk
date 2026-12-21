@@ -76,7 +76,7 @@
     historyTurns: 6,
     maxTokens: 0,
     systemPrompt: '',
-    appVersion: '1.2.0',
+    appVersion: '',
     isFrozen: false,
     personas: [
       {
@@ -453,7 +453,7 @@
       const th = document.createElement('div');
       th.className = 'msg-thinking-inline is-done';
       const en = state.lang === 'en';
-      th.innerHTML = `<svg class="think-done-ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg><span class="think-text">${en ? `Thought for ${escapeHtml(m.thoughtSec)}s` : `已思考 ${escapeHtml(m.thoughtSec)}s`}</span>`;
+      th.innerHTML = `<svg class="think-done-ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg><span class="think-text">${en ? `First response in ${escapeHtml(m.thoughtSec)}s` : `等待首字 ${escapeHtml(m.thoughtSec)}s`}</span>`;
       row.appendChild(th);
     }
     const toolsEl = document.createElement('div');
@@ -1026,6 +1026,19 @@
   let pendingDeleteHistoryTimer = 0;
   let pendingClearHistory = false;
   let pendingClearHistoryTimer = 0;
+  const deletingSessions = new Set();
+  let clearingSession = null;
+
+  function forgetCurrentSession(id) {
+    if (id !== state.sessionId) return;
+    stopCurrentGeneration(false);
+    state.sessionId = generateSessionId();
+    state.compaction = null;
+    state.messages = [];
+    state.userScrolledUp = false;
+    renderChat(true);
+    updateContextGauge();
+  }
 
   function currentSessionPayload() {
     const validMsgs = state.messages.filter((m) => m && (m.role === 'user' || m.role === 'assistant'));
@@ -1059,7 +1072,7 @@
   }
 
   function persistCurrentSession() {
-    if (!bridge || !bridge.saveSession) return;
+    if (!bridge || !bridge.saveSession || deletingSessions.has(state.sessionId) || clearingSession === state.sessionId) return;
     const session = currentSessionPayload();
     if (session) bridge.saveSession(JSON.stringify(session));
   }
@@ -1202,7 +1215,10 @@
         }
         clearTimeout(pendingDeleteHistoryTimer);
         pendingDeleteHistoryId = '';
-        if (bridge && bridge.deleteSession) bridge.deleteSession(sid);
+        if (bridge && bridge.deleteSession && !deletingSessions.has(sid)) {
+          deletingSessions.add(sid);
+          bridge.deleteSession(sid);
+        }
         return;
       }
       const row = e.target.closest('.history-item');
@@ -1233,7 +1249,10 @@
       pendingClearHistory = false;
       elBtnHistoryClear.classList.remove('confirming');
       elBtnHistoryClear.textContent = I18N[state.lang || 'zh'].history_clear;
-      if (bridge && bridge.clearSessions) bridge.clearSessions();
+      if (bridge && bridge.clearSessions && clearingSession === null) {
+        clearingSession = state.sessionId;
+        bridge.clearSessions();
+      }
     });
   }
 
@@ -1276,7 +1295,7 @@
       ? extractChoiceBlocks(m.text, isStreaming)
       : { cleanText: m.text || '', blocks: [], hasOpenChoice: false };
     m._hasOpenChoice = !!extracted.hasOpenChoice;
-    if (extracted.blocks.length) {
+    if (!m.restored && extracted.blocks.length) {
       syncCliChoiceCards(m, idx, extracted.blocks);
     }
     const hasPendingApproval = Array.isArray(m.toolSteps)
@@ -1350,7 +1369,7 @@
       ? ((I18N[state.lang] && I18N[state.lang].compact_running) || (en ? 'Summarizing the conversation…' : '正在生成对话摘要…'))
       : (state.thinkStep === 0
         ? (en ? 'Preparing context…' : '整理上下文…')
-        : (en ? 'Thinking…' : '思考中…'));
+        : (en ? 'Waiting for reply…' : '等待回复…'));
     const sec = state.thinkStartedAt
       ? Math.max(0.1, (performance.now() - state.thinkStartedAt) / 1000).toFixed(1) + 's'
       : '';
@@ -1944,6 +1963,9 @@
         image_path: sendImagePath,
         image_paths: sendImagePaths,
         files: sendFiles,
+        session_id: state.sessionId,
+        history_text: historyText,
+        reasoning_effort: reasoningChoice.get(state.currentModel) || undefined,
         history: priorHistory,
         compaction_summary: state.compaction && state.historyTurns > 0 ? state.compaction.summary : '',
         source: state.source,
@@ -2343,6 +2365,7 @@
     e.stopPropagation();
     const open = !elModelMenu.classList.contains('open');
     elModelMenu.classList.toggle('open', open);
+    if (open && /^codex[:-]/.test(state.currentModel)) planAction('codex_efforts');
     elBtnModel.dataset.open = open ? 'true' : 'false';
   });
   const elBtnOceanDock = document.getElementById('btnOceanDock');
@@ -2571,6 +2594,31 @@
     }
   });
 
+  const reasoningChoice = new Map();
+  let codexEfforts = {};
+  function renderReasoning() {
+    const model = state.models.find(m => m.id === state.currentModel);
+    const levels = model && (model.efforts || codexEfforts[model.id]);
+    const area = elModelMenu.querySelector('.model-menu-foot');
+    if (!area) return;
+    elModelMenu.querySelector('.reasoning-row')?.remove();
+    if (!Array.isArray(levels) || !levels.length) return;
+    const en = state.lang === 'en';
+    const row = document.createElement('label');
+    row.className = 'model-menu-foot reasoning-row';
+    row.textContent = en ? 'Reasoning' : '推理强度';
+    const select = document.createElement('select');
+    select.add(new Option(en ? 'Default' : '跟随默认', ''));
+    const names = { low: '快速', medium: '均衡', high: '深度', xhigh: '专家', max: '最大', ultra: '超高', persistent: '持续' };
+    for (const level of levels) {
+      select.add(new Option(en || !names[level] ? level : names[level] + ' · ' + level, level));
+    }
+    select.value = reasoningChoice.get(model.id) || '';
+    select.addEventListener('change', () => reasoningChoice.set(model.id, select.value));
+    row.appendChild(select);
+    area.before(row);
+  }
+
   function renderModels() {
     if (!state.models.some(m => m.id === state.currentModel)) state.currentModel = state.models[0]?.id || '';
     syncModeToggleVisuals();
@@ -2637,6 +2685,7 @@
       if (lbl) lbl.textContent = cur.label;
       elBtnModel.dataset.tip = `${cur.label}${cur.provider_label ? ' · ' + cur.provider_label : ''}`;
     }
+    renderReasoning();
     if (typeof renderConfiguredModels === 'function') renderConfiguredModels();
     updateContextGauge();
   }
@@ -3286,6 +3335,67 @@
   let deleteConfirmTimer = null;
   let pendingDeleteModelId = '';
 
+  const planActions = document.getElementById('planActions');
+  let plan = { connected: false, busy: '' };
+  function planAction(action) {
+    if (!bridge || !bridge.chatGPTPlan) return;
+    if (['login', 'new', 'logout', 'refresh'].includes(action)) {
+      plan.busy = action === 'new' ? 'login' : action;
+      plan.error = '';
+      renderPlan();
+    }
+    bridge.chatGPTPlan(action);
+  }
+  function renderPlan() {
+    if (!planActions) return;
+    const en = state.lang === 'en';
+    const label = (zh, english) => en ? english : zh;
+    document.getElementById('planTitle').textContent = label('ChatGPT 订阅', 'ChatGPT plan');
+    const sub = document.getElementById('planStatus');
+    sub.textContent = plan.busy === 'login'
+      ? label('请在浏览器中完成授权…', 'Finish signing in in your browser…')
+      : plan.busy ? label('正在更新…', 'Updating…')
+      : plan.connected ? [plan.email, label('已连接 · 使用 ChatGPT 订阅额度', 'Connected · Uses your ChatGPT plan')].filter(Boolean).join(' · ')
+      : label('使用 ChatGPT 订阅额度，无需 API Key。', 'Use your ChatGPT plan without an API key.');
+    document.getElementById('planError').textContent = plan.error || '';
+    planActions.textContent = '';
+    function add(action, title) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'settings-ghost-btn';
+      button.textContent = title;
+      button.addEventListener('click', () => planAction(action));
+      planActions.appendChild(button);
+    }
+    if (plan.busy === 'login') add('cancel', label('取消', 'Cancel'));
+    else if (!plan.busy && !plan.connected) {
+      add('login', 'Continue with ChatGPT');
+      if (plan.returning) add('new', label('其他账号', 'Other account'));
+    }
+    else if (!plan.busy) {
+      add('usage', label('管理用量', 'Manage usage'));
+      add('refresh', label('刷新模型', 'Refresh models'));
+      add('logout', label('退出登录', 'Sign out'));
+    }
+  }
+
+  function updatePlan(info) {
+    plan = { ...info, busy: '' };
+    renderPlan();
+    const dialog = document.getElementById('planWelcome');
+    if (plan.first && !dialog.open && typeof dialog.showModal === 'function') {
+      const en = state.lang === 'en';
+      document.getElementById('planWelcomeTitle').textContent = en ? 'ChatGPT connected' : '已连接 ChatGPT';
+      document.getElementById('planWelcomeText').textContent = en
+        ? 'ChatGPT models use your plan allowance. Manage usage in ChatGPT settings.'
+        : '选择 ChatGPT 模型时，会使用你的订阅额度。你可以在 ChatGPT 设置中管理用量。';
+      document.body.appendChild(dialog);
+      document.getElementById('planGotIt').textContent = en ? 'Got it' : '知道了';
+      dialog.onclose = () => planAction('welcome');
+      dialog.showModal();
+    }
+  }
+
   function renderConfiguredModels() {
     if (!elConfiguredModelsList) return;
     const en = state.lang === 'en';
@@ -3536,7 +3646,7 @@
     if (btn) {
       btn.classList.add('recording');
       btn.classList.remove('has-error');
-      btn.textContent = state.lang === 'en' ? 'Press keys…' : '请按组合键…';
+      btn.textContent = state.lang === 'en' ? 'Press keys…' : '请按快捷键…';
     }
   }
 
@@ -3574,11 +3684,11 @@
     if (/^[a-zA-Z0-9]$/.test(k)) mainKey = k.toUpperCase();
     else if (/^F([1-9]|1[0-2])$/i.test(k)) mainKey = k.toUpperCase();
     else {
-      showToast(state.lang === 'en' ? 'Use A-Z, 0-9, or F1-F12 with Ctrl/Alt/Shift' : '请配合 Ctrl/Alt/Shift 按下字母、数字或 F1-F12');
+      showToast(state.lang === 'en' ? 'Press F1–F12 or combine a letter or number with a modifier' : '可单按 F1–F12，字母或数字需搭配修饰键');
       return;
     }
-    if (!mods.length && !(role in videoKeys && /^F\d+$/.test(mainKey))) {
-      showToast(state.lang === 'en' ? 'Include at least one modifier key' : '快捷键必须包含至少一个修饰键（Ctrl/Alt/Shift）');
+    if (!mods.length && !(/^F\d+$/.test(mainKey))) {
+      showToast(state.lang === 'en' ? 'Use a modifier for letters and numbers, or press F1–F12' : '可单按 F1–F12，字母或数字需搭配修饰键');
       return;
     }
     const spec = [...mods, mainKey].join('+');
@@ -3706,6 +3816,7 @@
   function applyLang(lang) {
     const code = lang === 'en' ? 'en' : 'zh';
     state.lang = code;
+    renderPlan();
     elLangSeg.dataset.lang = code;
     const dict = I18N[code];
     document.querySelectorAll('[data-i18n]').forEach((el) => {
@@ -3943,8 +4054,8 @@
 
   function renderUpdateCard() {
     const en = state.lang === 'en';
-    const ver = state.appVersion || '1.2.0';
-    if (elValAppVersion) elValAppVersion.textContent = `v${ver}`;
+    const ver = state.appVersion;
+    if (elValAppVersion) elValAppVersion.textContent = ver ? 'v' + ver : '—';
     const info = state.updateInfo;
     const hasUpdate = Boolean(info && info.ok && info.has_update);
 
@@ -4126,7 +4237,10 @@
     document.getElementById('paneModels').classList.toggle('active', valid === 'models');
     if (elSettingsScroll) elSettingsScroll.scrollTop = 0;
     if (valid === 'appearance') requestAnimationFrame(syncAllChoicePills);
-    if (valid === 'models') renderConfiguredModels();
+    if (valid === 'models') {
+      renderConfiguredModels();
+      if (!plan.busy) planAction('status');
+    }
     requestAnimationFrame(syncSettingsNavPill);
   }
 
@@ -4772,6 +4886,7 @@
     onResponseInfo(info) {
       const last = state.messages[state.messages.length - 1];
       if (last && last.role === 'assistant' && !last.isError) last.answerInfo = info;
+      if (/^(chatgpt:|codex[:-])/.test(state.currentModel)) usagePanel.refresh(true);
     },
     canHidePopup() {
       return !(state.busy || state.compacting || composing || elInput.value.length || state.selectedText
@@ -4792,6 +4907,7 @@
         state.personas = cfg.personas;
       }
       state.models = cfg.models || [];
+      if (state.models.some(m => m.provider === 'chatgpt_plan')) planAction('status');
       state.currentModel = cfg.default_model || (state.models[0] && state.models[0].id) || '';
       state.keyringAvailable = !!cfg.keyring_available;
       state.keyringWarnings = Array.isArray(cfg.keyring_warnings) ? cfg.keyring_warnings : [];
@@ -5013,6 +5129,10 @@
         isError: !!m.isError,
         thoughtSec: m.thoughtSec || '',
         answerInfo: m.answerInfo,
+        restored: true,
+        choiceCards: Array.isArray(m.choiceCards)
+          ? m.choiceCards.filter(c => c && (c.status === 'submitted' || c.status === 'skipped'))
+          : [],
       }));
       state.selectedText = '';
       state.attachedImages = [];
@@ -5027,17 +5147,30 @@
       elInput.focus();
     },
     onHistoryDeleted(res) {
-      if (!res || !res.ok) return;
-      if (state.compacting && res.id === state.sessionId) stopCurrentGeneration(false);
+      if (!res) return;
+      deletingSessions.delete(res.id);
+      if (!res.ok) {
+        showToast(state.lang === 'en' ? 'Could not delete conversation' : '删除对话失败');
+        return;
+      }
+      forgetCurrentSession(res.id);
       state.historyItems = state.historyItems.filter((it) => it.id !== res.id);
       renderHistoryList(state.historyItems);
     },
-    onHistoryCleared() {
-      if (state.compacting) stopCurrentGeneration(false);
+    onHistoryCleared(res) {
+      const id = clearingSession;
+      clearingSession = null;
+      if (!res || !res.ok) {
+        showToast(state.lang === 'en' ? 'Could not clear history' : '清空历史失败，请重试');
+        return;
+      }
+      forgetCurrentSession(id);
       state.historyItems = [];
       renderHistoryList([]);
       showToast(state.lang === 'en' ? 'History cleared' : '已清空历史对话');
     },
+    onChatGPTPlan: updatePlan,
+    onCodexEfforts(data) { codexEfforts = data; renderReasoning(); },
     onScannedModelsApplied(res) {
       if (!res) return;
       if (!res.ok) {

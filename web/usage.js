@@ -10,7 +10,11 @@ window.QuickAskUsage = function (state, getBridge) {
   const threshold = byId('inpLowBalance');
   const current = () => state.models.find(m => m.id === state.currentModel);
   const t = (zh, en) => state.lang === 'en' ? en : zh;
+  const isPlan = () => ['chatgpt_plan', 'codex_cli'].includes(current()?.provider_type);
   let activeId;
+  setInterval(() => {
+    if (!document.hidden && isPlan() && !state.busy && !reload.disabled) refresh();
+  }, 90000);
 
   function setIndicator(label) {
     const compact = current()?.service === 'gemini';
@@ -34,7 +38,9 @@ window.QuickAskUsage = function (state, getBridge) {
   }
   function refresh(force = false) {
     const m = current();
-    button.hidden = !m?.service;
+    button.hidden = !m?.service && !isPlan();
+    button.classList.toggle('plan-quota', isPlan());
+    byId('composerHints').classList.toggle('has-quota', isPlan());
     if (button.hidden || m.id !== activeId) {
       close();
       activeId = m?.id;
@@ -43,7 +49,8 @@ window.QuickAskUsage = function (state, getBridge) {
       button.classList.remove('low');
     }
     if (button.hidden) return;
-    portal.hidden = m.service !== 'gemini';
+    portal.hidden = m.service !== 'gemini' && !isPlan();
+    portal.textContent = isPlan() ? t('管理用量', 'Manage usage') : 'AI Studio';
     const b = getBridge();
     if (!b) return;
     reload.disabled = true;
@@ -60,14 +67,50 @@ window.QuickAskUsage = function (state, getBridge) {
     if (!panel.contains(e.target) && !button.contains(e.target)) close();
   }, true);
   reload.addEventListener('click', () => refresh(true));
-  portal.addEventListener('click', () => getBridge()?.openSource('https://aistudio.google.com/usage'));
+  portal.addEventListener('click', () => {
+    if (isPlan()) getBridge()?.chatGPTPlan('usage');
+    else getBridge()?.openSource('https://aistudio.google.com/usage');
+  });
 
   function update(id, result) {
     if (id !== state.currentModel || id !== activeId) return;
     reload.disabled = false;
     const lines = [];
     let low = false;
-    if (result?.balances?.length) {
+    if (isPlan()) {
+      const windows = result?.windows || {};
+      const labels = [];
+      lines.push(t('Codex 账号 · 剩余额度', 'Codex account · Remaining'));
+      for (const [key, title, brief] of [['five', t('5 小时', '5 hours'), '5h'], ['week', t('每周', 'Weekly'), t('周', '7d')]]) {
+        const w = windows[key];
+        const valid = Number.isFinite(w?.left);
+        const value = valid ? w.left + '%' : '—';
+        labels.push(brief + ' ' + value);
+        low = low || (valid && w.left <= 10);
+        const reset = w?.reset ? new Date(w.reset * 1000).toLocaleString(t('zh-CN', 'en-US'), {
+          month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false
+        }) : '';
+        lines.push(title + '  ' + value + (reset ? '  ·  ' + reset + t(' 重置', ' reset') : ''));
+      }
+      if (result?.updated) lines.push(t('更新于 ', 'Updated ') + result.updated);
+      else lines.push(t('暂时无法读取，请稍后刷新。', 'Unavailable. Try refreshing later.'));
+      if (current()?.provider_type === 'chatgpt_plan') {
+        lines.push(t('直连额度请在 ChatGPT 中查看。', 'From local Codex. Check ChatGPT for direct plan usage.'));
+      }
+      setIndicator(result?.updated ? 'Codex ' + labels.join(' · ') : t('查看额度', 'Usage'));
+      if (result?.updated) {
+        const compact = document.createElement('span');
+        compact.className = 'quota-short';
+        compact.textContent = t('额度', 'Limits');
+        const full = document.createElement('span');
+        full.className = 'quota-long';
+        full.textContent = button.textContent;
+        button.textContent = '';
+        button.append(full, compact);
+      }
+      button.dataset.tip = lines.slice(0, 3).join(' · ');
+      button.setAttribute('aria-label', button.dataset.tip);
+    } else if (result?.balances?.length) {
       const amount = row => (row.currency === 'CNY' ? '¥' : '$') + row.total_balance;
       setIndicator((result.failed ? t('旧 ', 'Old ') : '') + amount(result.balances[0]));
       if (result.failed) lines.push(t('刷新失败，以下为上次余额', 'Refresh failed · last known balance'));
@@ -127,16 +170,28 @@ window.QuickAskUsage = function (state, getBridge) {
   function showAnswer(row, info) {
     if (!row || row.querySelector('.answer-info')) return;
     const sources = Array.isArray(info.sources) ? info.sources : [];
-    const meta = document.createElement(sources.length ? 'details' : 'div');
+    const meta = document.createElement(sources.length || info.timing ? 'details' : 'div');
     meta.className = 'answer-info';
-    const heading = document.createElement(sources.length ? 'summary' : 'span');
+    const heading = document.createElement(sources.length || info.timing ? 'summary' : 'span');
     const parts = [info.model];
     if (Number.isInteger(info.usage?.total)) parts.push(`${info.usage.total.toLocaleString()} tokens`);
     if (sources.length) parts.push(t(`${sources.length} 条来源`, `${sources.length} sources`));
     else if (info.mode === 'no_sources') parts.push(t('未返回来源，内容未经核实', 'No sources returned · unverified'));
     else parts.push(t('未请求搜索', 'Search off'));
     heading.textContent = parts.join(' · ');
-    meta.appendChild(heading);
+    if (info.timing) {
+      const { prepare, headers, stream } = info.timing;
+      parts.push(t('耗时详情', 'Timing'));
+      heading.textContent = parts.join(' · ');
+      const note = document.createElement('div');
+      note.textContent = [
+        t('处理输入', 'Input') + ' ' + prepare + 's',
+        t('认证及等待响应头', 'Auth and response headers') + ' ' + headers + 's',
+        t('响应头至首字', 'Headers to first text') + ' ' + stream + 's'
+      ].join(' · ');
+      meta.appendChild(note);
+    }
+    meta.insertBefore(heading, meta.firstChild);
     sources.forEach((src, i) => {
       let host;
       try {

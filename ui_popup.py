@@ -178,6 +178,8 @@ class _UpdateDownloadWorker(QThread):
                 proxy_url=self._proxy_url,
                 progress_cb=lambda pct, dl, total: self.progress.emit(int(pct), int(dl), int(total)),
             )
+            if self.isInterruptionRequested():
+                return
             launch_windows_self_update(
                 staging_dir=staging_dir,
                 install_dir=self._install_dir,
@@ -607,6 +609,10 @@ class _PopupBridge(QObject):
         if chosen:
             self._popup._run_js("onScreenshotDirPicked", chosen)
 
+    @pyqtSlot(str)
+    def chatGPTPlan(self, action: str) -> None:
+        self._popup.chatgpt_plan_requested.emit(action)
+
     @pyqtSlot()
     def scanModels(self) -> None:
         self._popup.scan_models_async()
@@ -718,6 +724,7 @@ class QuickAskPopup(QWidget):
     save_settings_requested = pyqtSignal(dict)
     quick_add_provider_requested = pyqtSignal(dict)
     apply_scanned_models_requested = pyqtSignal(dict)
+    chatgpt_plan_requested = pyqtSignal(str)
     remove_model_requested = pyqtSignal(str)
     theme_changed = pyqtSignal(str)
     pin_changed = pyqtSignal(bool)
@@ -1293,15 +1300,62 @@ class QuickAskPopup(QWidget):
         worker = _AsyncCallWorker(fn, self)
         self._async_workers.append(worker)
 
-        def _finish(result: Any, w: _AsyncCallWorker = worker) -> None:
+        def _cleanup(w: _AsyncCallWorker = worker) -> None:
             if w in self._async_workers:
                 self._async_workers.remove(w)
             w.deleteLater()
+
+        def _finish(result: Any) -> None:
             if not self._closing:
                 on_done(result)
 
+        worker.finished.connect(_cleanup)
         worker.completed.connect(_finish)
         worker.start()
+
+    def _request_codex_usage(self, model_id, force):
+        import shutil
+        from codex_session import POOL, _auth_stamp
+        from providers import _codex_environment, _hidden_subprocess_kwargs
+
+        options = self.cfg.get("providers", {}).get("codex_cli") or {}
+        exe = options.get("exe_path") or shutil.which("codex")
+        if not exe or not options:
+            self._run_js("onUsage", model_id, None)
+            return
+        self._quota_target = model_id
+        if getattr(self, "_quota_pending", False):
+            return
+        cached = getattr(self, "_quota_cache", None)
+        env = _codex_environment(options)
+        stamp = _auth_stamp(env)
+        if cached and (cached[0] != stamp or getattr(POOL, "auth_changed", None) and POOL.auth_changed.is_set()):
+            self._quota_cache = cached = None
+        if not force and cached and time.monotonic() - cached[1] < 60:
+            self._run_js("onUsage", model_id, cached[2])
+            return
+
+        self._quota_pending = True
+
+        def read():
+            if not force and not POOL.ready.is_set():
+                for _ in range(60):
+                    if self._closing or POOL.closed.is_set() or POOL.ready.wait(.25):
+                        break
+            if self._closing:
+                return None
+            return POOL.quota(exe, env, _hidden_subprocess_kwargs(), force)
+
+        def done(windows):
+            self._quota_pending = False
+            if windows:
+                value = {"windows": windows, "updated": time.strftime("%H:%M:%S")}
+                self._quota_cache = (_auth_stamp(env), time.monotonic(), value)
+            else:
+                value = None
+            self._run_js("onUsage", self._quota_target, value)
+
+        self._run_async(read, done)
 
     def request_usage(self, model_id: str, force: bool) -> None:
         from providers import _resolve_secret, deepseek_balance, direct_service, get_provider_configs
@@ -1314,6 +1368,9 @@ class QuickAskPopup(QWidget):
         provider = model.get("provider", "agy") if model else None
         pcfg = get_provider_configs(self.cfg).get(provider)
         service = direct_service(pcfg, provider) if pcfg else ""
+        if pcfg and pcfg.get("type") in ("codex_cli", "chatgpt_plan"):
+            self._request_codex_usage(model_id, force)
+            return
         if service == "gemini" and self.usage_summary:
             self._run_async(lambda: self.usage_summary(provider), lambda result: self._run_js("onUsage", model_id, result))
             return
@@ -1350,7 +1407,7 @@ class QuickAskPopup(QWidget):
 
         cfg_snap = json.loads(json.dumps(self.cfg))
         self._run_async(
-            lambda: scan_available_models(cfg_snap),
+            lambda: scan_available_models(cfg_snap, refresh_codex=True),
             lambda res: self._run_js("onModelsScanned", res or {"count": 0, "configured_count": 0, "models": []}),
         )
 
@@ -1455,14 +1512,18 @@ class QuickAskPopup(QWidget):
         }))
 
         def _on_finished(res: Dict[str, Any]) -> None:
-            self._update_dl_worker = None
-            worker.deleteLater()
             if self._closing:
                 return
             self._run_js("onUpdateInstallResult", res)
             if res.get("ok") and res.get("restarting"):
                 QTimer.singleShot(450, self.update_restart_requested.emit)
 
+        def _cleanup_download():
+            if self._update_dl_worker is worker:
+                self._update_dl_worker = None
+            worker.deleteLater()
+
+        worker.finished.connect(_cleanup_download)
         worker.finished_result.connect(_on_finished)
         worker.start()
 
@@ -1935,24 +1996,9 @@ class QuickAskPopup(QWidget):
         if hasattr(self, "_resize_overlay") and self._resize_overlay is not None:
             self._resize_overlay.hide()
             self._resize_overlay.close()
-        dl_worker = getattr(self, "_update_dl_worker", None)
-        if dl_worker is not None:
-            try:
-                if dl_worker.isRunning():
-                    dl_worker.requestInterruption()
-                    if not dl_worker.wait(600):
-                        dl_worker.setParent(None)
-            except Exception:
-                pass
-            self._update_dl_worker = None
-        for w in list(self._async_workers):
-            try:
-                if w.isRunning():
-                    w.requestInterruption()
-                    w.wait(600)
-            except Exception:
-                pass
-        self._async_workers.clear()
+        for worker in [self._update_dl_worker, *self._async_workers]:
+            if worker is not None and worker.isRunning():
+                worker.requestInterruption()
         super().closeEvent(event)
 
     def _can_hide(self, *, automatic: bool, initial: bool = False) -> bool:

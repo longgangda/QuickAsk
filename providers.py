@@ -413,7 +413,18 @@ AUTO_ADAPT_SOURCE_TYPES = frozenset({
 })
 
 
-def scan_available_models(cfg: Dict[str, Any]) -> Dict[str, Any]:
+def _codex_environment(pcfg):
+    env = os.environ.copy()
+    proxy = (pcfg.get("proxy") or "").strip()
+    if not proxy and os.name == "nt" and not env.get("HTTPS_PROXY"):
+        enabled, address = _read_windows_system_proxy()
+        if enabled and "=" not in address:
+            proxy = address if "://" in address else "http://" + address
+    _apply_proxy_env(env, proxy)
+    return env
+
+
+def scan_available_models(cfg: Dict[str, Any], *, refresh_codex=False) -> Dict[str, Any]:
     """多源扫描本机可用模型与通道（已配置模型 / 本机 CLI / 环境变量 Key / Ollama / LM Studio）。"""
     configured_list = list(resolve_available_models(cfg))
     found: List[Dict[str, Any]] = []
@@ -462,7 +473,17 @@ def scan_available_models(cfg: Dict[str, Any]) -> Dict[str, Any]:
     if shutil.which("claude"):
         _add("claude-cli", "Claude Code", "Claude CLI", "claude_cli", "")
     if shutil.which("codex"):
-        _add("codex-cli", "Codex CLI", "Codex CLI", "codex_cli", "")
+        from codex_session import list_models
+
+        _add("codex-cli", "ChatGPT · Codex", "Codex CLI", "codex_cli", "")
+        try:
+            options = (cfg.get("providers") or {}).get("codex_cli") or {}
+            for model in list_models(options.get("exe_path") or shutil.which("codex"), _codex_environment(options),
+                                     _hidden_subprocess_kwargs(), force=refresh_codex):
+                _add("codex:" + model, "Codex · " + model, "Codex CLI", "codex_cli", "")
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            # Offline or signed out. Keep the default entry for login diagnostics.
+            pass
 
     # 仅安装了 DeepSeek 桌面端/目录但未设环境变量 Key 时，提示去下方填 Key（一键跳表单）
     home = Path.home()
@@ -2636,6 +2657,26 @@ class AgySessionPool:
 _AGY_POOL = AgySessionPool()
 
 
+def warmup_codex_async(cfg, *, selected_only=False):
+    from codex_session import POOL
+
+    models = [m for m in resolve_available_models(cfg) if m.get("provider_type") == "codex_cli"]
+    if not models:
+        return
+    chosen = next((m for m in models if m["id"] == cfg.get("default_model")), models[0])
+    if selected_only and chosen["id"] != cfg.get("default_model"):
+        return
+    options = get_provider_configs(cfg)[chosen["provider"]]
+    exe = (options.get("exe_path") or shutil.which("codex") or "codex").strip()
+    model = chosen["model"].removeprefix("codex:")
+
+    def prepare():
+        POOL.warm(exe, _codex_environment(options), _hidden_subprocess_kwargs(),
+                  None if model == "codex-cli" else model)
+
+    threading.Thread(target=prepare, name="QuickAsk-Codex-warm", daemon=True).start()
+
+
 def warmup_agy_session_async(cfg: Dict[str, Any]) -> None:
     """在应用启动后后台静默预热 AGY 常驻会话。"""
     _AGY_POOL.warmup_async(cfg)
@@ -2644,6 +2685,41 @@ def warmup_agy_session_async(cfg: Dict[str, Any]) -> None:
 def shutdown_agy_session() -> None:
     """退出应用时清理 AGY 常驻会话。"""
     _AGY_POOL.shutdown()
+
+
+class _StreamEnd:
+    """Accept provider finish metadata or an explicit SSE end marker."""
+
+    def __init__(self):
+        self.complete = False
+        self.malformed = False
+
+    def parse(self, data):
+        try:
+            chunk = json.loads(data)
+        except ValueError:
+            self.malformed = True
+            return {}
+        if not isinstance(chunk, dict):
+            self.malformed = True
+            return {}
+        for name, key in (("choices", "finish_reason"), ("candidates", "finishReason")):
+            items = chunk.get(name)
+            if isinstance(items, list) and items and isinstance(items[0], dict) and items[0].get(key):
+                self.complete = True
+        return chunk
+
+    def error(self, lang):
+        if self.complete and not self.malformed:
+            return ""
+        return ("Incomplete stream. Please retry." if lang == "en" else "响应中断或数据不完整，请重试。")
+
+
+def _close_response(resp):
+    try:
+        resp.close()
+    except (OSError, ValueError):
+        pass
 
 
 class ModelStreamWorker(QThread):
@@ -2744,12 +2820,10 @@ class ModelStreamWorker(QThread):
                 ev.set()
             for ev in self._question_events.values():
                 ev.set()
-        resp = self._active_resp
+        # Buffered HTTP reads can hold the stream lock until the socket times out.
+        resp, self._active_resp = self._active_resp, None
         if resp is not None:
-            try:
-                resp.close()
-            except Exception:
-                pass
+            threading.Thread(target=_close_response, args=(resp,), name="QuickAsk-HTTP-close", daemon=True).start()
         if self._proc is not None and self._proc.poll() is None:
             try:
                 self._proc.terminate()
@@ -2800,7 +2874,12 @@ class ModelStreamWorker(QThread):
         models = resolve_available_models(self.cfg)
         providers = get_provider_configs(self.cfg)
         req_id = self.payload.get("model", "")
-        chosen = next((m for m in models if m["id"] == req_id), None) or (models[0] if models else None)
+        chosen = next((m for m in models if m["id"] == req_id), None)
+        if not chosen and (req_id == "codex-cli" or str(req_id).startswith(("codex:", "chatgpt:")) or any(
+            m.get("id") == req_id and m.get("provider") == "codex_cli" for m in self.cfg.get("models", []) or [] if isinstance(m, dict)
+        )):
+            return None, None
+        chosen = chosen or (models[0] if models else None)
         if not chosen:
             return None, None
         return chosen, providers.get(chosen["provider"])
@@ -2888,9 +2967,12 @@ class ModelStreamWorker(QThread):
             elif ptype == "agy":
                 self._run_agy(model_info, pcfg)
             elif ptype == "claude_cli":
-                self._run_local_cli(pcfg, cli_kind="claude")
+                self._run_claude(pcfg)
+            elif ptype == "chatgpt_plan":
+                from chatgpt_plan import run
+                run(self, model_info["model"])
             elif ptype == "codex_cli":
-                self._run_local_cli(pcfg, cli_kind="codex")
+                self._run_codex(pcfg, model_info)
             elif ptype == "openai_compat":
                 self._run_openai_compat(model_info, pcfg, proxy_url=proxy_url)
             elif ptype == "gemini":
@@ -2907,6 +2989,7 @@ class ModelStreamWorker(QThread):
                     self.response_info.emit(self.request_id, {
                         "model": model_info.get("label") or model_info.get("model"), "mode": mode,
                         "sources": self._sources, "usage": totals,
+                        **({"timing": self.plan_timing} if hasattr(self, "plan_timing") else {}),
                     })
                 self.finished_with_status.emit(self.request_id, "")
         except Exception as exc:
@@ -2927,7 +3010,7 @@ class ModelStreamWorker(QThread):
     def _get_max_tokens(self) -> int:
         return extract_context_settings(self.cfg)["max_tokens"]
 
-    def _compose_cli_prompt(self) -> str:
+    def _compose_cli_prompt(self, *, native_images=False) -> str:
         prompt_text = build_prompt_text(self.payload)
         history = self._get_history()
         if history:
@@ -2944,6 +3027,8 @@ class ModelStreamWorker(QThread):
             sys_prompt = f"{sys_prompt}\n\n{cli_choice}" if sys_prompt else cli_choice
         if sys_prompt:
             prompt_text = f"[全局规则]\n{sys_prompt}\n\n{prompt_text}"
+        if native_images:
+            return prompt_text
         img_tags = [
             f"[附带本地截图: {p}]"
             for p in extract_payload_image_paths(self.payload)
@@ -3117,16 +3202,26 @@ class ModelStreamWorker(QThread):
         finally:
             self._using_agy_pool = False
 
-    def _run_local_cli(self, pcfg: Dict[str, Any], *, cli_kind: str) -> None:
-        prompt_text = self._compose_cli_prompt()
-        if cli_kind == "claude":
-            exe = (pcfg.get("exe_path") or shutil.which("claude") or "claude").strip()
-            cmd = [exe, "-p", prompt_text]
-            self._exec_cli_stream(cmd, pcfg, display_name="Claude CLI")
-        else:
-            exe = (pcfg.get("exe_path") or shutil.which("codex") or "codex").strip()
-            cmd = [exe, "exec", prompt_text]
-            self._exec_cli_stream(cmd, pcfg, display_name="Codex CLI")
+    def _run_claude(self, pcfg: Dict[str, Any]) -> None:
+        exe = (pcfg.get("exe_path") or shutil.which("claude") or "claude").strip()
+        self._exec_cli_stream([exe, "-p", self._compose_cli_prompt()], pcfg, display_name="Claude CLI")
+
+    def _run_codex(self, pcfg, model_info):
+        from codex_session import run_codex
+
+        exe = (pcfg.get("exe_path") or shutil.which("codex") or "codex").strip()
+        env = _codex_environment(pcfg)
+        model = model_info.get("model", "").removeprefix("codex:")
+        payload = self.payload
+        turns = extract_context_settings(self.cfg)["history_turns"]
+        sid = str(payload.get("session_id") or "") if turns and not payload.get("compaction_request") else ""
+        context = (model, self._get_system_prompt(), self._get_lang(), turns,
+                   payload.get("memory_text"), payload.get("compaction_summary"))
+        state = (sid, context, self._get_history(), payload.get("history_text") or payload.get("prompt") or "",
+                 build_prompt_text({k: v for k, v in payload.items() if k not in ("memory_text", "compaction_summary")}))
+        run_codex(self, exe, env, pcfg, self._compose_cli_prompt(native_images=True),
+                  extract_payload_image_paths(self.payload), None if model == "codex-cli" else model,
+                  _hidden_subprocess_kwargs(), state)
 
     def _dispatch_question_tool(self, call_id: str, args: Dict[str, Any]) -> Dict[str, Any]:
         """执行 ask_question 交互工具：向前端弹出对话内联选择卡片并等待用户提交或跳过。"""
@@ -3263,6 +3358,7 @@ class ModelStreamWorker(QThread):
             tc_acc: Dict[int, Dict[str, Any]] = {}
             last_tc_idx: Optional[int] = None
             stream_error = ""
+            end = _StreamEnd()
             non_sse_lines: List[str] = []
             non_sse_chars = 0
             try:
@@ -3283,9 +3379,10 @@ class ModelStreamWorker(QThread):
                             continue
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
+                            end.complete = True
                             break
                         try:
-                            chunk = json.loads(data_str)
+                            chunk = end.parse(data_str)
                             if not isinstance(chunk, dict):
                                 continue
                             reading = chunk.get("usageMetadata") or chunk.get("usage")
@@ -3365,6 +3462,10 @@ class ModelStreamWorker(QThread):
                     continue
                 raise
 
+            if self._cancelled:
+                return
+            if not stream_error and (turn_text_chunks or tc_acc or end.malformed):
+                stream_error = end.error(lang)
             if not stream_error and not turn_text_chunks and not tc_acc and non_sse_lines:
                 stream_error = _extract_non_sse_error(non_sse_lines)
 
@@ -3515,6 +3616,7 @@ class ModelStreamWorker(QThread):
             turn_text_chunks: List[str] = []
             block_reason = ""
             stream_error = ""
+            end = _StreamEnd()
             non_sse_lines: List[str] = []
             non_sse_chars = 0
             try:
@@ -3533,8 +3635,11 @@ class ModelStreamWorker(QThread):
                         if not line.startswith("data:"):
                             non_sse_chars = _append_non_sse_line(non_sse_lines, non_sse_chars, line)
                             continue
+                        if line[5:].strip() == "[DONE]":
+                            end.complete = True
+                            break
                         try:
-                            chunk = json.loads(line[5:].strip())
+                            chunk = end.parse(line[5:].strip())
                             if not isinstance(chunk, dict):
                                 continue
                             reading = chunk.get("usageMetadata") or chunk.get("usage")
@@ -3593,6 +3698,10 @@ class ModelStreamWorker(QThread):
                     continue
                 raise
 
+            if self._cancelled:
+                return
+            if not stream_error and (turn_text_chunks or func_calls or end.malformed):
+                stream_error = end.error(lang)
             if not stream_error and not turn_text_chunks and not func_calls and non_sse_lines:
                 stream_error = _extract_non_sse_error(non_sse_lines)
 
@@ -3866,6 +3975,7 @@ class ModelStreamWorker(QThread):
             tc_acc: Dict[int, Dict[str, Any]] = {}
             last_tc_idx: Optional[int] = None
             stream_error = ""
+            end = _StreamEnd()
             non_sse_lines: List[str] = []
             non_sse_chars = 0
 
@@ -3886,9 +3996,10 @@ class ModelStreamWorker(QThread):
                         continue
                     data_str = line[5:].strip()
                     if data_str == "[DONE]":
+                        end.complete = True
                         break
                     try:
-                        chunk = json.loads(data_str)
+                        chunk = end.parse(data_str)
                     except Exception:
                         continue
                     if not isinstance(chunk, dict):
@@ -3957,6 +4068,10 @@ class ModelStreamWorker(QThread):
                             elif raw_arg != "":
                                 entry["function"]["arguments"] += str(raw_arg)
 
+            if self._cancelled:
+                return
+            if not stream_error and (turn_text_chunks or tc_acc or end.malformed):
+                stream_error = end.error(lang)
             if not stream_error and not turn_text_chunks and not tc_acc and non_sse_lines:
                 stream_error = _extract_non_sse_error(non_sse_lines)
 
@@ -4097,6 +4212,7 @@ class ModelStreamWorker(QThread):
             func_calls: List[Tuple[str, str, Dict[str, Any]]] = []
             turn_text_chunks: List[str] = []
             stream_error = ""
+            end = _StreamEnd()
             block_reason = ""
             non_sse_lines: List[str] = []
             non_sse_chars = 0
@@ -4116,8 +4232,11 @@ class ModelStreamWorker(QThread):
                     if not line.startswith("data:"):
                         non_sse_chars = _append_non_sse_line(non_sse_lines, non_sse_chars, line)
                         continue
+                    if line[5:].strip() == "[DONE]":
+                        end.complete = True
+                        break
                     try:
-                        chunk = json.loads(line[5:].strip())
+                        chunk = end.parse(line[5:].strip())
                     except Exception:
                         continue
                     if not isinstance(chunk, dict):
@@ -4158,6 +4277,10 @@ class ModelStreamWorker(QThread):
                                 func_calls.append((cid, fname, fargs))
                                 model_parts.append(part)
 
+            if self._cancelled:
+                return
+            if not stream_error and (turn_text_chunks or func_calls or end.malformed):
+                stream_error = end.error(lang)
             if not stream_error and not turn_text_chunks and not func_calls and non_sse_lines:
                 stream_error = _extract_non_sse_error(non_sse_lines)
 

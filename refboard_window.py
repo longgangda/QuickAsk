@@ -48,6 +48,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QApplication,
     QFileDialog,
+    QMessageBox,
     QFrame,
     QGraphicsObject,
     QGraphicsScene,
@@ -1728,6 +1729,7 @@ class RefBoardWindow(QWidget):
         self._last_coalesce_ids: Tuple[str, ...] = ()
         self._focused_item_id: str = ""
         self._focus_prev_view: Optional[Tuple[QTransform, QPointF]] = None
+        self._board_generation = 0
         self._web_fetch_workers: List[_WebImageFetchWorker] = []
         self._closing = False
 
@@ -2510,6 +2512,7 @@ class RefBoardWindow(QWidget):
         if self._closing or not candidates:
             return
         self._show_toast("Fetching web image…" if self._lang == "en" else "正在加载网页图片…", 8000)
+        generation = self._board_generation
         worker = _WebImageFetchWorker(candidates, referer, scene_pos, None)
         self._web_fetch_workers.append(worker)
 
@@ -2519,7 +2522,7 @@ class RefBoardWindow(QWidget):
             w.deleteLater()
 
         def _on_ok(raw: bytes, pos: QPointF) -> None:
-            if self._closing:
+            if self._closing or generation != self._board_generation:
                 return
             item = self.add_image_from_bytes(raw, scene_pos=pos)
             if item is not None:
@@ -2533,7 +2536,7 @@ class RefBoardWindow(QWidget):
                 self._on_drop_unsupported("remote_fetch_failed")
 
         def _on_fail(reason: str) -> None:
-            if not self._closing:
+            if not self._closing and generation == self._board_generation:
                 self._on_drop_unsupported(reason)
 
         worker.fetched.connect(_on_ok)
@@ -2733,6 +2736,15 @@ class RefBoardWindow(QWidget):
         return warnings
 
     def open_qref_file(self, path: Path) -> bool:
+        if self._file_dirty or (self._current_file is None and self.all_image_items()):
+            buttons = QMessageBox.StandardButton
+            en = self._lang == "en"
+            choice = QMessageBox.question(
+                self, "RefBoard" if en else "参考图画板",
+                "Save the current board before opening another?" if en else "打开其他画板前，是否保存当前画板？",
+                buttons.Save | buttons.Discard | buttons.Cancel, buttons.Cancel)
+            if choice != buttons.Discard and (choice != buttons.Save or not self.save_qref_dialog()):
+                return False
         try:
             self._load_from_qref(path, set_as_current=True, show_toast=True, restore_geometry=False)
         except (OSError, ValueError, zipfile.BadZipFile) as exc:
@@ -2746,6 +2758,7 @@ class RefBoardWindow(QWidget):
         return True
 
     def clear_board(self, *, reset_file: bool = True, mark_dirty: bool = True) -> None:
+        self._board_generation += 1
         self._clear_focus_state()
         for it in self.all_image_items():
             self.scene.removeItem(it)
@@ -3158,11 +3171,8 @@ class RefBoardWindow(QWidget):
         for w in list(self._web_fetch_workers):
             try:
                 w.requestInterruption()
-                if w.isRunning():
-                    w.wait(600)
             except Exception:
                 pass
-        self._web_fetch_workers.clear()
         self.cancel_active_interactions()
         self.dock.dispose_tooltip()
         self.flush_autosave()

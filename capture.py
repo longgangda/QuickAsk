@@ -35,6 +35,8 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import QApplication, QWidget
 
+from window_snap import DRAG_THRESHOLD, pick_hover_target_rect, snapshot_windows_on_screen
+
 from ui_corners import nested_radius, smooth_rect
 
 
@@ -552,6 +554,8 @@ class RegionCaptureOverlay(QWidget):
         self._tb_anim_timer.setInterval(16)
         self._tb_anim_timer.timeout.connect(self._step_toolbar_anim)
         self._screen_geo = QRect()
+        self._snap_windows = []
+        self._preview = QRect()
         self._full_pixmap = QPixmap()
         self._dpr = 1.0
 
@@ -594,6 +598,9 @@ class RegionCaptureOverlay(QWidget):
         if wh is not None and wh.screen() is not screen:
             wh.setScreen(screen)
         self.setGeometry(self._screen_geo)
+        self._snap_windows = snapshot_windows_on_screen(
+            screen.name(), (self.width(), self.height()), exclude_hwnd=int(self.winId()))
+        self._preview = self._snap_target(cursor_pos - self._screen_geo.topLeft())
         self.show()
         if self.geometry() != self._screen_geo:
             self.setGeometry(self._screen_geo)
@@ -601,6 +608,11 @@ class RegionCaptureOverlay(QWidget):
         self.activateWindow()
         self.setFocus()
         self.update()
+
+    def _snap_target(self, pos):
+        if sys.platform != "win32":
+            return QRect()
+        return pick_hover_target_rect(pos, self._snap_windows, self.rect())[0]
 
     def _reset_selection_state(self) -> None:
         self._origin = None
@@ -744,6 +756,9 @@ class RegionCaptureOverlay(QWidget):
         dim = QColor(10, 12, 16, 145)
         sel = self._selection_rect()
 
+        preview = not self._dragging and not self._selection_locked
+        if preview:
+            sel = self._preview
         if sel.isNull() or sel.width() < 2 or sel.height() < 2:
             painter.fillRect(self.rect(), dim)
             self._draw_hint_banner(painter)
@@ -839,6 +854,8 @@ class RegionCaptureOverlay(QWidget):
         # 选区锁定且非拖拽调整中绘制紧凑浮岛操作条
         if show_toolbar:
             self._draw_toolbar(painter)
+        elif preview:
+            self._draw_hint_banner(painter)
 
     def _draw_toolbar(self, painter: QPainter) -> None:
         if self._toolbar_rect.isNull() or not self._toolbar_buttons:
@@ -999,6 +1016,9 @@ class RegionCaptureOverlay(QWidget):
         from i18n import t
 
         text = t("capture_hint", self._lang)
+        if sys.platform == "win32":
+            text = ("Click a window · Drag to select · Space for full screen · Esc to cancel"
+                    if self._lang == "en" else "单击选窗口 · 拖动框选 · 空格选全屏 · Esc 取消")
         font = QFont("Segoe UI" if self._lang == "en" else "Microsoft YaHei UI", 10)
         painter.setFont(font)
         fm = painter.fontMetrics()
@@ -1191,6 +1211,11 @@ class RegionCaptureOverlay(QWidget):
                 if not self._tb_anim_timer.isActive():
                     self._tb_anim_timer.start()
                 self._update_toolbar_region()
+        else:
+            target = self._snap_target(pos)
+            if target != self._preview:
+                self._preview = target
+                self.update()
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() != Qt.MouseButton.LeftButton:
@@ -1224,6 +1249,11 @@ class RegionCaptureOverlay(QWidget):
 
         self._dragging = False
         self._current = pos
+        self._preview = self._snap_target(pos)
+        if (self._preview.isValid() and self._origin is not None
+                and (pos - self._origin).manhattanLength() < DRAG_THRESHOLD):
+            self._origin = self._preview.topLeft()
+            self._current = self._preview.bottomRight()
         sel = self._selection_rect()
         if sel.width() < 12 or sel.height() < 12:
             # 短点/极小拖拽仅清除当前选区回到待框选态（右键或 Esc 退出整次截屏）
@@ -1271,6 +1301,14 @@ class RegionCaptureOverlay(QWidget):
 
     def keyPressEvent(self, event) -> None:
         key = event.key()
+        if key == Qt.Key.Key_Space and not (self._dragging or self._resizing_edge or self._moving_selection):
+            self._origin = self.rect().topLeft()
+            self._current = self.rect().bottomRight()
+            self._selection_locked = True
+            self._reselecting = False
+            self._layout_toolbar(self.rect())
+            self.update()
+            return
         if key == Qt.Key.Key_Escape:
             self._cancel()
             return
