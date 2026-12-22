@@ -3,7 +3,19 @@ name: CI
 on:
   push:
     branches: [ main, master, "feat/*" ]
+    paths-ignore:
+      - "README.md"
+      - "README_zh.md"
+      - "AGENTS.md"
+      - "docs/**"
+      - "LICENSE"
   pull_request:
+    paths-ignore:
+      - "README.md"
+      - "README_zh.md"
+      - "AGENTS.md"
+      - "docs/**"
+      - "LICENSE"
 
 jobs:
   test:
