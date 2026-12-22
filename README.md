@@ -1,14 +1,14 @@
 # QuickAsk
 
-**Ask anything, quietly.** A lightweight, glassmorphic floating AI assistant for your desktop — highlight any text or capture any screen region with a global hotkey and get instant streaming answers without leaving your current window.
+**Ask anything, quietly.** A lightweight floating AI assistant for your desktop — highlight text, capture a window or screen region, or share your screen with a global hotkey and get streaming answers without leaving your current app.
 
-English | [简体中文](./README_zh.md)
+English | [简体中文](./README_zh.md) | [Download Latest](https://github.com/longgangda/QuickAsk/releases/latest)
 
 <p align="center">
   <img src="./docs/hero-dark.png" alt="QuickAsk Dark Glass UI" width="680" />
 </p>
 
-> **Platform Support**: Built with **PyQt6** for **Windows 10 / 11**, **macOS (Apple Silicon)**, and **Linux (x64)** — featuring native/cross-platform global hotkeys, high-DPI region capture, lossless clipboard selection, Pin-to-Screen, and RefBoard.
+> **Platform Support**: Built with **PyQt6** and **Qt WebEngine** for **Windows 10 / 11**, **macOS (Apple Silicon)**, and **Linux (x64)** — with native/cross-platform global hotkeys, high-DPI capture, Pin-to-Screen, Bilibili Video Pin (Windows), and RefBoard.
 
 ## Screenshots
 
@@ -16,73 +16,68 @@ English | [简体中文](./README_zh.md)
 | :---: | :---: | :---: |
 | ![Streaming Chat](./docs/chat-code.png) | ![Light Mode](./docs/light-mode.png) | ![Quick Add Provider](./docs/settings-quick-add.png) |
 
-## Highlights
-
-- **Smart Ask (`Alt+Q`)**: Automatically captures selected text (restoring your clipboard afterward) — or seamlessly launches region screenshot capture when nothing is selected.
-- **Region Screenshot (`Alt+Shift+Q`), Pin-to-Screen & RefBoard**: High-DPI crisp area selection with an inline floating action bar — send to AI, copy, **Pin to Screen** (floating always-on-top image with zoom/opacity/rotate/flip and **`Ctrl + Left-Drag`** drag-out into chat apps/browsers/editors), or collect multiple shots onto the built-in **RefBoard** infinite reference canvas (`.qref` save/load, tight grid pack, undo/redo, drag local/web images).
-- **Liquid Glass UI**: Real optical edge refraction powered by an adapted [`shuding/liquid-glass`](https://github.com/shuding/liquid-glass) (MIT) SDF + SVG `<feDisplacementMap>` shader across the floating composer and settings controls, with full Dark & Light Paper-Ink themes and customizable `web/liquid-glass.js` parameters.
-- **Multi-Provider, Zero Vendor Lock-in**: Built-in support for **OpenAI**, **Google Gemini**, **DeepSeek**, **OpenRouter**, **Ollama / LM Studio** (local & keyless), and any OpenAI-compatible endpoint — using Python standard library + PyQt6.
-- **30-Second Visual Setup**: Auto-generates a clean config on first launch and includes a built-in **Quick Add Provider** form inside Settings (no manual JSON editing required).
-- **Thoughtful UX**: Incremental streaming Markdown (tables, ordered/unordered lists, syntax highlighting, safe links), drag-and-drop local text/code/image files, `/` slash commands, instant hot-apply settings without restart, dark/light themes, pin-on-top toggle, free bottom-right window resizing, and automatic English/Chinese locale detection.
-- **Privacy & Safety First**: Recommends `env:VAR_NAME` environment variables or optional OS Keychain (`keyring`) storage for API keys, passes Gemini keys via `x-goog-api-key` headers (never in URLs), masks secrets in error messages, and supports auto-cleaning old screenshots.
-
 ## Quick Start
 
 ### Option A: Portable Release (Recommended, No Python Required)
-1. Download the archive for your OS from [GitHub Releases](https://github.com/longgangda/QuickAsk/releases):
-   - **Windows**: `QuickAsk-Windows-x64.zip` → extract and double-click **`QuickAsk.exe`**.
-   - **macOS (Apple Silicon)**: `QuickAsk-macOS-arm64.zip` → extract `QuickAsk.app` to `/Applications`. Because open-source builds are unsigned, run `xattr -cr /Applications/QuickAsk.app` on first launch, and grant **Accessibility** + **Screen Recording** permissions in *System Settings → Privacy & Security*.
-   - **Linux (x64)**: `QuickAsk-Linux-x64.tar.gz` → extract and run `./QuickAsk/QuickAsk` (optional: install `xdotool` on X11 for auto-copy on hotkey).
-2. Open **Settings (top-left gear) → Models & Net** to add a provider or auto-scan local Ollama / LM Studio models.
+1. Download the archive for your OS from [GitHub Releases](https://github.com/longgangda/QuickAsk/releases/latest):
+   - **Windows x64**: `QuickAsk-Windows-x64.zip` → extract and double-click **`QuickAsk.exe`**.
+   - **macOS (Apple Silicon)**: `QuickAsk-macOS-arm64.zip` → extract `QuickAsk.app` to `/Applications`. Because open-source builds are unsigned, run `xattr -cr /Applications/QuickAsk.app` before first launch, and grant **Accessibility** and **Screen Recording** permissions in *System Settings → Privacy & Security*.
+   - **Linux x64**: `QuickAsk-Linux-x64.tar.gz` → extract and run `./QuickAsk/QuickAsk` (optional: install `xdotool` on X11 for auto-copy on hotkey).
+2. Open **Settings (top-left gear) → Models & Net** to sign in with ChatGPT, connect an online API provider via **Quick Add**, or click **Scan Now** to detect local Ollama / LM Studio models and API key environment variables.
 
 ### Option B: Run from Source
-#### 1. Prerequisites
-- Windows 10 / 11, macOS 13+ (Apple Silicon / Intel), or Linux (x64)
-- Python **3.10+**
+- Requires **Python 3.10+** on Windows 10 / 11, macOS 13+, or Linux (x64).
 
-#### 2. Install Dependencies
 ```bash
 git clone https://github.com/longgangda/QuickAsk.git
 cd QuickAsk
 pip install -r requirements.txt
-# Optional: enable encrypted OS Keychain storage for API keys
+# Optional on Windows: enable OS Credential Manager storage for API keys
+# (macOS/Linux install keyring automatically via requirements.txt; ChatGPT login on Windows uses DPAPI directly)
 # pip install keyring
-```
 
-#### 3. Run
-```bash
-# Run with immediate preview window
+# Run with an immediate preview window
 python app.py --demo
 
 # Or launch silently into the system tray (no console window)
 pythonw quickask.pyw
 ```
 
-On first launch, QuickAsk automatically creates `config.json`. Click the **Settings (gear)** icon in the top-left corner → **Models & Net** to either:
-- Use **Quick Add Provider** to connect OpenAI / Gemini / DeepSeek / OpenRouter / Ollama in seconds, or
-- Click **Scan Now** to auto-detect local Ollama / LM Studio models or existing `OPENAI_API_KEY` / `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` environment variables.
+## Ask, Capture, Pin & RefBoard
 
-## ChatGPT plans and Codex
+- **Smart Ask (`Alt+Q`)**: Captures highlighted text and restores your previous clipboard afterward. When nothing is selected, the same hotkey launches screen capture. When the QuickAsk window is already focused or pinned, pressing `Alt+Q` captures another screenshot and appends it to the current prompt.
+- **Region & Smart Window Capture (`Alt+Shift+Q`)**: High-DPI screen capture with an inline action bar — send to AI, copy, **Pin to Screen**, or add to **RefBoard**. On Windows, click once to snap to the window under the cursor, drag to select a custom region, or press `Space` to capture the current display. Drag-and-drop images, text, code, config, or log files directly into the composer.
+- **Composer Tools (`+` Menu)**: Attach local files, toggle **Screen Share** (automatically sends a fresh screenshot of your current display with each prompt), or toggle **Web Search** when supported by the active model/provider.
+- **Pin to Screen**: Keep an error screenshot, spec, or design reference floating on top with zoom, opacity, rotate, flip, send-back-to-AI, and **`Ctrl + Left-Drag`** drag-out into chat apps, browsers, or editors.
+- **Bilibili Video Pin (Windows)**: Right-click the tray icon and choose **Bilibili Video Pin**, then paste a Bilibili URL or share text containing a `b23.tv` link. Move the cursor to reveal controls, click the video to play/pause, drag to move, and drag the bottom-right corner to resize (window position and size are remembered). Default shortcuts: `F8` play/pause, `F7` seek back 5s, `F9` seek forward 5s, `F10` next episode, `Alt+X` toggle click-through (open the tray item again to exit click-through or close). Shortcuts, shared seek step (1–120s), and opacity (20%–100%) are configurable in **Settings → General → Bilibili Video Pin** and are only bound while a video is pinned. Requires Microsoft Edge (runs in an isolated temporary profile without reusing your regular browser login; borderless windowed mode is recommended for games).
+- **RefBoard (Reference Canvas)**: Arrange multiple screenshots or local/web images on an infinite canvas with multi-select, tight grid packing, undo/redo, auto-save, and send-selected-to-AI. Save and share entire boards as single `.qref` files.
+- **Streaming UI & Interactive Backgrounds**: Streams Markdown with syntax highlighting, tables, and lists in Dark or Light Paper-Ink themes, with Liquid Glass refraction (`web/liquid-glass.js`), adjustable font size/density, and interactive **ASCII Sharks** and **Breathing Dots** backgrounds in **Settings → Appearance**.
 
-Choose **Continue with ChatGPT** in model settings to authorize QuickAsk in your browser. Eligible accounts can use their ChatGPT plan for text and image requests. Credentials are encrypted locally using Windows DPAPI or a key protected by the system keyring on macOS and Linux. Refresh models, manage usage or sign out in the same settings pane.
+## ChatGPT Plans & Codex
 
-The separate Codex option uses your local Codex CLI signed in with ChatGPT. QuickAsk warms up the process, reuses conversations and releases the process after 30 idle minutes. The model menu shows available reasoning levels. The 5-hour and weekly percentages come from local Codex. Check [ChatGPT settings](https://chatgpt.com/settings/usage) for direct plan usage.
+Choose **Continue with ChatGPT** in **Settings → Models & Net** to authorize QuickAsk in your browser. Eligible accounts can use their ChatGPT plan for text and image requests. Credentials are encrypted locally using Windows DPAPI or a key protected by the system keyring on macOS and Linux. Refresh models, manage usage, or sign out in the same settings pane.
 
-## Supported Providers
+The separate **Codex** option uses your local Codex CLI signed in with ChatGPT. QuickAsk warms up the process in the background, reuses conversations, and releases the process after 30 idle minutes. The model menu exposes available reasoning levels.
+
+## Supported Providers & Usage Monitoring
 
 | Provider | Type | Recommended Key Config | Vision (Screenshots) |
 | :--- | :--- | :--- | :---: |
+| **ChatGPT Plan** | `chatgpt_plan` | Browser OAuth (**Continue with ChatGPT**) | Yes |
 | **OpenAI** | `openai_compat` | `env:OPENAI_API_KEY` | Yes |
 | **Google Gemini** | `gemini` | `env:GEMINI_API_KEY` | Yes |
 | **DeepSeek** | `openai_compat` | `env:DEEPSEEK_API_KEY` | Text |
 | **OpenRouter** | `openai_compat` | `env:OPENROUTER_API_KEY` | Model-dependent |
+| **Custom OpenAI-Compatible** | `openai_compat` | API key or `env:VAR_NAME` | Model-dependent |
 | **Ollama / LM Studio** | `openai_compat` | Not required (local) | Model-dependent |
+| **Local CLIs** (Codex / Claude Code / Antigravity) | `codex_cli` / CLI | Local CLI login | CLI-dependent |
 
-See [`config.example.json`](./config.example.json) for full manual configuration options (custom proxies, handoff targets, context limits).
+- **Usage & Quota Indicator**: The composer footer shows provider usage when available — live **DeepSeek** balance with a configurable low-balance alert threshold, **Gemini** local request/token totals with a shortcut to AI Studio usage, **Codex** 5-hour and weekly remaining quota percentages, and a direct link to [ChatGPT usage settings](https://chatgpt.com/settings/usage) for ChatGPT Plan models.
+- **Auto-Detection & Config**: QuickAsk can identify some API keys by format and probe endpoints via **Test & Fetch Models** (use **Custom** with an explicit Base URL to skip multi-provider probing). See [`config.example.json`](./config.example.json) for manual proxy, handoff, and context options.
 
 ## Fast Response Guide (Sub-Second Replies)
 
-For instant, typewriter-fast replies (typically **0.2–0.9s** to first token), connect a lightweight direct HTTP API or a local GPU model in **Settings → Models & Net** instead of heavy agentic CLIs (which carry large tool/plugin prompts and take ~8–10s per turn):
+For instant, typewriter-fast replies (typically **0.2–0.9s** to first token), connect a direct HTTP API or local GPU model in **Settings → Models & Net** instead of heavy agentic CLIs:
 
 ### Global / International Users
 | Option | Typical Latency | Cost | How to Connect in QuickAsk |
@@ -101,42 +96,69 @@ For instant, typewriter-fast replies (typically **0.2–0.9s** to first token), 
 ### Local Offline (All Regions, Free & Private)
 - **Ollama / LM Studio** (e.g., `qwen2.5:7b`, `qwen3:4b`): **0.2–0.6s** on a dedicated GPU (6–8 GB+ VRAM recommended), zero network latency, no API key needed. Once running locally, click **Scan Now → One-Click Adapt** in QuickAsk to connect automatically.
 
-## Conversation context
+## Personas, Context, History & Memory
 
-- Enter `/compact` after a completed turn to summarize the conversation with the selected model. The chat keeps its original messages. Follow-up prompts use the summary with newer turns, and **Continue in Main App** copies the same compressed context and any draft.
-- In **Settings → General**, use **Edit memory.md** to open the memory file beside `config.json`. To include its contents in future prompts across chats, enable **Send Saved Memory with Prompts** and save settings. The switch starts off. Save the file as UTF-8 and keep it within 8,000 characters.
+- **Persona Presets**: Built-in presets (**QuickAsk Assistant**, **Coding Partner**, **Accurate Translator**, **Writing Polish**) plus custom system instructions in **Settings → General**.
+- **Conversation Compaction (`/compact`)**: Enter `/compact` after a completed turn to summarize the conversation with the current model while keeping the original transcript. Follow-up turns use the summary plus newer messages, and **Continue in Main App** copies the compressed context and any draft to the clipboard.
+- **Long-Term Memory (`memory.md`)**: In **Settings → General**, click **Edit memory.md** to open the shared memory file beside `config.json`. Enable **Send Saved Memory with Prompts** (off by default) to include it across chats. Save as UTF-8 within 8,000 characters.
+- **Local History**: Conversations are stored locally in `history.db` and can be reopened, searched, or cleared from the popup.
 
-## Agent workspaces
+## Agent Workspaces
 
-In Agent mode, select **Change** to reopen one of the five most recently authorized folders or choose another folder. Finish or stop the active Agent request before switching. To undo an earlier file edit, switch back to the workspace where it was made.
+Enable **Agent Mode** and authorize a folder to let tool-capable API models list directories, search files, read text, and propose edits strictly inside that workspace. File creation and edits show a diff for approval before writing, and edits can be undone inside their original workspace. Select **Change** to reopen any of the 5 most recently authorized folders; finish or stop the active Agent request before switching workspaces.
+
+## Data Locations, Security & Updates
+
+On first launch, QuickAsk stores `config.json`, `history.db`, and `memory.md` in your user config directory (portable builds use the same directory):
+
+| Platform | Default Config Directory |
+| :--- | :--- |
+| Windows | `%APPDATA%\QuickAsk\` |
+| macOS | `~/Library/Application Support/QuickAsk/` |
+| Linux | `~/.config/quickask/` (or `$XDG_CONFIG_HOME/quickask/`) |
+
+- **Keys & Secrets**: Prefer `env:VAR_NAME` references or OS credential storage (Windows Credential Manager / macOS Keychain / Linux Secret Service). Gemini API keys are sent in the `x-goog-api-key` header rather than URLs, and secrets are masked in error messages.
+- **Screenshots**: Storage folder and retention days are configurable in Settings (`0` disables auto-cleanup). Pin-to-Screen and RefBoard stay local unless you explicitly send an image to an online model.
+- **Updates**: Check **Settings → General → Check for Updates** against GitHub Releases. Packaged Windows builds can download and install the matching ZIP in-app while preserving settings and history; macOS and Linux link to the Releases page.
 
 ## Default Shortcuts
 
-You can assign F1 through F12 individually when available. In Windows capture mode, click to select a window, drag for a custom region, or press Space to select the current display.
+You can assign `F1` through `F12` individually when not reserved by the OS or other apps. In Windows capture mode, click to select a window, drag for a custom region, or press `Space` to select the current display.
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Alt+Q` | Smart Ask (capture selected text, or launch region screenshot) |
-| `Alt+Shift+Q` | Force region screenshot |
+| `Alt+Q` | Smart Ask (capture selected text, launch capture, or append another shot when QuickAsk is focused) |
+| `Alt+Shift+Q` | Force region / window capture |
+| `Ctrl+Alt+Q` | Show or hide the QuickAsk popup |
 | `Ctrl+N` | Start a new chat |
-| `/` | Open slash commands (`/explain`, `/translate`, `/fix`, `/summarize`, `/capture`, `/new`) |
+| `/` | Open slash commands (`/explain`, `/translate`, `/fix`, `/summarize`, `/compact`, `/capture`, `/new`) |
 | `Esc` | Dismiss menus / Settings / stop generation / hide popup |
 
 All global hotkeys can be customized and checked for system conflicts in Settings.
 
-## Packaging (Windows Portable `.exe`)
+## Packaging & Tests
+
+Portable packages can be built locally for each OS:
 
 ```powershell
-# Builds dist/QuickAsk/QuickAsk.exe and dist/QuickAsk-Windows-x64.zip
+# Windows: builds dist/QuickAsk/QuickAsk.exe and dist/QuickAsk-Windows-x64.zip
 ./packaging/build_windows.ps1
 ```
 
-Pushing a version tag (e.g., `git tag v1.0.0 && git push origin v1.0.0`) automatically builds and publishes the portable ZIP via GitHub Actions Releases.
+```bash
+# macOS (Apple Silicon / Intel): builds dist/QuickAsk-macOS-*.zip
+bash packaging/build_macos.sh
 
-## Running Tests
+# Linux x64: builds dist/QuickAsk-Linux-x64.tar.gz
+bash packaging/build_linux.sh
+```
+
+Pushing a version tag (for example, `git tag -a v1.3.0 -m "QuickAsk v1.3.0" && git push origin v1.3.0`) runs the test suite on Windows, macOS, and Linux via GitHub Actions and publishes all three platform archives to GitHub Releases.
+
+Run the unit test suite locally (offscreen WebEngine tests mirror CI):
 
 ```bash
-python -m unittest discover -s tests -v
+QT_QPA_PLATFORM=offscreen QTWEBENGINE_DISABLE_SANDBOX=1 QTWEBENGINE_CHROMIUM_FLAGS="--disable-gpu" python -m unittest discover -s tests -v
 ```
 
 ## License
